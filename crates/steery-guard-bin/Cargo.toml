@@ -1,0 +1,29 @@
+[package]
+name = "steery-guard-bin"
+version.workspace = true
+edition.workspace = true
+license = "PolyForm-Shield-1.0.0"
+publish = false
+
+[[bin]]
+name = "steery-guard"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+libc = "0.2"
+p256.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+steery-guard-core.workspace = true
+steery-guard-ipc.workspace = true
+steery-guard-sandbox.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

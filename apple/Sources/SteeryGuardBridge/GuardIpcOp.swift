@@ -1,0 +1,56 @@
+// GENERATED from crates/steery-guard-ipc — DO NOT EDIT BY HAND.
+import Foundation
+
+public enum GuardIpcOp: String, Codable, Sendable, CaseIterable {
+    case sysLauncherReady = "sys.launcher_ready"
+    case sysGuardReady = "sys.guard_ready"
+    case sysPing = "sys.ping"
+    case sysShutdown = "sys.shutdown"
+    case sysUiNavigate = "sys.ui_navigate"
+    case sysLog = "sys.log"
+    case sysFocusYield = "sys.focus_yield"
+    case netCatalogCall = "net.catalog_call"
+    case netSseSubscribe = "net.sse_subscribe"
+    case netSseUnsubscribe = "net.sse_unsubscribe"
+    case netSseEvent = "net.sse_event"
+    case netBlobFetch = "net.blob_fetch"
+    case netAuthAction = "net.auth_action"
+    case trustRequestGoSign = "trust.request_go_sign"
+    case trustRequestEntryCosign = "trust.request_entry_cosign"
+    case trustRequestCardAnswer = "trust.request_card_answer"
+    case trustRequestOnboardSign = "trust.request_onboard_sign"
+    case trustRequestSealedReveal = "trust.request_sealed_reveal"
+    case trustRequestSecretInput = "trust.request_secret_input"
+    case trustRequestMemberMessage = "trust.request_member_message"
+    case trustChainAndRecovery = "trust.chain_and_recovery"
+    case webWindowOpen = "web.window_open"
+    case webWindowClose = "web.window_close"
+    case webSurfaceRender = "web.surface_render"
+    case webSurfaceHover = "web.surface_hover"
+    case webSurfaceEvent = "web.surface_event"
+    case osPastePush = "os.paste_push"
+    case osClipboardWrite = "os.clipboard_write"
+    case osOpenUrl = "os.open_url"
+    case osPickOpenFiles = "os.pick_open_files"
+    case osPickSaveFile = "os.pick_save_file"
+    case osOpenTerminal = "os.open_terminal"
+    case osFullControlToggle = "os.full_control_toggle"
+    case osAudioControl = "os.audio_control"
+    case osAudioEvent = "os.audio_event"
+    case osGatherAndCalendar = "os.gather_and_calendar"
+    case osHotkeyEvent = "os.hotkey_event"
+    case osKvOp = "os.kv_op"
+    case osNotifyBadge = "os.notify_badge"
+    case rtSpawnHarness = "rt.spawn_harness"
+    case rtDoorDeliverWords = "rt.door_deliver_words"
+    case rtDoorEvent = "rt.door_event"
+    case rtFsReadTranscript = "rt.fs_read_transcript"
+    case rtFsApplyIntegration = "rt.fs_apply_integration"
+    case rtLocalMcp = "rt.local_mcp"
+    case rtUpdateStatus = "rt.update_status"
+}
+
+public enum GuardIpcLimits {
+public static let protocolVersion: UInt8 = 1
+public static let maxControlFrameBytes: Int = 65_536
+}

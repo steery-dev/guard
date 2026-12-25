@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- SteeryLauncher (dev.steery.app) and locked SteeryUI (dev.steery.ui.locked):
+       Hardened Runtime ONLY — zero Keychain, zero App Group, zero TCC entitlements. -->
+  <key>com.apple.security.app-sandbox</key>
+  <false/>
+</dict>
+</plist>

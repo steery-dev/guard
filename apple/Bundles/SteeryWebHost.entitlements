@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Keyless SteeryWebHost.app (dev.steery.webhost):
+       App-sandboxed WebKit helper with ZERO Keychain, ZERO App Group, ZERO OpenMLS RAM.
+       network.client is strictly for WebKit XPC bootstrap and trapped by Lockdown Mode +
+       5 fail-closed WKContentRuleList rules + CSP connect-src none + SOCKSv5 blackhole. -->
+  <key>com.apple.security.app-sandbox</key>
+  <true/>
+  <key>com.apple.security.network.client</key>
+  <true/>
+</dict>
+</plist>

@@ -1,15 +1,24 @@
-# Steery Guard
+# Steery Public Guard (`PolyForm-Shield-1.0.0`)
 
-Verifiable source-available security boundary for Steery, licensed under **PolyForm Shield 1.0.0** (see [`LICENSE`](LICENSE)).
+Verifiable source-available security guard and OS-kernel Locked Box supervisor for Steery.
 
-Customers and their AI agents can read, audit, verify reproducible SHA-256 build hashes, or compile and run their own self-built Guard from source.
+## Quick Verification (4-Step Customer-Agent Audit)
 
-## Repository Layout
+```bash
+./scripts/audit-agent-verify.sh --json
+```
 
-- `crates/steery-guard-ipc/` — Canonical 46-op Guard IPC protocol, deny-by-default audience firewall, signed member messages, static integration templates, and URL policy.
-- `crates/steery-guard-core/` — Self-contained Guard crypto, trust-chain verifier (`self_built_device` support), slow Guard update verifier (with opt-in manual approval), external kernel confinement checks, and zeroizing secret handle store.
-- `crates/steery-guard-bin/` — Standalone `steery` Guard binary & locked-engine launcher (landing in PG-3).
-- `apple/` — Thin Swift Guard shell (`SteeryGuard.app`), overlay-proof Touch ID sheets, keyless `SteeryWebHost.app`, and UniFFI bindings (landing in PG-3/PG-4).
-- `profiles/` — macOS Seatbelt and Linux Landlock/seccomp confinement profiles.
-- `scripts/` — Reproducible build, Cosign/Rekor verification, self-build install, and live 25-probe audit scripts.
-- `specs/` — Canonical architecture spec (`PUBLIC_GUARD.md`) and 100%-closed IPC schema (`public-guard-ipc-v1.schema.json`).
+## Reproducible Build & macOS Hash Match
+
+```bash
+./scripts/build-guard-repro.sh --with-mac --verify-determinism
+./scripts/verify-macos-macho.sh /Applications/Steery.app --json
+```
+
+## Compile & Enroll Your Own Self-Built Guard
+
+```bash
+./scripts/build-and-install-self-guard.sh --ad-hoc
+```
+
+See `specs/PUBLIC_GUARD.md` and `specs/public-guard-ipc-v1.schema.json` for the complete architecture and closed IPC contract.

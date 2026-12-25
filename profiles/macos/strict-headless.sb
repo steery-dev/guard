@@ -1,0 +1,61 @@
+(version 1)
+(deny default)
+
+;; Strict headless Seatbelt profile for closed `steery-engine` on macOS.
+;; Blocks ALL network, disk writes, $HOME/Keychain/Pasteboard reads, Mach lookups,
+;; IPC shared memory, and all process-exec except the single initial `CHILD_BIN` execve.
+
+(allow process-info-pidinfo (target self))
+(allow process-info-rusage (target self))
+(allow process-info-dirtycontrol (target self))
+(allow sysctl-read)
+(allow mach-priv-host-port)
+
+;; Belt-and-suspenders denies before BIN_DIR allowlist (Seatbelt evaluates last-match-wins).
+(deny network*)
+(deny file-write*)
+(deny mach-lookup)
+(deny ipc-posix-shm*)
+(deny ipc-sysv*)
+(deny signal (target others))
+(deny process-info* (target others))
+(deny file-read-data (subpath (param "HOME_DIR")))
+(deny file-read-data (subpath "/tmp"))
+(deny file-read-data (subpath "/private/tmp"))
+(deny file-read-data (subpath "/var/folders"))
+
+;; Read-only system libraries, dyld shared cache, and engine binary dir.
+(allow file-read-metadata
+  (literal "/")
+  (literal "/System")
+  (literal "/usr")
+  (literal "/Library")
+  (literal "/private")
+  (literal "/dev")
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/Library/Apple")
+  (subpath (param "BIN_DIR")))
+
+(allow file-read-data
+  (literal "/")
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/Library/Apple")
+  (subpath (param "BIN_DIR"))
+  (literal "/dev/null")
+  (literal "/dev/urandom")
+  (literal "/dev/random"))
+
+(allow file-map-executable
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib")
+  (subpath "/Library/Apple")
+  (subpath (param "BIN_DIR")))
+
+(allow process-exec (literal (param "CHILD_BIN")))

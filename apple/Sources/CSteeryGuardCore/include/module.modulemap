@@ -1,0 +1,4 @@
+module CSteeryGuardCore {
+    header "steery_guard_core.h"
+    export *
+}

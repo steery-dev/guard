@@ -104,12 +104,12 @@ Customers verify Steery's zero-knowledge and hardware-signing promise without St
 
 ### 2.1 Prerequisite P0: Rotate Committed Apple Signing Keys & Fresh Git History
 
-Before creating `github.com/steery-dev/steery-guard`:
+Before creating `github.com/steery-dev/guard`:
 1. Revoke and rotate **all** Apple signing keys currently committed in `steery-dev/server`:
    - `deploy/signing/steery-developer-id.p12`, `steery-development.p12`, `steery-distribution.p12`, `steery-mac-installer.p12`
    - `deploy/private_keys/AuthKey_6SRZM6TKP5.p8`, `AuthKey_UFY8N57R5Q.p8`, `AuthKey_5592LDML35.p8`
 2. Move all signing keys and ASC API keys to hardware-backed/ephemeral ship-host secrets outside git.
-3. Initialize `github.com/steery-dev/steery-guard` as a **brand-new repository with fresh git history** (zero leaked keys, zero internal history).
+3. Initialize `github.com/steery-dev/guard` as a **brand-new repository with fresh git history** (zero leaked keys, zero internal history).
 
 ### 2.2 Clean New Rust Core via UniFFI (Eliminating `steery-types` Cycles & Duplicate Swift Crypto)
 
@@ -118,7 +118,7 @@ Auditing `crates/steery-types/src/` revealed **8 mutual dependency cycles** acro
 **Final-Form v2 Architecture**: Write a **clean, self-contained ~20k LOC Rust Guard Core** with **zero dependency on `steery-types`**, exposed to Swift via **UniFFI** as **one single cryptographic & trust implementation** across macOS, Linux, and iOS:
 
 ```text
-steery-guard/ (github.com/steery-dev/steery-guard, PolyForm Shield 1.0.0 — ~30k LOC total)
+guard/ (github.com/steery-dev/guard, PolyForm Shield 1.0.0 — ~30k LOC total)
 ├── LICENSE.md                        # PolyForm Shield 1.0.0 + Competing Product notice
 ├── SECURITY.md                       # Threat model, Rekor roots, 4-step agent audit
 ├── rust-toolchain.toml               # Exact pinned Rust toolchain
@@ -188,7 +188,7 @@ steery-guard/ (github.com/steery-dev/steery-guard, PolyForm Shield 1.0.0 — ~30
    - Guard version (`guard-vX.Y.Z`) changes rarely and never auto-updates silently from an unverified server pointer.
    - Closed `SteeryUI` and `steery-engine` continue updating fast under Guard supervision (Guard verifies Steery release signature + SHA-256 + `MIN_APP`/`MIN_RUNTIME`).
    - **Default Mode**: Guard downloads a new `guard-vX.Y.Z` only after locally verifying (1) external-root Cosign/Rekor attestation (pinned public root keys baked into Guard, NOT fetched from `steery.dev`!), (2) Apple Developer ID notarization, (3) strict monotonic anti-rollback counter (`new_seq > installed_seq`), and (4) SHA-256 match.
-   - **Opt-In Manual Guard Update Approval Mode**: Guard holds the update and displays a Guard Update Approval sheet containing clickable links to the **exact git commit** (`github.com/steery-dev/steery-guard/commit/<sha>`) and **build attestations** (Cosign/SLSA/Rekor URL), displays green/red results of local checks (external root signature, anti-rollback, optional local probe/hash check), and installs only when the user taps **Approve** (with Touch ID in Strict mode).
+   - **Opt-In Manual Guard Update Approval Mode**: Guard holds the update and displays a Guard Update Approval sheet containing clickable links to the **exact git commit** (`github.com/steery-dev/guard/commit/<sha>`) and **build attestations** (Cosign/SLSA/Rekor URL), displays green/red results of local checks (external root signature, anti-rollback, optional local probe/hash check), and installs only when the user taps **Approve** (with Touch ID in Strict mode).
 
 ---
 
@@ -298,7 +298,7 @@ Review 1 empirically proved WebRTC + STUN sent **8–10 UDP packets + DNS lookup
 
 | Surface Group | Files Covered | Final-Form v2 Architecture |
 |---|---|---|
-| **One Unified Inline Picture Surface (`web.surface_render` + `web.surface_hover`)** | `MermaidDiagram.swift`, `ChartWebView.swift`, `VisualBlock.swift`, inline `PageBlock.swift`, inline `InstanceDisplays.swift`, `WebViewPool.swift`, `InlineExplain.swift`, `CardIntroduction.swift`, `SessionAsks.swift`, `Zipper.swift` | **ONE scroller (`SteeryUI` owns 100% of vertical scroll; zero wheel forwarding!)**:<br>• `SteeryWebHost` renders Mermaid, unified web charts (preserving `intent/ui/design-system.md`), card visuals, and inline pages into Retina picture tiles handed to `SteeryUI` via `SCM_RIGHTS` read-only FD.<br>• Charts & Zipper visuals support **`onHover` by position** (`web.surface_hover { surface_id, x, y }` → native tooltip/hit metadata) without live pixel streaming!<br>• Clicking an interactive visual, page, or display opens the live interactive window in `SteeryWebHost` (`web.window_open`).<br>• **Day-1 Empirical Gate**: Run a 1-day prototype testing whether Apple `EXHostViewController` can host a **Guard-owned** `SteeryWebHost` view directly *inside* the Seatbelt-locked `SteeryUI` app. If that probe passes on macOS 15/26/27, native inline hover/typing/VoiceOver works directly and replaces the tile path! |
+| **One Unified Inline Picture Surface (`web.surface_render` + `web.surface_hover`)** | `MermaidDiagram.swift`, `ChartWebView.swift`, `VisualBlock.swift`, inline `PageBlock.swift`, inline `InstanceDisplays.swift`, `WebViewPool.swift`, `InlineExplain.swift`, `CardIntroduction.swift`, `SessionAsks.swift`, `Zipper.swift` | **ONE scroller (`SteeryUI` owns 100% of vertical scroll; zero wheel forwarding!)**:<br>• `SteeryWebHost` renders Mermaid, unified web charts (preserving `intent/ui/design-system.md`), card visuals, and inline pages into Retina picture tiles handed to `SteeryUI` via `SCM_RIGHTS` read-only FD.<br>• Charts & Zipper visuals support **`onHover` by position** (`web.surface_hover { surface_id, x, y }` → native tooltip/hit metadata) without live pixel streaming!<br>• Clicking an interactive visual, page, or display opens the live interactive window in `SteeryWebHost` (`web.window_open`).<br>• **Empirical `EXHostViewController` Gate Settled on macOS 27.0.1** (`experiments/mac-exhost-inline-probe`): Unconfined control discovers and spawns `GuardWeb.appex`, while Seatbelt `gui-windowserver.sb` fails at discovery (`kLSApplicationNotFoundErr`, `EPERM` on `sandbox_extension_issue_file_to_process`) and even weakened profiles opening `lsd.mapdb`/`lsd.modifydb`/`runningboard`/`pluginkit.pkd`/`extensionkitservice`/`file-issue-extension` are still rejected by `extensionkitservice` with `com.apple.extensionKit.errorDomain Code=16 ("Host is not entitled observe")`. Picture-tile + `onHover` + click-to-window is therefore locked in with zero `gui-windowserver.sb` regressions. |
 | **Standalone Guard-Owned Web Windows (`web.window_open`)** | `CanvasPanel.swift` (`CanvasWindow`), `PageWindow`, `AppStandaloneWindow`, `MacConjurePanel.swift` (`MacDock`), `MacUILibraryView.swift` | Owned directly by `SteeryWebHost.app` (managed by `SteeryGuard`), native 120Hz WebKit directly on WindowServer behind all 5 airlock layers. |
 | **Meadow (`MacMeadow.swift`)** | `MacMeadow.swift` | **Opens in the user's default web browser** (eliminates the sole remote-network `WKWebView` completely!). |
 
@@ -400,7 +400,7 @@ Executed inside a fresh single-threaded public stub (`steery-linux-stub`) spawne
 Executable in < 3 minutes by any customer AI agent via `scripts/audit-agent-verify.sh`:
 
 1. **Step 1 — Provenance, Signing & Binary-to-Source Identity**:
-   - Clone `github.com/steery-dev/steery-guard` at `steery version --guard`.
+   - Clone `github.com/steery-dev/guard` at `steery version --guard`.
    - Run `scripts/verify-macos-macho.sh /Applications/Steery.app` (or Linux `cosign verify-blob` + `sha256sum`): checks external-root Cosign/Rekor log, Apple notarization + Team ID, distinct `dev.steery.ui.locked` bundle ID with **zero** entitlements, and either matches unsigned Mach-O/ELF SHA-256 bit-for-bit OR builds and pairs the customer's self-built Guard (`scripts/build-and-install-self-guard.sh`).
 2. **Step 2 — Static Audit of ~32k LOC Public Guard (+ Signed Drivers)**:
    - Confirms: (a) Seatbelt / Linux `seccomp`+Landlock+`execveat` profiles + external kernel checks; (b) zero keys/tokens/8-password-box inputs cross IPC; (c) deny-by-default audience op firewall + unknown-field default sealing + BYOK zero-plain gate; (d) non-activating WYSIWYS Touch ID + 3-stage overlap watchdog + sanitized `localizedReason`; (e) keyless `SteeryWebHost` with `isLockdownModeEnabled = true` + 5-rule fail-closed `WKContentRuleList` + SOCKSv5 blackhole; (f) zero `os.clipboard_read`, zero `git` in harness registry, templated integrations only.
@@ -432,7 +432,7 @@ Calm, plain English, zero Weave jargon (`intent/principles/privacy-security.md#p
 
 ## 9. Implementation Rollout Plan (Opus's Recommended Order)
 
-1. **PG-0 (Prerequisite)**: Rotate all committed Apple `.p8`/`.p12` keys and remove signing secrets from git before creating fresh `github.com/steery-dev/steery-guard`.
+1. **PG-0 (Prerequisite)**: Rotate all committed Apple `.p8`/`.p12` keys and remove signing secrets from git before creating fresh `github.com/steery-dev/guard`.
 2. **PG-1 (First Code Slice — Starting Now)**: Build clean, zero-cycle `crates/steery-guard-ipc` (canonical 46-op Rust enum, `SignedMemberMessage`, single-use destination-bound `words_handle`, deny-by-default audience op allowlist, 64 KiB frame codec, deterministic `specs/public-guard-ipc-v1.schema.json` + Swift codegen) + foundational `crates/steery-guard-core` (~20k LOC clean Guard core + UniFFI border) + `specs/WORKSPACES.md` update.
 3. **PG-2 (Empirical Mac Sandbox & WebKit Gate)**: Verify updated `gui-windowserver.sb` (whole-bundle read + 7 required `mach-lookup`s + AppleEvents deny + 25 probes across macOS 15/26/27), verify `SteeryWebHost` with `isLockdownModeEnabled = true` (0 UDP / 0 DNS), and run the **1-day `EXHostViewController` inline Guard web view probe**.
 4. **PG-3 (Rust Runtime & CLI Locked Box)**: Wire `SteeryGuard` + locked `steery-engine` on macOS (`strict-headless.sb`) and Linux (`steery-linux-stub` + `execveat` + Landlock + `seccomp` + `PR_SET_DUMPABLE=0`), templated integrations, `folder_id` harness registry (no `git`), `O_NOFOLLOW_ANY`/`RESOLVE_BENEATH`, ANSI stripping, and `steery guard audit --live`.

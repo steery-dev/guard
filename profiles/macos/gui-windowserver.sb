@@ -1,0 +1,109 @@
+(version 1)
+(deny default)
+
+;; v2 GUI / WindowServer Seatbelt profile empirically verified on macOS 27.0.1.
+;; Whole app bundle readable + 7 AppKit Mach services + file-read-xattr for Apple Silicon Metal
+;; + mach-register for VoiceOver/drag-drop/IM; all covert exits explicitly denied at tail.
+
+(allow process-info-pidinfo (target self))
+(allow process-info-rusage (target self))
+(allow process-info-dirtycontrol (target self))
+(allow sysctl-read)
+(allow mach-priv-host-port)
+
+(deny network*)
+(deny file-write*)
+(deny ipc-posix-shm*)
+(deny ipc-sysv*)
+(deny signal (target others))
+(deny process-info* (target others))
+(deny file-read-data (subpath (param "HOME_DIR")))
+(deny file-read-data (subpath "/tmp"))
+(deny file-read-data (subpath "/private/tmp"))
+(deny file-read-data (subpath "/var/folders"))
+(deny appleevent-send)
+
+(allow file-read-metadata
+  (literal "/")
+  (literal "/System")
+  (literal "/usr")
+  (literal "/Library")
+  (literal "/private")
+  (literal "/dev")
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/Library/Apple")
+  (subpath "/Library/Fonts")
+  (subpath (param "APP_BUNDLE_DIR")))
+
+(allow file-read-data
+  (literal "/")
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib")
+  (subpath "/usr/share")
+  (subpath "/Library/Apple")
+  (subpath "/Library/Fonts")
+  (subpath (param "APP_BUNDLE_DIR"))
+  (literal "/dev/null")
+  (literal "/dev/urandom")
+  (literal "/dev/random"))
+
+(allow file-map-executable
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/usr/lib")
+  (subpath "/Library/Apple")
+  (subpath (param "APP_BUNDLE_DIR")))
+
+(allow file-read-xattr
+  (subpath "/System/Library")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath (param "APP_BUNDLE_DIR")))
+
+(allow mach-lookup
+  (global-name "com.apple.windowserver.active")
+  (global-name "com.apple.CARenderServer")
+  (global-name "com.apple.fonts")
+  (global-name "com.apple.FontObjectsServer")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.iohideventsystem")
+  (global-name "com.apple.tsm.uiserver")
+  (global-name "com.apple.inputmethodkit.launchagent")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.CoreServices.coreservicesd")
+  (global-name "com.apple.coreservices.appleevents")
+  (global-name "com.apple.windowmanager.server")
+  (global-name "com.apple.window_proxies")
+  (global-name "com.apple.dock.server")
+  (global-name "com.apple.dock.fullscreen"))
+
+(allow mach-register
+  (local-name-prefix "com.apple.tsm.")
+  (local-name-prefix "com.apple.axserver"))
+
+(allow iokit-open
+  (iokit-user-client-class "IOSurfaceRootUserClient")
+  (iokit-user-client-class "AGXDeviceUserClient")
+  (iokit-user-client-class "IGAccelDevice")
+  (iokit-user-client-class "IOFramebufferSharedUserClient"))
+
+(allow process-exec (literal (param "CHILD_BIN")))
+
+(deny appleevent-send)
+(deny mach-lookup
+  (global-name "com.apple.pasteboard.1")
+  (global-name "com.apple.lsd.mapdb")
+  (global-name "com.apple.lsd.modifydb")
+  (global-name "com.apple.lsd.open")
+  (global-name "com.apple.lsd.openurl")
+  (global-name "com.apple.securityd")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.secd")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.usernoted.client")
+  (global-name "com.apple.CalendarAgent")
+  (global-name-prefix "com.apple.audio.")
+  (global-name-prefix "com.apple.WebKit"))

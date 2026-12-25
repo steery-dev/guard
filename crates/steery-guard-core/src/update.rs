@@ -65,7 +65,7 @@ impl SignedGuardManifest {
 
     pub fn git_commit_url(&self) -> String {
         format!(
-            "https://github.com/steery-dev/steery-guard/commit/{}",
+            "https://github.com/steery-dev/guard/commit/{}",
             self.git_commit
         )
     }

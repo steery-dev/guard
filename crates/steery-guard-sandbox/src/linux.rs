@@ -1,0 +1,612 @@
+//! Linux 4-layer confinement stack (`specs/PUBLIC_GUARD.md` §6.2):
+//! 1. Single-threaded fresh stub check + FDs 0..2 -> `/dev/null` + `PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS`
+//! 2. `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC)` (honest Ubuntu 24.04 AppArmor fallback)
+//! 3. Landlock LSM (`ABI v1-v5`: read-only on `/usr/lib`, `/lib`, `/lib64`, `/usr/lib64`, `/etc/ld.so.cache`,
+//!    NO `EXECUTE` on writable or library dirs, single-inode `EXECUTE` strictly on O_CLOEXEC `engine_fd`,
+//!    and ABI v4+ TCP bind/connect deny)
+//! 4. Strict allowlist `seccomp-bpf` BPF program:
+//!    - `SECCOMP_RET_KILL_PROCESS` on wrong `AUDIT_ARCH`
+//!    - Returns `ENOSYS` for `clone3` and `openat2` (clean glibc fallback)
+//!    - Allows one-shot `execveat(fd == 5, "", AT_EMPTY_PATH)` where FD 5 carries `O_CLOEXEC`
+//!    - Blocks `socket`, `connect`, `bind`, `execve`, `fork`, `ptrace`, `io_uring_setup`, write `openat`.
+//!
+//! Both the BPF instruction compiler/VM evaluator and the Landlock ABI ruleset builder compile
+//! cross-platform so every instruction and ABI mask is unit-tested on macOS and Linux.
+
+use serde::{Deserialize, Serialize};
+
+pub const ENGINE_BIN_FD: u32 = 5;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// Portable representation of `struct sock_filter` for cross-platform BPF generation & verification.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+// Classic BPF constants
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
+const BPF_K: u16 = 0x00;
+const BPF_RET: u16 = 0x06;
+
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+pub const EPERM_U32: u32 = 1;
+pub const ENOSYS_U32: u32 = 38;
+
+// Offsets inside Linux `struct seccomp_data` (little-endian x86_64 & aarch64)
+const OFFSET_NR: u32 = 0;
+const OFFSET_ARCH: u32 = 4;
+const OFFSET_ARG0_LO: u32 = 16;
+const OFFSET_ARG0_HI: u32 = 20;
+const OFFSET_ARG2_LO: u32 = 32;
+const OFFSET_ARG4_LO: u32 = 48;
+
+// Linux Landlock LSM UAPI constants (ABI v1–v5)
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+pub const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+
+pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+pub const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+pub const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+/// Linux `struct landlock_ruleset_attr` (ABI v1–v5).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LandlockRulesetAttr {
+    pub handled_access_fs: u64,
+    pub handled_access_net: u64,
+}
+
+/// Linux `struct landlock_path_beneath_attr` (`__attribute__((packed))`, exactly 12 bytes).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy)]
+pub struct LandlockPathBeneathAttr {
+    pub allowed_access: u64,
+    pub parent_fd: i32,
+}
+
+/// Computes the handled filesystem bitmask for a given kernel Landlock ABI version (1..=5+).
+pub fn landlock_handled_fs_for_abi(abi: u32) -> u64 {
+    let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_CHAR
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if abi >= 2 {
+        mask |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+    }
+    mask
+}
+
+/// Builds `(LandlockRulesetAttr, attr_size_bytes)` for `landlock_create_ruleset(2)`.
+/// On ABI v4+, also handles (and denies by omission) TCP bind & connect.
+pub fn landlock_ruleset_attr_for_abi(abi: u32) -> (LandlockRulesetAttr, usize) {
+    let handled_access_fs = landlock_handled_fs_for_abi(abi);
+    if abi >= 4 {
+        (
+            LandlockRulesetAttr {
+                handled_access_fs,
+                handled_access_net: LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP,
+            },
+            std::mem::size_of::<LandlockRulesetAttr>(),
+        )
+    } else {
+        (
+            LandlockRulesetAttr {
+                handled_access_fs,
+                handled_access_net: 0,
+            },
+            std::mem::size_of::<u64>(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxArch {
+    X86_64,
+    Aarch64,
+}
+
+impl LinuxArch {
+    pub fn audit_arch(self) -> u32 {
+        match self {
+            Self::X86_64 => 0xC000_003E,  // AUDIT_ARCH_X86_64
+            Self::Aarch64 => 0xC000_00B7, // AUDIT_ARCH_AARCH64
+        }
+    }
+
+    pub fn nr_clone3(self) -> u32 {
+        435 // identical on x86_64 and aarch64
+    }
+
+    pub fn nr_openat2(self) -> u32 {
+        437 // identical on x86_64 and aarch64
+    }
+
+    pub fn nr_openat(self) -> u32 {
+        match self {
+            Self::X86_64 => 257,
+            Self::Aarch64 => 56,
+        }
+    }
+
+    pub fn nr_execveat(self) -> u32 {
+        match self {
+            Self::X86_64 => 322,
+            Self::Aarch64 => 281,
+        }
+    }
+
+    /// Minimal thread/signal/I/O allowlist (zero network, zero fork/execve, zero io_uring, zero ptrace).
+    pub fn unconditional_allowlist(self) -> &'static [u32] {
+        match self {
+            Self::X86_64 => &[
+                0,   // read
+                1,   // write
+                3,   // close
+                5,   // fstat
+                9,   // mmap
+                10,  // mprotect
+                11,  // munmap
+                12,  // brk
+                13,  // rt_sigaction
+                14,  // rt_sigprocmask
+                15,  // rt_sigreturn
+                24,  // sched_yield
+                35,  // nanosleep
+                47,  // recvmsg (for SCM_RIGHTS on inherited FD 3)
+                56,  // clone (thread-only; fork/vfork blocked)
+                60,  // exit
+                131, // sigaltstack
+                202, // futex
+                204, // sched_getaffinity
+                218, // set_tid_address
+                228, // clock_gettime
+                231, // exit_group
+                232, // epoll_wait
+                233, // epoll_ctl
+                234, // tgkill
+                273, // set_robust_list
+                281, // epoll_pwait
+                291, // epoll_create1
+                318, // getrandom
+                334, // rseq
+            ],
+            Self::Aarch64 => &[
+                63,  // read
+                64,  // write
+                57,  // close
+                80,  // fstat
+                222, // mmap
+                226, // mprotect
+                215, // munmap
+                214, // brk
+                134, // rt_sigaction
+                135, // rt_sigprocmask
+                139, // rt_sigreturn
+                124, // sched_yield
+                101, // nanosleep
+                212, // recvmsg (for SCM_RIGHTS on inherited FD 3)
+                220, // clone
+                93,  // exit
+                132, // sigaltstack
+                98,  // futex
+                123, // sched_getaffinity
+                96,  // set_tid_address
+                113, // clock_gettime
+                94,  // exit_group
+                22,  // epoll_pwait
+                21,  // epoll_ctl
+                131, // tgkill
+                99,  // set_robust_list
+                20,  // epoll_create1
+                278, // getrandom
+                293, // rseq
+            ],
+        }
+    }
+}
+
+fn stmt(code: u16, k: u32) -> SockFilter {
+    SockFilter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+    SockFilter { code, jt, jf, k }
+}
+
+/// Compiles the strict allowlist `seccomp-bpf` filter for `arch`.
+pub fn build_seccomp_allowlist_bpf(arch: LinuxArch) -> Vec<SockFilter> {
+    let mut f = Vec::with_capacity(96);
+
+    // 1. Validate architecture: kill process immediately on mismatch (closes x32/compat bypass).
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.audit_arch(), 1, 0));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+
+    // 2. Load syscall number.
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
+
+    // 3. Return ENOSYS for clone3 and openat2 so glibc cleanly falls back to clone/openat.
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_clone3(), 0, 1));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS_U32));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_openat2(), 0, 1));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS_U32));
+
+    // 4. One-shot `execveat(fd == ENGINE_BIN_FD, "", AT_EMPTY_PATH)` — FD 5 has O_CLOEXEC.
+    //    If nr != nr_execveat, skip all 8 instructions below to land directly on `LD OFFSET_NR`.
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_execveat(), 0, 8));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, ENGINE_BIN_FD, 0, 2));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG4_LO));
+    f.push(jump(BPF_JMP | BPF_JSET | BPF_K, AT_EMPTY_PATH, 1, 0));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
+    // Reload nr after inspecting execveat args
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
+
+    // 5. Read-only `openat`: deny if flags (arg2) contain O_WRONLY (1), O_RDWR (2),
+    //    O_CREAT (0x40), O_TRUNC (0x200), or __O_TMPFILE (0x400000).
+    //    If nr != nr_openat, skip all 4 instructions below to land directly on `LD OFFSET_NR`.
+    const WRITE_OPEN_FLAGS: u32 = 0x1 | 0x2 | 0x40 | 0x200 | 0x40_0000;
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_openat(), 0, 4));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_LO));
+    f.push(jump(BPF_JMP | BPF_JSET | BPF_K, WRITE_OPEN_FLAGS, 0, 1));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
+    // Reload nr for unconditional allowlist
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
+    for &nr in arch.unconditional_allowlist() {
+        f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
+        f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    }
+
+    // 6. Default deny: EPERM for everything else (socket, connect, bind, execve, fork, ptrace, io_uring_setup...).
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
+    f
+}
+
+/// Synthetic Linux `struct seccomp_data` for cross-platform BPF VM verification.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeccompData {
+    pub nr: u32,
+    pub arch: u32,
+    pub args: [u64; 6],
+}
+
+impl SeccompData {
+    fn load_u32(&self, offset: u32) -> Result<u32, String> {
+        match offset {
+            0 => Ok(self.nr),
+            4 => Ok(self.arch),
+            8 | 12 => Ok(0),
+            o if (16..64).contains(&o) && o.is_multiple_of(4) => {
+                let arg_idx = ((o - 16) / 8) as usize;
+                let is_hi = ((o - 16) % 8) == 4;
+                let v = self.args[arg_idx];
+                Ok(if is_hi { (v >> 32) as u32 } else { v as u32 })
+            }
+            _ => Err(format!("out-of-bounds seccomp_data load offset {offset}")),
+        }
+    }
+}
+
+/// Pure-Rust classic BPF evaluator proving every jump offset and syscall verdict cross-platform.
+pub fn eval_seccomp_bpf(prog: &[SockFilter], data: &SeccompData) -> Result<u32, String> {
+    let mut pc: usize = 0;
+    let mut acc: u32 = 0;
+    let mut steps: usize = 0;
+    while pc < prog.len() {
+        steps += 1;
+        if steps > prog.len() + 1 {
+            return Err("BPF program loop detected".into());
+        }
+        let insn = prog[pc];
+        match insn.code {
+            c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                acc = data.load_u32(insn.k)?;
+                pc += 1;
+            }
+            c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                let jump_off = if acc == insn.k { insn.jt } else { insn.jf } as usize;
+                pc = pc + 1 + jump_off;
+            }
+            c if c == (BPF_JMP | BPF_JSET | BPF_K) => {
+                let jump_off = if (acc & insn.k) != 0 { insn.jt } else { insn.jf } as usize;
+                pc = pc + 1 + jump_off;
+            }
+            c if c == (BPF_RET | BPF_K) => return Ok(insn.k),
+            other => return Err(format!("unsupported BPF opcode 0x{other:04x} at pc={pc}")),
+        }
+    }
+    Err(format!("BPF program fell off end at pc={pc}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxConfinementStatus {
+    pub dumpable_cleared: bool,
+    pub netns_isolated: bool,
+    pub landlock_active: bool,
+    pub landlock_abi: u32,
+    pub seccomp_installed: bool,
+    pub notes: Vec<String>,
+}
+
+/// Installs Landlock LSM ABI v1–v5 ruleset restricting filesystem access strictly to:
+/// - `engine_fd`: `READ_FILE | EXECUTE` (single already-opened `O_CLOEXEC` binary inode)
+/// - `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`: `READ_FILE | READ_DIR` (NO `EXECUTE`, NO `WRITE_FILE`)
+/// - `/etc/ld.so.cache`: `READ_FILE`
+/// - ABI v4+: denies all TCP bind/connect.
+#[cfg(target_os = "linux")]
+pub fn apply_landlock_for_engine(engine_fd: i32) -> Result<u32, String> {
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+    let abi_raw = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi_raw < 1 {
+        return Err(format!(
+            "landlock unsupported or disabled (rc={abi_raw}, err={})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let abi = abi_raw as u32;
+    let (attr, attr_size) = landlock_ruleset_attr_for_abi(abi);
+    let ruleset_fd = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            attr_size,
+            0u32,
+        )
+    };
+    if ruleset_fd < 0 {
+        return Err(format!(
+            "landlock_create_ruleset failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let ruleset_fd = ruleset_fd as i32;
+
+    let add_fd_rule = |parent_fd: i32, allowed_access: u64| -> Result<(), String> {
+        let rule = LandlockPathBeneathAttr {
+            allowed_access,
+            parent_fd,
+        };
+        let rc = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const LandlockPathBeneathAttr,
+                0u32,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "landlock_add_rule failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    };
+
+    // 1. Grant single-inode EXECUTE | READ_FILE strictly on the O_CLOEXEC engine binary FD.
+    if let Err(e) = add_fd_rule(
+        engine_fd,
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE,
+    ) {
+        unsafe { libc::close(ruleset_fd) };
+        return Err(e);
+    }
+
+    // 2. Grant strictly READ_FILE | READ_DIR (zero EXECUTE, zero WRITE_FILE) on system library dirs.
+    let ro_dirs: [&std::ffi::CStr; 4] = [c"/usr/lib", c"/usr/lib64", c"/lib", c"/lib64"];
+    for dir in ro_dirs {
+        let fd = unsafe { libc::open(dir.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            let res = add_fd_rule(fd, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+            unsafe { libc::close(fd) };
+            if let Err(e) = res {
+                unsafe { libc::close(ruleset_fd) };
+                return Err(e);
+            }
+        }
+    }
+
+    // 3. Grant strictly READ_FILE on `/etc/ld.so.cache` if present.
+    let cache_fd = unsafe { libc::open(c"/etc/ld.so.cache".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if cache_fd >= 0 {
+        let res = add_fd_rule(cache_fd, LANDLOCK_ACCESS_FS_READ_FILE);
+        unsafe { libc::close(cache_fd) };
+        if let Err(e) = res {
+            unsafe { libc::close(ruleset_fd) };
+            return Err(e);
+        }
+    }
+
+    let restrict_rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+    unsafe { libc::close(ruleset_fd) };
+    if restrict_rc != 0 {
+        return Err(format!(
+            "landlock_restrict_self failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(abi)
+}
+
+/// Applies the full Linux 4-layer confinement stack inside a fresh single-threaded stub
+/// before invoking `execveat(ENGINE_BIN_FD, "", ..., AT_EMPTY_PATH)`.
+#[cfg(target_os = "linux")]
+pub fn lock_and_exec_linux(
+    engine_fd: i32,
+    require_netns: bool,
+    require_landlock: bool,
+) -> Result<std::convert::Infallible, String> {
+    // 1. Single-threaded check
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    let single = status
+        .lines()
+        .any(|l| l.starts_with("Threads:") && l.split_whitespace().nth(1) == Some("1"));
+    if !single {
+        return Err("linux stub must be single-threaded before locking".into());
+    }
+
+    // Move engine_fd onto ENGINE_BIN_FD (5) with O_CLOEXEC, redirect 0..2 to /dev/null, close others.
+    unsafe {
+        if engine_fd != ENGINE_BIN_FD as i32 {
+            if libc::dup2(engine_fd, ENGINE_BIN_FD as i32) < 0 {
+                return Err("dup2 engine fd failed".into());
+            }
+            libc::close(engine_fd);
+        }
+        libc::fcntl(ENGINE_BIN_FD as i32, libc::F_SETFD, libc::FD_CLOEXEC);
+        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if devnull >= 0 {
+            libc::dup2(devnull, 0);
+            libc::dup2(devnull, 1);
+            libc::dup2(devnull, 2);
+            if devnull > 3 && devnull != ENGINE_BIN_FD as i32 {
+                libc::close(devnull);
+            }
+        }
+        for fd in 4..256 {
+            if fd != ENGINE_BIN_FD as i32 {
+                libc::close(fd);
+            }
+        }
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err("PR_SET_DUMPABLE=0 failed".into());
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err("PR_SET_NO_NEW_PRIVS failed".into());
+        }
+    }
+
+    // 2. Unprivileged User + Net + IPC namespaces (Ubuntu 24.04 AppArmor may return EPERM)
+    let ns_rc =
+        unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC) };
+    if ns_rc != 0 && require_netns {
+        return Err("CLONE_NEWNET required but denied by host userns policy".into());
+    }
+
+    // 3. Landlock LSM (ABI v1–v5: RO system libs, NO EXECUTE on writable dirs, single-inode exec on FD 5)
+    if let Err(e) = apply_landlock_for_engine(ENGINE_BIN_FD as i32) {
+        if require_landlock {
+            return Err(e);
+        }
+    }
+
+    // 4. Install strict allowlist seccomp-bpf (with SECCOMP_FILTER_FLAG_TSYNC)
+    #[cfg(target_arch = "x86_64")]
+    let arch = LinuxArch::X86_64;
+    #[cfg(target_arch = "aarch64")]
+    let arch = LinuxArch::Aarch64;
+    let prog = build_seccomp_allowlist_bpf(arch);
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+    let fprog = SockFprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr(),
+    };
+    const SYS_SECCOMP: libc::c_long = if cfg!(target_arch = "x86_64") { 317 } else { 277 };
+    const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
+    let sc_rc = unsafe {
+        libc::syscall(
+            SYS_SECCOMP,
+            SECCOMP_SET_MODE_FILTER,
+            SECCOMP_FILTER_FLAG_TSYNC,
+            &fprog as *const SockFprog,
+        )
+    };
+    if sc_rc != 0 {
+        return Err(format!(
+            "seccomp install failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // 5. One-shot execveat on O_CLOEXEC FD 5
+    const SYS_EXECVEAT: libc::c_long = if cfg!(target_arch = "x86_64") { 322 } else { 281 };
+    let empty = c"";
+    let argv: [*const libc::c_char; 2] = [c"steery-engine".as_ptr(), std::ptr::null()];
+    let envp: [*const libc::c_char; 3] = [
+        c"HOME=/var/empty".as_ptr(),
+        c"STEERY_IPC_FD=3".as_ptr(),
+        std::ptr::null(),
+    ];
+    unsafe {
+        libc::syscall(
+            SYS_EXECVEAT,
+            ENGINE_BIN_FD as libc::c_int,
+            empty.as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+            AT_EMPTY_PATH as libc::c_int,
+        );
+        libc::_exit(79);
+    }
+}

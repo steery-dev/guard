@@ -1,5 +1,5 @@
 //! `SignedMemberMessage` ("sent from a member's trusted device") and single-use,
-//! destination-bound `WordsHandleStore` (closing Opus Flaw #2).
+//! destination-bound `WordsHandleStore`.
 
 use std::collections::{HashMap, HashSet};
 

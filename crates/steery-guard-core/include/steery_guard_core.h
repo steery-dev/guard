@@ -11,13 +11,14 @@ extern "C" {
 
 char *steery_guard_verify_chain_json(
     const char *entries_json,
+    const char *expected_workspace_id,
     const char *pinned_genesis,
     const char *pinned_head
 );
 
 char *steery_guard_verify_update_json(
     const char *manifest_json,
-    const char *root_pk_b64,
+    const char *roots_json,
     const char *binary_bytes_b64,
     uint64_t installed_seq,
     bool manual_approval

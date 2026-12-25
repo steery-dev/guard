@@ -121,7 +121,7 @@ impl GuardEnvelope {
     }
 }
 
-/// Fail-closed default field sealer (closing Opus Flaw #15):
+/// Fail-closed default field sealer:
 /// Any key NOT listed in `allowed_plain_fields` is encrypted under `root` before egress.
 pub fn seal_unknown_fields_default(
     arguments: &mut serde_json::Map<String, serde_json::Value>,

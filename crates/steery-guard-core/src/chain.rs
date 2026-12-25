@@ -1,5 +1,6 @@
-//! Zero-cycle `trust_chain` verifier with explicit `self_built_device` enrollment class
-//! (closing Opus Flaw #11 & #14).
+//! Zero-cycle `trust_chain` verifier with workspace-ID binding, self-enrollment or
+//! member-quorum authorization, non-empty member-set protection, and explicit
+//! `self_built_device` enrollment class.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +20,8 @@ pub enum ChainError {
     Empty,
     #[error("unsupported chain version {0}; update Steery Guard")]
     UnsupportedVersion(u8),
+    #[error("genesis workspace_id does not match expected workspace")]
+    WorkspaceMismatch,
     #[error("genesis mismatch against pinned workspace fingerprint")]
     GenesisMismatch,
     #[error("chain rollback: pinned head missing from served chain")]
@@ -27,12 +30,16 @@ pub enum ChainError {
     BrokenHashLink(usize),
     #[error("invalid signature or proof of possession")]
     InvalidSignature,
-    #[error("signer is not a live member-level key")]
+    #[error("signer lacks owner or quorum member-level authorization")]
     UntrustedSigner,
     #[error("self_built_device class is disabled by workspace policy")]
     SelfBuiltDisabled,
     #[error("duplicate or retired member/key id")]
     DuplicateOrRetired,
+    #[error("unknown key id")]
+    UnknownKey,
+    #[error("cannot remove the last live member-level key in a workspace")]
+    CannotRemoveLastMemberKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +47,7 @@ pub enum ChainError {
 pub enum DeviceClass {
     /// Apple-notarized Steery official build (or hardware-attested iPhone).
     OfficialHardware,
-    /// Customer self-built Public Guard enrolled via 1 signed Go from an existing live device.
+    /// Customer self-built Public Guard enrolled via member-authorized Go.
     SelfBuiltDevice,
 }
 
@@ -95,7 +102,6 @@ pub struct ChainEntry {
 
 impl ChainEntry {
     pub fn canonical_body_bytes(&self) -> Vec<u8> {
-        // Stable JSON serialization of tag+fields for deterministic hashing/signing.
         serde_json::to_vec(&(&self.v, &self.prev_head, &self.body))
             .expect("chain entry serializes")
     }
@@ -151,9 +157,39 @@ fn decode_verifying_key(b64: &str) -> Result<VerifyingKey, ChainError> {
     VerifyingKey::from_sec1_bytes(&raw).map_err(|_| ChainError::InvalidSignature)
 }
 
+fn live_member_quorum_threshold(live_keys: &HashMap<String, LiveDeviceKey>) -> usize {
+    let distinct_members: HashSet<Uuid> = live_keys
+        .values()
+        .filter(|k| k.level == KeyLevel::Member)
+        .map(|k| k.member)
+        .collect();
+    (distinct_members.len() / 2) + 1
+}
+
+fn verified_approving_members(
+    entry: &ChainEntry,
+    live_keys: &HashMap<String, LiveDeviceKey>,
+    exclude_key_id: Option<&str>,
+) -> HashSet<Uuid> {
+    let mut approvers = HashSet::new();
+    for sig in &entry.signatures {
+        if exclude_key_id == Some(sig.key_id.as_str()) {
+            continue;
+        }
+        if let Some(k) = live_keys.get(&sig.key_id)
+            && k.level == KeyLevel::Member
+            && entry.verify_sig(sig, &k.verifying_key).is_ok()
+        {
+            approvers.insert(k.member);
+        }
+    }
+    approvers
+}
+
 impl VerifiedChain {
     pub fn verify(
         entries: &[ChainEntry],
+        expected_workspace_id: Uuid,
         pinned_genesis: Option<&str>,
         pinned_head: Option<&str>,
     ) -> Result<Self, ChainError> {
@@ -172,6 +208,9 @@ impl VerifiedChain {
             if entry.v != CHAIN_VERSION {
                 return Err(ChainError::UnsupportedVersion(entry.v));
             }
+            if idx == 0 && !matches!(entry.body, ChainEntryBody::Genesis { .. }) {
+                return Err(ChainError::GenesisMismatch);
+            }
             if entry.prev_head != prev_hash {
                 return Err(ChainError::BrokenHashLink(idx));
             }
@@ -187,6 +226,9 @@ impl VerifiedChain {
                 } => {
                     if idx != 0 {
                         return Err(ChainError::GenesisMismatch);
+                    }
+                    if *ws != expected_workspace_id {
+                        return Err(ChainError::WorkspaceMismatch);
                     }
                     let vk = decode_verifying_key(public_key_sec1_b64)?;
                     let sig = entry
@@ -236,15 +278,12 @@ impl VerifiedChain {
                         .ok_or(ChainError::InvalidSignature)?;
                     entry.verify_sig(pop_sig, &new_vk)?;
 
-                    // Plus 1 hard Member-level signature from an already-live device.
-                    let approver_ok = entry.signatures.iter().any(|s| {
-                        s.key_id != *key_id
-                            && live_keys.get(&s.key_id).is_some_and(|k| {
-                                k.level == KeyLevel::Member
-                                    && entry.verify_sig(s, &k.verifying_key).is_ok()
-                            })
-                    });
-                    if !approver_ok {
+                    // Require EITHER self-enrollment by `member`'s own live Member-level key
+                    // OR a majority quorum of distinct live Member-level owners.
+                    let approvers = verified_approving_members(entry, &live_keys, Some(key_id));
+                    let quorum = live_member_quorum_threshold(&live_keys);
+                    let authorized = approvers.contains(member) || approvers.len() >= quorum;
+                    if !authorized {
                         return Err(ChainError::UntrustedSigner);
                     }
                     live_keys.insert(
@@ -258,15 +297,25 @@ impl VerifiedChain {
                         },
                     );
                 }
-                ChainEntryBody::DeviceRemoved { key_id, .. } => {
-                    let approver_ok = entry.signatures.iter().any(|s| {
-                        live_keys.get(&s.key_id).is_some_and(|k| {
-                            k.level == KeyLevel::Member
-                                && entry.verify_sig(s, &k.verifying_key).is_ok()
-                        })
-                    });
-                    if !approver_ok {
+                ChainEntryBody::DeviceRemoved { member, key_id } => {
+                    let target = live_keys.get(key_id).ok_or(ChainError::UnknownKey)?;
+                    if target.member != *member {
                         return Err(ChainError::UntrustedSigner);
+                    }
+                    let approvers = verified_approving_members(entry, &live_keys, None);
+                    let quorum = live_member_quorum_threshold(&live_keys);
+                    let authorized = approvers.contains(member) || approvers.len() >= quorum;
+                    if !authorized {
+                        return Err(ChainError::UntrustedSigner);
+                    }
+                    if target.level == KeyLevel::Member {
+                        let remaining_member_keys = live_keys
+                            .values()
+                            .filter(|k| k.level == KeyLevel::Member && k.key_id != *key_id)
+                            .count();
+                        if remaining_member_keys == 0 {
+                            return Err(ChainError::CannotRemoveLastMemberKey);
+                        }
                     }
                     live_keys.remove(key_id);
                     retired_keys.insert(key_id.clone());
@@ -274,13 +323,9 @@ impl VerifiedChain {
                 ChainEntryBody::SetSelfBuiltPolicy {
                     allow_self_built_devices,
                 } => {
-                    let approver_ok = entry.signatures.iter().any(|s| {
-                        live_keys.get(&s.key_id).is_some_and(|k| {
-                            k.level == KeyLevel::Member
-                                && entry.verify_sig(s, &k.verifying_key).is_ok()
-                        })
-                    });
-                    if !approver_ok {
+                    let approvers = verified_approving_members(entry, &live_keys, None);
+                    let quorum = live_member_quorum_threshold(&live_keys);
+                    if approvers.len() < quorum {
                         return Err(ChainError::UntrustedSigner);
                     }
                     allow_self_built = *allow_self_built_devices;

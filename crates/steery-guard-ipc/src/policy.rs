@@ -286,21 +286,61 @@ impl PlainJudgeBudget {
     }
 }
 
-/// Keys in server JSON responses that may carry sensitive values and must be replaced with
-/// opaque Guard handles before forwarding to a Locked Box.
-const SECRET_RESPONSE_KEYS: &[&str] = &[
+/// Normalized (lowercase, `_` and `-` stripped) JSON response key names that may carry
+/// sensitive credentials and must be replaced with opaque Guard handles before forwarding
+/// to a Locked Box (covers snake_case, camelCase, PascalCase, and HTTP header spellings).
+const NORMALIZED_SECRET_KEYS: &[&str] = &[
     "secret",
-    "secret_value",
+    "secretvalue",
     "token",
-    "access_token",
-    "refresh_token",
-    "client_secret",
-    "api_key",
-    "private_key",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "bottoken",
+    "apptoken",
+    "bearertoken",
+    "clientsecret",
+    "oauthsecret",
+    "apikey",
+    "xapikey",
+    "privatekey",
+    "signingkey",
+    "secretkey",
     "password",
+    "passwd",
     "bearer",
-    "sealed_secret",
+    "sealedsecret",
+    "authorization",
+    "cookie",
+    "setcookie",
+    "jwt",
 ];
+
+const NORMALIZED_SECRET_SUFFIXES: &[&str] = &[
+    "secret",
+    "token",
+    "apikey",
+    "privatekey",
+    "signingkey",
+    "password",
+    "passwd",
+    "jwt",
+    "cookie",
+];
+
+fn normalize_response_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn is_sensitive_response_key(key: &str) -> bool {
+    let norm = normalize_response_key(key);
+    NORMALIZED_SECRET_KEYS.contains(&norm.as_str())
+        || NORMALIZED_SECRET_SUFFIXES.iter().any(|s| norm.ends_with(s))
+}
 
 /// Recursively replaces secret-bearing string fields in a JSON response with opaque
 /// `{"$guard_secret_handle": "<uuid>"}` placeholders, invoking `mint` to retain the raw secret
@@ -312,11 +352,7 @@ where
     match value {
         serde_json::Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                let lower = k.to_ascii_lowercase();
-                let is_secret_key = SECRET_RESPONSE_KEYS
-                    .iter()
-                    .any(|s| lower == *s || lower.ends_with(&format!("_{s}")));
-                if is_secret_key
+                if is_sensitive_response_key(k)
                     && let serde_json::Value::String(raw) = v
                     && !raw.is_empty()
                 {

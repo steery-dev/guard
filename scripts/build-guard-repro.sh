@@ -102,7 +102,7 @@ hash_file() {
     tmp="$(mktemp)"
     cp "$f" "$tmp"
     # Strip ad-hoc or linker-applied LC_CODE_SIGNATURE on macOS Mach-O binaries before hashing.
-    if file "$tmp" | grep -q "Mach-O"; then
+    if file "$tmp" | grep "Mach-O" >/dev/null; then
       codesign --remove-signature "$tmp" 2>/dev/null || true
     fi
     local h

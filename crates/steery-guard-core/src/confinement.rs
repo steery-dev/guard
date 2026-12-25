@@ -1,6 +1,7 @@
 //! External OS kernel confinement verification (zero self-reported health),
-//! Guard-owned `FolderRegistry` (opaque `folder_id`s, `O_NOFOLLOW_ANY`/`RESOLVE_BENEATH`),
-//! and `HarnessRegistry` (path + Apple Team ID / signed hash; `git` strictly forbidden).
+//! Guard-owned `FolderRegistry` (opaque `folder_id`s, `O_NOFOLLOW_ANY` / Linux `openat2`
+//! `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` + `libc::O_NOFOLLOW`), and `HarnessRegistry`
+//! (path + Apple Team ID / signed hash; `git` strictly forbidden).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -67,37 +68,116 @@ impl FolderRegistry {
                 _ => return Err(ConfinementError::PathTraversal),
             }
         }
-        let target = root.join(rel);
-        open_no_follow_any(&target)
+        open_readonly_beneath_root(root, rel)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn open_no_follow_any(path: &Path) -> Result<File, ConfinementError> {
+fn open_readonly_beneath_root(root: &Path, rel: &Path) -> Result<File, ConfinementError> {
     use std::os::unix::fs::OpenOptionsExt;
     // macOS `O_NOFOLLOW_ANY` (0x2000_0000): refuses symlinks in ANY path component (closes TOCTOU).
     const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW_ANY)
-        .open(path)
+        .custom_flags(O_NOFOLLOW_ANY | libc::O_CLOEXEC)
+        .open(root.join(rel))
         .map_err(|e| ConfinementError::Io(e.to_string()))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn open_no_follow_any(path: &Path) -> Result<File, ConfinementError> {
+#[cfg(target_os = "linux")]
+fn open_readonly_beneath_root(root: &Path, rel: &Path) -> Result<File, ConfinementError> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const SYS_OPENAT2: libc::c_long = 437; // identical on x86_64 and aarch64 Linux
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x10;
+
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| ConfinementError::PathTraversal)?;
+    let dir_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(ConfinementError::Io(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+
+    let rel_c = CString::new(rel.as_os_str().as_bytes())
+        .map_err(|_| ConfinementError::PathTraversal)?;
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            SYS_OPENAT2,
+            dir_fd,
+            rel_c.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd >= 0 {
+        unsafe { libc::close(dir_fd) };
+        return Ok(unsafe { File::from_raw_fd(fd as i32) });
+    }
+
+    let openat2_err = std::io::Error::last_os_error();
+    if openat2_err.raw_os_error() != Some(libc::ENOSYS) {
+        unsafe { libc::close(dir_fd) };
+        return Err(ConfinementError::Io(openat2_err.to_string()));
+    }
+
+    // Kernel < 5.6 fallback: step component-by-component with arch-correct `libc::O_NOFOLLOW`.
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur_fd = dir_fd;
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(name) = comp else {
+            unsafe { libc::close(cur_fd) };
+            return Err(ConfinementError::PathTraversal);
+        };
+        let seg_c = CString::new(name.as_bytes()).map_err(|_| {
+            unsafe { libc::close(cur_fd) };
+            ConfinementError::PathTraversal
+        })?;
+        let is_last = idx + 1 == comps.len();
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if !is_last {
+            flags |= libc::O_DIRECTORY;
+        }
+        let next_fd = unsafe { libc::openat(cur_fd, seg_c.as_ptr(), flags) };
+        unsafe { libc::close(cur_fd) };
+        if next_fd < 0 {
+            return Err(ConfinementError::Io(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        cur_fd = next_fd;
+    }
+    Ok(unsafe { File::from_raw_fd(cur_fd) })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn open_readonly_beneath_root(root: &Path, rel: &Path) -> Result<File, ConfinementError> {
     use std::os::unix::fs::OpenOptionsExt;
-    // Linux: O_NOFOLLOW (plus openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS in full Linux guard).
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc_o_nofollow())
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join(rel))
         .map_err(|e| ConfinementError::Io(e.to_string()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn libc_o_nofollow() -> i32 {
-    0o400000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +201,10 @@ impl HarnessRegistry {
         };
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
             let lower = name.to_ascii_lowercase();
-            if matches!(lower.as_str(), "git" | "sh" | "bash" | "zsh" | "osascript" | "curl" | "open") {
+            if matches!(
+                lower.as_str(),
+                "git" | "sh" | "bash" | "zsh" | "osascript" | "curl" | "open"
+            ) {
                 return Err(ConfinementError::ForbiddenBinary(lower));
             }
         }
@@ -144,8 +227,8 @@ pub struct ExternalConfinementReport {
     pub detail: String,
 }
 
-/// Verifies externally via macOS `sandbox_check` (or Linux `/proc/<pid>/status`) that `pid`
-/// is actually denied outbound networking by the kernel.
+/// Verifies externally via macOS `sandbox_check` (or Linux `/proc/<pid>/status` + `/proc/<pid>/ns/net`)
+/// that `pid` is actually confined by the kernel.
 #[cfg(target_os = "macos")]
 pub fn verify_peer_confinement(pid: u32) -> Result<ExternalConfinementReport, ConfinementError> {
     use std::ffi::CString;
@@ -185,10 +268,33 @@ pub fn verify_peer_confinement(pid: u32) -> Result<ExternalConfinementReport, Co
             "Seccomp mode != 2 (SECCOMP_MODE_FILTER)".to_string(),
         ));
     }
+
+    // Verify independent network namespace isolation via `/proc/<pid>/ns/net` rather than
+    // inferring kernel network isolation solely from `Seccomp: 2`.
+    let self_netns = std::fs::read_link("/proc/self/ns/net")
+        .map_err(|e| ConfinementError::PeerUnconfined(pid, format!("read self ns/net: {e}")))?;
+    let peer_netns = std::fs::read_link(format!("/proc/{pid}/ns/net"))
+        .map_err(|e| ConfinementError::PeerUnconfined(pid, format!("read peer ns/net: {e}")))?;
+    let netns_isolated = peer_netns != self_netns;
+
+    if !netns_isolated {
+        return Err(ConfinementError::PeerUnconfined(
+            pid,
+            format!(
+                "Seccomp: 2 present but /proc/{pid}/ns/net ({}) matches host netns",
+                peer_netns.display()
+            ),
+        ));
+    }
+
     Ok(ExternalConfinementReport {
         pid,
         network_blocked_by_kernel: true,
-        detail: "linux /proc/<pid>/status confirmed Seccomp: 2".to_string(),
+        detail: format!(
+            "linux Seccomp: 2 + isolated /proc/{pid}/ns/net ({} != {})",
+            peer_netns.display(),
+            self_netns.display()
+        ),
     })
 }
 

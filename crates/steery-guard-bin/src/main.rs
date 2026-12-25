@@ -1,9 +1,10 @@
 //! `steery-guard`: Public Guard supervisor, live confinement auditor, codegen CLI,
-//! `self_built_device` enrollment, opt-in manual update verification, and self-confining
+//! `self_built_device` enrollment, 2-of-N threshold update verification, and self-confining
 //! headless engine launcher (`PolyForm-Shield-1.0.0`).
 
 mod router;
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -17,7 +18,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand};
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use steery_guard_core::chain::{
     CHAIN_VERSION, ChainEntry, ChainEntryBody, ChainError, DeviceClass, KeyLevel, VerifiedChain,
@@ -27,10 +28,11 @@ use steery_guard_core::ffi::{
     steery_guard_strip_terminal_escapes, steery_guard_verify_peer_confinement_json,
 };
 use steery_guard_core::update::{
-    GuardUpdatePolicy, SignedGuardManifest, UpdateError, UpdateVerdict, verify_guard_update,
+    GuardUpdatePolicy, SignedGuardManifest, TrustedRootKeySet, UpdateError, UpdateVerdict,
+    current_target_triple, verify_guard_update,
 };
 use steery_guard_ipc::codegen::{generate_envelope_schema_json, generate_swift_op_enum};
-use steery_guard_ipc::policy::CatalogOpId;
+use steery_guard_ipc::policy::{CatalogOpId, scrub_response_secrets};
 use steery_guard_ipc::{
     BlobPurpose, EnvelopePayload, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
     NetBlobFetch, NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
@@ -66,21 +68,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run live two-process OS confinement + IPC + SCM_RIGHTS + Linux BPF/Landlock + FFI audit.
+    /// Run live two-process OS confinement + IPC + SCM_RIGHTS + Linux BPF/Landlock + FFI + secret scrub audit.
     Audit {
         #[arg(long)]
         live: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Enroll a customer self-built Guard (`self_built_device`) approved by 1 live Member signed Go.
+    /// Enroll a customer self-built Guard (`self_built_device`) approved by member-authorized Go.
     EnrollSelfBuilt {
-        /// Run an offline self-verification proving policy-enabled enrollment and disabled-policy rejection.
+        /// Run offline verification proving workspace binding, self-enroll/quorum, non-empty member guard, and policy rejection.
         #[arg(long)]
         self_verify: bool,
         /// Existing trust_chain entries JSON file to append the enrolled self-built device to.
         #[arg(long)]
         chain: Option<PathBuf>,
+        /// Expected workspace UUID bound to Genesis.
+        #[arg(long)]
+        workspace_id: Option<Uuid>,
         /// Output path for the updated signed trust_chain entries JSON.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -105,7 +110,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Verify slow-track Public Guard updates (`VerifiedAuto` or opt-in `ManualApproval`).
+    /// Verify slow-track Public Guard updates (2-of-N threshold roots, `VerifiedAuto` or opt-in `ManualApproval`).
     Update {
         #[command(subcommand)]
         sub: UpdateCmd,
@@ -139,14 +144,15 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum UpdateCmd {
-    /// Verify a signed slow-track Guard update manifest against an external pinned root key.
+    /// Verify a signed slow-track Guard update manifest against a 2-of-N threshold root key set JSON.
     Check {
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long)]
         binary: PathBuf,
+        /// JSON file `{"threshold":2,"keys":{"root-1":"<sec1-b64url>",...}}`.
         #[arg(long)]
-        root_pk_b64: String,
+        roots_json: PathBuf,
         #[arg(long)]
         installed_seq: u64,
         /// Enable opt-in manual Guard update approval mode (shows commit + Rekor links + local checks).
@@ -158,11 +164,17 @@ enum UpdateCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run offline verification of VerifiedAuto, ManualApproval, anti-rollback, and hash-mismatch checks.
+    /// Run offline verification of 2-of-N quorum, control-char rejection, target binding, anti-rollback, and tamper checks.
     SelfVerify {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Deserialize)]
+struct CliRootKeySet {
+    threshold: usize,
+    keys: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,6 +186,7 @@ struct LiveAuditReport {
     scm_rights_readonly_fd_ok: bool,
     scm_rights_write_denied: bool,
     unauthorized_op_denied: bool,
+    camelcase_secret_scrub_verified: bool,
     linux_bpf_vm_verified: bool,
     linux_landlock_abi_verified: bool,
     ffi_bridge_verified: bool,
@@ -187,6 +200,60 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn generate_p256_key() -> SigningKey {
+    let mut scalar = [0u8; 32];
+    loop {
+        rand::rng().fill_bytes(&mut scalar);
+        if let Ok(sk) = SigningKey::from_slice(&scalar) {
+            return sk;
+        }
+    }
+}
+
+fn verify_camelcase_secret_scrubbing() -> bool {
+    let mut doc = serde_json::json!({
+        "displayName": "Ada",
+        "workspaceId": "01a10ff4-65e3-78a3-b20e-2d1b836a497c",
+        "accessToken": "tok-1",
+        "refreshToken": "tok-2",
+        "apiKey": "key-3",
+        "clientSecret": "sec-4",
+        "privateKey": "priv-5",
+        "idToken": "id-6",
+        "jwt": "jwt-7",
+        "authorization": "Bearer abc",
+        "cookie": "sid=xyz",
+        "sessionToken": "sess-8",
+        "set-cookie": "a=b",
+        "X-Api-Key": "xkey-9"
+    });
+    let mut minted = 0usize;
+    scrub_response_secrets(&mut doc, &mut |_raw| {
+        minted += 1;
+        Uuid::now_v7()
+    });
+    let safe_kept = doc["displayName"] == "Ada"
+        && doc["workspaceId"] == "01a10ff4-65e3-78a3-b20e-2d1b836a497c";
+    let all_scrubbed = [
+        "accessToken",
+        "refreshToken",
+        "apiKey",
+        "clientSecret",
+        "privateKey",
+        "idToken",
+        "jwt",
+        "authorization",
+        "cookie",
+        "sessionToken",
+        "set-cookie",
+        "X-Api-Key",
+    ]
+    .iter()
+    .all(|k| doc[k].get("$guard_secret_handle").and_then(|v| v.as_str()).is_some());
+
+    safe_kept && all_scrubbed && minted == 12
 }
 
 fn verify_linux_bpf_and_landlock() -> (bool, bool, usize, usize) {
@@ -338,6 +405,7 @@ fn main() {
         Cmd::EnrollSelfBuilt {
             self_verify,
             chain,
+            workspace_id,
             out,
             approver_key_id,
             approver_priv_b64,
@@ -352,6 +420,7 @@ fn main() {
             } else {
                 run_enroll_self_built(
                     chain.expect("--chain required"),
+                    workspace_id.expect("--workspace-id required"),
                     out,
                     approver_key_id.expect("--approver-key-id required"),
                     approver_priv_b64.expect("--approver-priv-b64 required"),
@@ -367,7 +436,7 @@ fn main() {
             UpdateCmd::Check {
                 manifest,
                 binary,
-                root_pk_b64,
+                roots_json,
                 installed_seq,
                 manual,
                 local_probe_ok,
@@ -375,7 +444,7 @@ fn main() {
             } => run_update_check(
                 manifest,
                 binary,
-                root_pk_b64,
+                roots_json,
                 installed_seq,
                 manual,
                 local_probe_ok,
@@ -406,55 +475,74 @@ fn run_version(as_json: bool) {
             "protocol_version": PROTOCOL_VERSION,
             "license": "PolyForm-Shield-1.0.0",
             "repo": GUARD_REPO_URL,
+            "target_triple": current_target_triple(),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
     } else {
         println!(
-            "{GUARD_VERSION} (protocol=v{PROTOCOL_VERSION}, license=PolyForm-Shield-1.0.0, repo={GUARD_REPO_URL})"
+            "{GUARD_VERSION} (target={}, protocol=v{PROTOCOL_VERSION}, license=PolyForm-Shield-1.0.0, repo={GUARD_REPO_URL})",
+            current_target_triple()
         );
-    }
-}
-
-fn generate_p256_key() -> SigningKey {
-    let mut scalar = [0u8; 32];
-    loop {
-        rand::rng().fill_bytes(&mut scalar);
-        if let Ok(sk) = SigningKey::from_slice(&scalar) {
-            return sk;
-        }
     }
 }
 
 fn run_enroll_self_verify(as_json: bool) {
     let ws = Uuid::now_v7();
-    let member = Uuid::now_v7();
-    let existing_sk = generate_p256_key();
-    let existing_pk_b64 = URL_SAFE_NO_PAD.encode(existing_sk.verifying_key().to_sec1_bytes());
+    let other_ws = Uuid::now_v7();
+    let member_a = Uuid::now_v7();
+    let member_b = Uuid::now_v7();
+    let a_sk = generate_p256_key();
+    let a_pk_b64 = URL_SAFE_NO_PAD.encode(a_sk.verifying_key().to_sec1_bytes());
 
     let mut genesis = ChainEntry {
         v: CHAIN_VERSION,
         prev_head: String::new(),
         body: ChainEntryBody::Genesis {
             workspace_id: ws,
-            creator: member,
-            key_id: "existing-hardware-key".into(),
-            public_key_sec1_b64: existing_pk_b64,
+            creator: member_a,
+            key_id: "member-a-hw".into(),
+            public_key_sec1_b64: a_pk_b64,
             allow_self_built_devices: true,
         },
         signatures: vec![],
     };
-    genesis.signatures.push(genesis.sign_for_key("existing-hardware-key", &existing_sk));
+    genesis.signatures.push(genesis.sign_for_key("member-a-hw", &a_sk));
     let genesis_hash = genesis.entry_hash();
 
+    // 1. Cross-workspace substitution must fail closed.
+    let wrong_ws_rejected = matches!(
+        VerifiedChain::verify(std::slice::from_ref(&genesis), other_ws, Some(&genesis_hash), None),
+        Err(ChainError::WorkspaceMismatch)
+    );
+
+    // 2. Removing the sole remaining Member key must fail closed.
+    let mut bad_remove_last = ChainEntry {
+        v: CHAIN_VERSION,
+        prev_head: genesis_hash.clone(),
+        body: ChainEntryBody::DeviceRemoved {
+            member: member_a,
+            key_id: "member-a-hw".into(),
+        },
+        signatures: vec![],
+    };
+    bad_remove_last
+        .signatures
+        .push(bad_remove_last.sign_for_key("member-a-hw", &a_sk));
+    let last_member_protected = matches!(
+        VerifiedChain::verify(&[genesis.clone(), bad_remove_last], ws, Some(&genesis_hash), None),
+        Err(ChainError::CannotRemoveLastMemberKey)
+    );
+
+    // 3. Self-built device enrolled by Member A's own signed Go.
     let self_built_sk = generate_p256_key();
     let self_built_pk_b64 = URL_SAFE_NO_PAD.encode(self_built_sk.verifying_key().to_sec1_bytes());
-    let mut add = ChainEntry {
+    let mut add_self_built = ChainEntry {
         v: CHAIN_VERSION,
         prev_head: genesis_hash.clone(),
         body: ChainEntryBody::DeviceAdded {
-            member,
+            member: member_a,
             key_id: "self-built-mac-guard".into(),
             public_key_sec1_b64: self_built_pk_b64,
             level: KeyLevel::Member,
@@ -462,17 +550,75 @@ fn run_enroll_self_verify(as_json: bool) {
         },
         signatures: vec![],
     };
-    // Enrolled via 1 live Member signed Go + proof-of-possession by the new device key (no Apple Team ID needed).
-    add.signatures.push(add.sign_for_key("existing-hardware-key", &existing_sk));
-    add.signatures.push(add.sign_for_key("self-built-mac-guard", &self_built_sk));
+    add_self_built
+        .signatures
+        .push(add_self_built.sign_for_key("member-a-hw", &a_sk));
+    add_self_built
+        .signatures
+        .push(add_self_built.sign_for_key("self-built-mac-guard", &self_built_sk));
 
-    let verified = VerifiedChain::verify(&[genesis.clone(), add.clone()], Some(&genesis_hash), Some(&genesis_hash))
-        .expect("self_built_device enrollment must succeed when policy enabled");
+    let verified = VerifiedChain::verify(
+        &[genesis.clone(), add_self_built.clone()],
+        ws,
+        Some(&genesis_hash),
+        Some(&genesis_hash),
+    )
+    .expect("self_built_device enrollment must succeed when policy enabled");
     let enrolled_ok = verified.allow_self_built_devices
-        && verified.live_keys.get("self-built-mac-guard").map(|k| k.class)
+        && verified
+            .live_keys
+            .get("self-built-mac-guard")
+            .map(|k| k.class)
             == Some(DeviceClass::SelfBuiltDevice);
 
-    // Now verify that when workspace policy disables self-built devices, enrollment fails closed.
+    // 4. Add Member B (valid when Member A is sole member -> quorum=1), then prove Member A
+    //    cannot unilaterally enroll a SECOND Member key for Member B without B or quorum (>=2).
+    let b_sk = generate_p256_key();
+    let b_pk_b64 = URL_SAFE_NO_PAD.encode(b_sk.verifying_key().to_sec1_bytes());
+    let mut add_b = ChainEntry {
+        v: CHAIN_VERSION,
+        prev_head: verified.head_hash.clone(),
+        body: ChainEntryBody::DeviceAdded {
+            member: member_b,
+            key_id: "member-b-hw".into(),
+            public_key_sec1_b64: b_pk_b64,
+            level: KeyLevel::Member,
+            class: DeviceClass::OfficialHardware,
+        },
+        signatures: vec![],
+    };
+    add_b.signatures.push(add_b.sign_for_key("member-a-hw", &a_sk));
+    add_b.signatures.push(add_b.sign_for_key("member-b-hw", &b_sk));
+    let b_hash = add_b.entry_hash();
+
+    let hijack_sk = generate_p256_key();
+    let hijack_pk_b64 = URL_SAFE_NO_PAD.encode(hijack_sk.verifying_key().to_sec1_bytes());
+    let mut hijack_b = ChainEntry {
+        v: CHAIN_VERSION,
+        prev_head: b_hash,
+        body: ChainEntryBody::DeviceAdded {
+            member: member_b,
+            key_id: "rogue-b-key".into(),
+            public_key_sec1_b64: hijack_pk_b64,
+            level: KeyLevel::Member,
+            class: DeviceClass::OfficialHardware,
+        },
+        signatures: vec![],
+    };
+    // Only Member A signs for Member B in a 2-member workspace (quorum = 2) -> MUST FAIL.
+    hijack_b.signatures.push(hijack_b.sign_for_key("member-a-hw", &a_sk));
+    hijack_b.signatures.push(hijack_b.sign_for_key("rogue-b-key", &hijack_sk));
+    let cross_member_hijack_rejected = matches!(
+        VerifiedChain::verify(
+            &[genesis.clone(), add_self_built.clone(), add_b, hijack_b],
+            ws,
+            Some(&genesis_hash),
+            None
+        ),
+        Err(ChainError::UntrustedSigner)
+    );
+
+    // 5. Disabled self-built policy must fail closed.
     let mut disabled_genesis = genesis;
     if let ChainEntryBody::Genesis {
         ref mut allow_self_built_devices,
@@ -484,25 +630,32 @@ fn run_enroll_self_verify(as_json: bool) {
     disabled_genesis.signatures.clear();
     disabled_genesis
         .signatures
-        .push(disabled_genesis.sign_for_key("existing-hardware-key", &existing_sk));
+        .push(disabled_genesis.sign_for_key("member-a-hw", &a_sk));
     let disabled_hash = disabled_genesis.entry_hash();
-    let mut blocked_add = add;
+    let mut blocked_add = add_self_built;
     blocked_add.prev_head = disabled_hash.clone();
     blocked_add.signatures.clear();
     blocked_add
         .signatures
-        .push(blocked_add.sign_for_key("existing-hardware-key", &existing_sk));
+        .push(blocked_add.sign_for_key("member-a-hw", &a_sk));
     blocked_add
         .signatures
         .push(blocked_add.sign_for_key("self-built-mac-guard", &self_built_sk));
     let policy_gate_ok = matches!(
-        VerifiedChain::verify(&[disabled_genesis, blocked_add], Some(&disabled_hash), None),
+        VerifiedChain::verify(&[disabled_genesis, blocked_add], ws, Some(&disabled_hash), None),
         Err(ChainError::SelfBuiltDisabled)
     );
 
-    let all_ok = enrolled_ok && policy_gate_ok;
+    let all_ok = wrong_ws_rejected
+        && last_member_protected
+        && enrolled_ok
+        && cross_member_hijack_rejected
+        && policy_gate_ok;
     let out = serde_json::json!({
+        "wrong_workspace_rejected": wrong_ws_rejected,
+        "last_member_removal_rejected": last_member_protected,
         "self_built_enrolled_with_member_go": enrolled_ok,
+        "cross_member_hijack_rejected": cross_member_hijack_rejected,
         "policy_disabled_rejected": policy_gate_ok,
         "head_hash": verified.head_hash,
         "live_key_count": verified.live_keys.len(),
@@ -521,6 +674,7 @@ fn run_enroll_self_verify(as_json: bool) {
 #[allow(clippy::too_many_arguments)]
 fn run_enroll_self_built(
     chain_path: PathBuf,
+    workspace_id: Uuid,
     out_path: Option<PathBuf>,
     approver_key_id: String,
     approver_priv_b64: String,
@@ -532,8 +686,13 @@ fn run_enroll_self_built(
 ) {
     let raw = std::fs::read_to_string(&chain_path).expect("read trust_chain JSON");
     let mut entries: Vec<ChainEntry> = serde_json::from_str(&raw).expect("parse trust_chain JSON");
-    let before = VerifiedChain::verify(&entries, pinned_genesis.as_deref(), pinned_head.as_deref())
-        .expect("verify existing trust_chain");
+    let before = VerifiedChain::verify(
+        &entries,
+        workspace_id,
+        pinned_genesis.as_deref(),
+        pinned_head.as_deref(),
+    )
+    .expect("verify existing trust_chain");
 
     let priv_bytes = URL_SAFE_NO_PAD
         .decode(&approver_priv_b64)
@@ -566,6 +725,7 @@ fn run_enroll_self_built(
 
     let after = VerifiedChain::verify(
         &entries,
+        workspace_id,
         Some(&before.genesis_hash),
         Some(&before.head_hash),
     )
@@ -596,7 +756,7 @@ fn run_enroll_self_built(
 fn run_update_check(
     manifest_path: PathBuf,
     binary_path: PathBuf,
-    root_pk_b64: String,
+    roots_json_path: PathBuf,
     installed_seq: u64,
     manual: bool,
     local_probe_ok: bool,
@@ -606,17 +766,32 @@ fn run_update_check(
     let manifest: SignedGuardManifest =
         serde_json::from_str(&manifest_raw).expect("parse manifest JSON");
     let binary = std::fs::read(&binary_path).expect("read candidate binary");
-    let pk_raw = URL_SAFE_NO_PAD
-        .decode(&root_pk_b64)
-        .expect("decode root public key");
-    let root_vk = VerifyingKey::from_sec1_bytes(&pk_raw).expect("parse P-256 SEC1 root key");
+    let roots_raw = std::fs::read_to_string(&roots_json_path).expect("read roots JSON");
+    let parsed: CliRootKeySet = serde_json::from_str(&roots_raw).expect("parse roots JSON");
+    let mut keys = BTreeMap::new();
+    for (kid, pk_b64) in parsed.keys {
+        let pk_raw = URL_SAFE_NO_PAD
+            .decode(&pk_b64)
+            .expect("decode root public key");
+        let vk = VerifyingKey::from_sec1_bytes(&pk_raw).expect("parse P-256 SEC1 root key");
+        keys.insert(kid, vk);
+    }
+    let roots = TrustedRootKeySet::new(parsed.threshold, keys).expect("valid threshold root key set");
     let policy = if manual {
         GuardUpdatePolicy::ManualApproval
     } else {
         GuardUpdatePolicy::VerifiedAuto
     };
     let probe = if local_probe_ok { Some(true) } else { None };
-    match verify_guard_update(&manifest, &binary, installed_seq, &root_vk, policy, probe) {
+    match verify_guard_update(
+        &manifest,
+        &binary,
+        installed_seq,
+        current_target_triple(),
+        &roots,
+        policy,
+        probe,
+    ) {
         Ok(verdict) => {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&verdict).unwrap());
@@ -632,8 +807,16 @@ fn run_update_check(
 }
 
 fn run_update_self_verify(as_json: bool) {
-    let root_sk = generate_p256_key();
-    let root_vk = *root_sk.verifying_key();
+    let root1 = generate_p256_key();
+    let root2 = generate_p256_key();
+    let root3 = generate_p256_key();
+    let mut key_map = BTreeMap::new();
+    key_map.insert("root-1".into(), *root1.verifying_key());
+    key_map.insert("root-2".into(), *root2.verifying_key());
+    key_map.insert("root-3".into(), *root3.verifying_key());
+    let roots = TrustedRootKeySet::new(2, key_map).expect("2-of-3 root set");
+
+    let target = current_target_triple();
     let binary = b"steery-guard-reproducible-macho-payload-v1.1.0";
     let sha = hex::encode(Sha256::digest(binary));
     let commit = "c52c822d1d6a483c8f75a7f2e98449b672fa5989".to_string();
@@ -642,23 +825,38 @@ fn run_update_self_verify(as_json: bool) {
         guard_tag: "guard-v1.1.0".into(),
         seq: 2,
         git_commit: commit.clone(),
-        target_triple: "aarch64-apple-darwin".into(),
+        target_triple: target.into(),
         binary_sha256: sha,
         attestation_url: "https://github.com/steery-dev/guard/attestations/1".into(),
         rekor_log_url: "https://search.sigstore.dev/?logIndex=424242".into(),
-        root_signature_der_b64: String::new(),
+        root_signatures: vec![],
     };
-    manifest.sign(&root_sk);
 
+    // 1. Single signature (and duplicate same-key signature) MUST fail 2-of-3 quorum!
+    manifest.sign_with_key("root-1", &root1);
+    let single_rejected = matches!(
+        verify_guard_update(&manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        Err(UpdateError::InsufficientRootSignatures { verified: 1, required: 2 })
+    );
+    let mut dup_manifest = manifest.clone();
+    dup_manifest.sign_with_key("root-1", &root1);
+    let dup_rejected = matches!(
+        verify_guard_update(&dup_manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        Err(UpdateError::InsufficientRootSignatures { verified: 1, required: 2 })
+    );
+
+    // 2. Second distinct root key completes 2-of-3 quorum -> VerifiedAuto & ManualApproval PASS!
+    manifest.sign_with_key("root-2", &root2);
     let auto_ok = matches!(
-        verify_guard_update(&manifest, binary, 1, &root_vk, GuardUpdatePolicy::VerifiedAuto, Some(true)),
-        Ok(UpdateVerdict::ReadyToApplyAuto { .. })
+        verify_guard_update(&manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, Some(true)),
+        Ok(UpdateVerdict::ReadyToApplyAuto { ref checks, .. }) if checks.verified_root_signers == 2
     );
     let manual_res = verify_guard_update(
         &manifest,
         binary,
         1,
-        &root_vk,
+        target,
+        &roots,
         GuardUpdatePolicy::ManualApproval,
         Some(true),
     );
@@ -670,26 +868,55 @@ fn run_update_self_verify(as_json: bool) {
         }) => (
             git_commit_url == format!("https://github.com/steery-dev/guard/commit/{commit}")
                 && checks.root_signature_ok
+                && checks.verified_root_signers == 2
+                && checks.required_root_signers == 2
                 && checks.anti_rollback_ok
+                && checks.target_triple_ok
                 && checks.sha256_ok
                 && checks.local_probe_ok == Some(true),
             git_commit_url,
         ),
         _ => (false, String::new()),
     };
+
+    // 3. Newline/control-char injection in canonical field MUST fail!
+    let mut nl_manifest = manifest.clone();
+    nl_manifest.guard_tag = "guard-v1.1.0\n99".into();
+    let newline_rejected = matches!(
+        verify_guard_update(&nl_manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        Err(UpdateError::InvalidMetadata)
+    );
+
+    // 4. Target triple mismatch MUST fail!
+    let wrong_target_rejected = matches!(
+        verify_guard_update(&manifest, binary, 1, "x86_64-unknown-linux-gnu-other", &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        Err(UpdateError::TargetMismatch { .. })
+    );
+
+    // 5. Rollback & binary tamper MUST fail!
     let rollback_blocked = matches!(
-        verify_guard_update(&manifest, binary, 2, &root_vk, GuardUpdatePolicy::VerifiedAuto, None),
+        verify_guard_update(&manifest, binary, 2, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
         Err(UpdateError::Rollback { candidate: 2, installed: 2 })
     );
     let tamper_blocked = matches!(
-        verify_guard_update(&manifest, b"tampered", 1, &root_vk, GuardUpdatePolicy::VerifiedAuto, None),
+        verify_guard_update(&manifest, b"tampered", 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
         Err(UpdateError::BinaryHashMismatch)
     );
 
-    let all_ok = auto_ok && manual_ok && rollback_blocked && tamper_blocked;
+    let all_ok = single_rejected
+        && dup_rejected
+        && auto_ok
+        && manual_ok
+        && newline_rejected
+        && wrong_target_rejected
+        && rollback_blocked
+        && tamper_blocked;
     let out = serde_json::json!({
-        "verified_auto_ok": auto_ok,
-        "manual_approval_ok": manual_ok,
+        "threshold_2_of_3_auto_ok": auto_ok,
+        "threshold_2_of_3_manual_ok": manual_ok,
+        "single_and_duplicate_sig_rejected": single_rejected && dup_rejected,
+        "newline_injection_rejected": newline_rejected,
+        "wrong_target_rejected": wrong_target_rejected,
         "git_commit_url": commit_url,
         "rollback_blocked": rollback_blocked,
         "binary_tamper_blocked": tamper_blocked,
@@ -772,11 +999,12 @@ fn run_locked_engine_stub() {
 fn run_audit(live: bool, as_json: bool) {
     let (bpf_ok, landlock_ok, x86_insns, arm_insns) = verify_linux_bpf_and_landlock();
     let ffi_ok = verify_ffi_bridge();
+    let scrub_ok = verify_camelcase_secret_scrubbing();
 
     if !live {
-        let ok = bpf_ok && landlock_ok && ffi_ok;
+        let ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok;
         println!(
-            "static audit {} (linux bpf_vm={bpf_ok} x86_64={x86_insns} aarch64={arm_insns}, landlock_abi={landlock_ok}, ffi={ffi_ok})",
+            "static audit {} (linux bpf_vm={bpf_ok} x86_64={x86_insns} aarch64={arm_insns}, landlock_abi={landlock_ok}, ffi={ffi_ok}, scrub={scrub_ok})",
             if ok { "VERIFIED" } else { "FAILED" }
         );
         if !ok {
@@ -832,6 +1060,7 @@ fn run_audit(live: bool, as_json: bool) {
             && ro_ok
             && write_denied
             && unauth_denied
+            && scrub_ok
             && bpf_ok
             && landlock_ok
             && ffi_ok;
@@ -844,6 +1073,7 @@ fn run_audit(live: bool, as_json: bool) {
             scm_rights_readonly_fd_ok: ro_ok,
             scm_rights_write_denied: write_denied,
             unauthorized_op_denied: unauth_denied,
+            camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
             linux_landlock_abi_verified: landlock_ok,
             ffi_bridge_verified: ffi_ok,
@@ -862,7 +1092,7 @@ fn run_audit(live: bool, as_json: bool) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let all_ok = bpf_ok && landlock_ok && ffi_ok;
+        let all_ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok;
         let report = LiveAuditReport {
             platform: std::env::consts::OS,
             external_kernel_confinement: false,
@@ -871,6 +1101,7 @@ fn run_audit(live: bool, as_json: bool) {
             scm_rights_readonly_fd_ok: false,
             scm_rights_write_denied: false,
             unauthorized_op_denied: false,
+            camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
             linux_landlock_abi_verified: landlock_ok,
             ffi_bridge_verified: ffi_ok,

@@ -1,5 +1,5 @@
 //! Zeroizing Guard RAM secret handle store backing all 8 Guard Secret Entry Panel inputs
-//! and server-response secret scrubbing (closing Opus Flaw #4 & #12).
+//! and server-response secret scrubbing.
 
 use std::collections::HashMap;
 

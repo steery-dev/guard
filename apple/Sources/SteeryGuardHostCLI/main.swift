@@ -89,10 +89,10 @@ struct SteeryGuardHostMain {
         let concealedBlocked = GuardPasteHotkeyController.extractSafePastePayload(from: pb) { _ in nil } == nil
 
         pb.clearContents()
-        pb.setString("steery://session/01a2?workspace=01a1", forType: .string)
+        pb.setString("steery://open/example", forType: .string)
         let safePush = GuardPasteHotkeyController.extractSafePastePayload(from: pb) { _ in nil }
-        let plainAllowed = safePush?.textUTF8 == "steery://session/01a2?workspace=01a1"
-        let deeplinkExtracted = safePush?.deeplinkURL == "steery://session/01a2?workspace=01a1"
+        let plainAllowed = safePush?.textUTF8 == "steery://open/example"
+        let deeplinkExtracted = safePush?.deeplinkURL == "steery://open/example"
 
         // 2. Verify URL policy (`slack://`, `x-apple.systempreferences:`, shortened GitHub, closed-box guard).
         let slackDecision = host.urlPolicy.evaluate("slack://channel?team=T1&id=C1", strictMode: false)

@@ -1,11 +1,11 @@
 # Public Guard + Locked Box: Final-Form Architecture, IPC Protocol, and UX/DX Specification (v2)
 
-Status: **v2 implementation-ready spec (approved scope)** — branch `arch/public-guard-final-form` (merged `origin/main` `b1e5843a37`).
+Status: **v2 implementation-ready specification (approved scope)**.
 Incorporates:
-- Empirical macOS 27.0.1 Seatbelt baseline (`origin/trial/mac-locked-box` `e6fbedb0dc3e`).
-- Review 1 (Opus `max` empirical security & architecture review on macOS 26.7.3 — all 16 must-fix flaws closed).
-- Review 2 (empirical UX, interfaces, and Mac app interactions review — all 13 findings and 8 simplifications folded).
-- `@alex`'s 3 locked scope approvals (`steery://request/01a2aca1-e3a1-7fd0-8841-ac436871026c`): `strict_byok_claim`, `store_outside_v1`, and `customer_approved_guard_updates` (convenient everyday verified updates by default + opt-in manual Guard update approval with clickable git commit & attestation links + local checks).
+- Empirical macOS 27.0.1 Seatbelt baseline.
+- Empirical macOS 26.7.3 security & architecture review findings (all 16 must-fix security controls enforced).
+- Empirical UX, interfaces, and Mac app interactions findings (unified ONE-Guard host, unified web picture-tile surface, push-only paste).
+- Locked product scope decisions: `strict_byok_claim`, `store_outside_v1`, and `customer_approved_guard_updates` (convenient everyday verified updates by default + opt-in manual Guard update approval with clickable git commit & attestation links + local checks).
 
 Companion wire schema (generated from one canonical Rust enum `steery-guard-ipc`): [public-guard-ipc-v1.schema.json](public-guard-ipc-v1.schema.json).
 Related specs: [ZERO_KNOWLEDGE.md](ZERO_KNOWLEDGE.md), [TRUST.md](TRUST.md), [SEALED_VALUES.md](SEALED_VALUES.md), [CREDENTIAL_BUNDLES.md](CREDENTIAL_BUNDLES.md), [GATEWAY.md](GATEWAY.md), [MCP_GATEWAY_FINAL.md](MCP_GATEWAY_FINAL.md), [MEETINGS_AND_DOCK.md](MEETINGS_AND_DOCK.md), [MAC.md](MAC.md).
@@ -104,12 +104,10 @@ Customers verify Steery's zero-knowledge and hardware-signing promise without St
 
 ### 2.1 Prerequisite P0: Rotate Committed Apple Signing Keys & Fresh Git History
 
-Before creating `github.com/steery-dev/guard`:
-1. Revoke and rotate **all** Apple signing keys currently committed in `steery-dev/server`:
-   - `deploy/signing/steery-developer-id.p12`, `steery-development.p12`, `steery-distribution.p12`, `steery-mac-installer.p12`
-   - `deploy/private_keys/AuthKey_6SRZM6TKP5.p8`, `AuthKey_UFY8N57R5Q.p8`, `AuthKey_5592LDML35.p8`
-2. Move all signing keys and ASC API keys to hardware-backed/ephemeral ship-host secrets outside git.
-3. Initialize `github.com/steery-dev/guard` as a **brand-new repository with fresh git history** (zero leaked keys, zero internal history).
+Before publishing `github.com/steery-dev/guard`:
+1. Revoke and rotate **all** release signing certificates and App Store Connect API keys previously stored in internal build repositories.
+2. Move all signing certificates and API keys to hardware-backed or ephemeral release-host secrets outside git.
+3. Initialize `github.com/steery-dev/guard` as a **brand-new repository with fresh git history** (zero signing secrets, zero internal history).
 
 ### 2.2 Clean New Rust Core via UniFFI (Eliminating `steery-types` Cycles & Duplicate Swift Crypto)
 
@@ -202,7 +200,7 @@ guard/ (github.com/steery-dev/guard, PolyForm Shield 1.0.0 — ~30k LOC total)
   - `SteeryGuard.app` holds the runtime menu bar item, active meeting recordings, Secure Enclave custody, OpenMLS rings, Holder, and Touch ID sheets — completely eliminating the redundant Mac-app-to-runtime loopback door!
 - **On Linux**: `steery` (Public Guard binary managed by `systemd --user`) spawns locked `steery-engine` over an inherited `socketpair(AF_UNIX, SOCK_STREAM)` (FD 3) and owns `~/.config/steery/run/guard.sock` + TPM 2.0 (`/dev/tpmrm0`).
 
-### 3.2 Closing Every Agent-Shell Escape Vector (Review 1 #1 & #2)
+### 3.2 Closing Every Agent-Shell Escape Vector
 
 Closed `steery-engine` (running inside `strict-headless.sb` on macOS or Linux netns+Landlock+seccomp) CANNOT reach the user's shell directly or indirectly through unconstrained broker RPCs:
 
@@ -284,7 +282,7 @@ Closed `steery-engine` (running inside `strict-headless.sb` on macOS or Linux ne
 
 ### 4.2 Unified Web Airlock (`SteeryWebHost.app`) — Zero WebRTC/DNS Leaks & One Scroller
 
-Review 1 empirically proved WebRTC + STUN sent **8–10 UDP packets + DNS lookup** past v1's 4 barriers, and WebKit rejected regex alternation `(https?|wss?|ftp)` in `WKContentRuleList`. Review 2 identified two saved-intent/UX improvements: preserve unified web charts (`intent/ui/design-system.md#all-charts-use-the-unified-webview-component-library`), open Meadow in the user's browser, keep **one vertical scroller** owned by `SteeryUI`, and collapse 4 web lanes into **one unified web surface**.
+Empirical WebKit testing proved WebRTC + STUN sent **8–10 UDP packets + DNS lookup** past naive content filters, and WebKit rejected regex alternation `(https?|wss?|ftp)` in `WKContentRuleList`. In addition, the Mac design system preserves unified web charts (`intent/ui/design-system.md#all-charts-use-the-unified-webview-component-library`), opens Meadow in the user's browser, keeps **one vertical scroller** owned by `SteeryUI`, and collapses inline web rendering into **one unified web surface**.
 
 #### Five-Layer Keyless `SteeryWebHost.app` Airlock (Empirically Verified 0 UDP / 0 DNS)
 
@@ -430,11 +428,11 @@ Calm, plain English, zero Weave jargon (`intent/principles/privacy-security.md#p
 
 ---
 
-## 9. Implementation Rollout Plan (Opus's Recommended Order)
+## 9. Implementation Rollout Plan
 
-1. **PG-0 (Prerequisite)**: Rotate all committed Apple `.p8`/`.p12` keys and remove signing secrets from git before creating fresh `github.com/steery-dev/guard`.
+1. **PG-0 (Prerequisite)**: Rotate all release signing certificates/API keys outside git before publishing fresh `github.com/steery-dev/guard`.
 2. **PG-1 (First Code Slice — Starting Now)**: Build clean, zero-cycle `crates/steery-guard-ipc` (canonical 46-op Rust enum, `SignedMemberMessage`, single-use destination-bound `words_handle`, deny-by-default audience op allowlist, 64 KiB frame codec, deterministic `specs/public-guard-ipc-v1.schema.json` + Swift codegen) + foundational `crates/steery-guard-core` (~20k LOC clean Guard core + UniFFI border) + `specs/WORKSPACES.md` update.
 3. **PG-2 (Empirical Mac Sandbox & WebKit Gate)**: Verify updated `gui-windowserver.sb` (whole-bundle read + 7 required `mach-lookup`s + AppleEvents deny + 25 probes across macOS 15/26/27), verify `SteeryWebHost` with `isLockdownModeEnabled = true` (0 UDP / 0 DNS), and run the **1-day `EXHostViewController` inline Guard web view probe**.
 4. **PG-3 (Rust Runtime & CLI Locked Box)**: Wire `SteeryGuard` + locked `steery-engine` on macOS (`strict-headless.sb`) and Linux (`steery-linux-stub` + `execveat` + Landlock + `seccomp` + `PR_SET_DUMPABLE=0`), templated integrations, `folder_id` harness registry (no `git`), `O_NOFOLLOW_ANY`/`RESOLVE_BENEATH`, ANSI stripping, and `steery guard audit --live`.
 5. **PG-4 (Unified ONE-Guard Mac App Split)**: Move `BoxShortcut`, `MacAccess`, `MacWindowShots`, `Gather`, `MacDock`, `Dictation`/`MacMeetingAudio`, `MacCalendar`, `TerminalOpen` (Touch ID), `ShareMac`, Guard Secret Entry Panel (all 8 password boxes), overlay-proof Touch ID sheet, `RegisterEventHotKey(Cmd+V)` push paste, per-host URL consent, crash recovery window, and PID-1000 `SteeryLauncher` → `execve(dev.steery.ui.locked)`.
-6. **PG-5 (Updates, Self-Build, Audit Runner & `steery.dev/security`)**: Ship slow Guard update track (default verified + opt-in manual approval with git commit & Rekor links), `self_built_device` chain class, `scripts/audit-agent-verify.sh`, and updated `site/security.html` after `@alex`'s Go.
+6. **PG-5 (Updates, Self-Build, Audit Runner & `steery.dev/security`)**: Ship slow Guard update track (2-of-N threshold root signing, default verified + opt-in manual approval with git commit & Rekor links), `self_built_device` chain class, `scripts/audit-agent-verify.sh`, and updated `site/security.html`.

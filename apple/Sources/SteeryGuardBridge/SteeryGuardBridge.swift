@@ -46,13 +46,16 @@ public enum SteeryGuardCoreFFI {
 
     public static func verifyChain(
         entriesJSON: String,
+        expectedWorkspaceID: String,
         pinnedGenesis: String? = nil,
         pinnedHead: String? = nil
     ) throws -> ChainVerificationResult {
         let rawJSON = entriesJSON.withCString { entriesPtr in
-            withOptionalCString(pinnedGenesis) { genPtr in
-                withOptionalCString(pinnedHead) { headPtr in
-                    takeOwnedString(steery_guard_verify_chain_json(entriesPtr, genPtr, headPtr))
+            expectedWorkspaceID.withCString { wsPtr in
+                withOptionalCString(pinnedGenesis) { genPtr in
+                    withOptionalCString(pinnedHead) { headPtr in
+                        takeOwnedString(steery_guard_verify_chain_json(entriesPtr, wsPtr, genPtr, headPtr))
+                    }
                 }
             }
         }
@@ -61,18 +64,18 @@ public enum SteeryGuardCoreFFI {
 
     public static func verifyUpdateRawJSON(
         manifestJSON: String,
-        rootPublicKeyB64: String,
+        rootsJSON: String,
         binaryBytesB64: String,
         installedSeq: UInt64,
         manualApproval: Bool
     ) -> String {
         manifestJSON.withCString { mPtr in
-            rootPublicKeyB64.withCString { pkPtr in
+            rootsJSON.withCString { rPtr in
                 binaryBytesB64.withCString { binPtr in
                     takeOwnedString(
                         steery_guard_verify_update_json(
                             mPtr,
-                            pkPtr,
+                            rPtr,
                             binPtr,
                             installedSeq,
                             manualApproval

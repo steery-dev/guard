@@ -56,7 +56,7 @@ if [ -d "$TARGET" ] && [[ "$TARGET" == *.app ]]; then
       echo "FAIL: SteeryUI bundle id is '$UI_ID', expected 'dev.steery.ui.locked'" >&2
       exit 1
     fi
-    if echo "$UI_ENT" | grep -qE "keychain-access-groups|application-groups|audio-input|apple-events"; then
+    if grep -qE "keychain-access-groups|application-groups|audio-input|apple-events" <<<"$UI_ENT"; then
       echo "FAIL: SteeryUI carries forbidden TCC/Keychain/AppGroup entitlement" >&2
       exit 1
     fi
@@ -69,7 +69,7 @@ CODESIGN_INFO="$(codesign -dvv "$TARGET" 2>&1 || true)"
 TEAM_ID="$(echo "$CODESIGN_INFO" | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
 SIGN_ID="$(echo "$CODESIGN_INFO" | awk -F= '/^Identifier=/{print $2; exit}')"
 CODESIGN_STRICT="skipped"
-if echo "$CODESIGN_INFO" | grep -q "Signature="; then
+if grep -q "Signature=" <<<"$CODESIGN_INFO"; then
   if codesign --verify --deep --strict "$TARGET" 2>/dev/null; then
     CODESIGN_STRICT="valid"
   else

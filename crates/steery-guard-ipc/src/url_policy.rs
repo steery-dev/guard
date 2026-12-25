@@ -1,4 +1,4 @@
-//! Per-host full-URL consent policy (replaces `KnownLinkSet` per Opus Review 1 & Review 2).
+//! Per-host full-URL consent policy with shortened GitHub/Linear path matching.
 //!
 //! Rules:
 //! - Allowed schemes: `https`, `http`, `mailto`, `steery`, `slack`, `x-apple.systempreferences`.

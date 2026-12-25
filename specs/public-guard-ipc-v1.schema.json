@@ -1,0 +1,629 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://steery.dev/schemas/public-guard-ipc-v1.schema.json",
+  "title": "Steery Public Guard IPC Protocol v1 (v2 — 100% Closed Schema)",
+  "description": "Strict typed wire schema for steery-guard-ipc/v1 generated from canonical Rust crate crates/steery-guard-ipc. Max UTF-8 JSON control frame: 65,536 bytes (64 KiB). Bulk payloads (>64 KiB) use SCM_RIGHTS read-only FD passing or chunk/end stream frames.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "id", "kind", "op", "body"],
+  "properties": {
+    "v": { "const": 1 },
+    "id": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "kind": { "enum": ["req", "res", "evt", "chunk", "end", "cancel", "err"] },
+    "deadline_ms": { "type": "integer", "minimum": 50, "maximum": 300000 },
+    "op": {
+      "enum": [
+        "sys.launcher_ready",
+        "sys.guard_ready",
+        "sys.ping",
+        "sys.shutdown",
+        "sys.ui_navigate",
+        "sys.log",
+        "sys.focus_yield",
+        "net.catalog_call",
+        "net.sse_subscribe",
+        "net.sse_unsubscribe",
+        "net.sse_event",
+        "net.blob_fetch",
+        "net.auth_action",
+        "trust.request_go_sign",
+        "trust.request_entry_cosign",
+        "trust.request_card_answer",
+        "trust.request_onboard_sign",
+        "trust.request_sealed_reveal",
+        "trust.request_secret_input",
+        "trust.request_member_message",
+        "trust.chain_and_recovery",
+        "web.window_open",
+        "web.window_close",
+        "web.surface_render",
+        "web.surface_hover",
+        "web.surface_event",
+        "os.paste_push",
+        "os.clipboard_write",
+        "os.open_url",
+        "os.pick_open_files",
+        "os.pick_save_file",
+        "os.open_terminal",
+        "os.full_control_toggle",
+        "os.audio_control",
+        "os.audio_event",
+        "os.gather_and_calendar",
+        "os.hotkey_event",
+        "os.kv_op",
+        "os.notify_badge",
+        "rt.spawn_harness",
+        "rt.door_deliver_words",
+        "rt.door_event",
+        "rt.fs_read_transcript",
+        "rt.fs_apply_integration",
+        "rt.local_mcp",
+        "rt.update_status"
+      ]
+    },
+    "body": { "type": "object" }
+  },
+  "allOf": [
+    { "if": { "properties": { "kind": { "const": "err" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/ErrorBody" } } } },
+    { "if": { "properties": { "kind": { "const": "chunk" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/StreamChunkBody" } } } },
+    { "if": { "properties": { "kind": { "const": "end" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/StreamEndBody" } } } },
+    { "if": { "properties": { "kind": { "const": "cancel" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/StreamCancelBody" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.launcher_ready" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysLauncherReady" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "sys.guard_ready" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysGuardReady" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.ping" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysPing" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.shutdown" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysShutdown" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "sys.ui_navigate" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysUiNavigate" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "sys.log" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysLog" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.focus_yield" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysFocusYield" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.catalog_call" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetCatalogCall" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.sse_subscribe" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetSseSubscribe" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.sse_unsubscribe" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetSseUnsubscribe" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "net.sse_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetSseEvent" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.blob_fetch" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetBlobFetch" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.auth_action" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetAuthAction" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_go_sign" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustCardRef" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_entry_cosign" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustCardRef" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_card_answer" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestCardAnswer" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_onboard_sign" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestOnboardSign" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_sealed_reveal" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestSealedReveal" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_secret_input" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestSecretInput" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_member_message" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestMemberMessage" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.chain_and_recovery" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustChainAndRecovery" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.window_open" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebWindowOpen" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.window_close" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebWindowClose" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.surface_render" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebSurfaceRender" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.surface_hover" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebSurfaceHover" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "web.surface_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebSurfaceEvent" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "os.paste_push" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsPastePush" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.clipboard_write" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsClipboardWrite" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.open_url" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsOpenUrl" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.pick_open_files" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsPickOpenFiles" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.pick_save_file" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsPickSaveFile" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.open_terminal" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsOpenTerminal" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.full_control_toggle" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsFullControlToggle" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.audio_control" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsAudioControl" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "os.audio_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsAudioEvent" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.gather_and_calendar" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsGatherAndCalendar" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "os.hotkey_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsHotkeyEvent" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.kv_op" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsKvOp" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.notify_badge" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsNotifyBadge" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.spawn_harness" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtSpawnHarness" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.door_deliver_words" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtDoorDeliverWords" } } } },
+    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "rt.door_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtDoorEvent" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.fs_read_transcript" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtFsReadTranscript" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.fs_apply_integration" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtFsApplyIntegration" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.local_mcp" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtLocalMcp" } } } },
+    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.update_status" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtUpdateStatus" } } } }
+  ],
+  "$defs": {
+    "Uuid": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+    "Sha256Hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "Rect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "width": { "type": "number", "minimum": 0 },
+        "height": { "type": "number", "minimum": 0 }
+      }
+    },
+    "ErrorBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {
+          "enum": [
+            "POLICY_DENIED", "GESTURE_REQUIRED", "UNKNOWN_URL_CANCELLED",
+            "BIOMETRIC_CANCELLED", "BIOMETRIC_FAILED", "UNDECRYPTABLE",
+            "BYOK_BLOCKS_HOSTED_JUDGE", "SCHEMA_VIOLATION", "QUOTA_EXCEEDED",
+            "SANDBOX_SELF_TEST_FAILED", "OFFLINE", "RATE_LIMITED",
+            "CANCELLED", "TIMEOUT", "NOT_FOUND", "UPSTREAM"
+          ]
+        },
+        "message": { "type": "string", "maxLength": 512 },
+        "detail": { "type": "string", "maxLength": 1024 },
+        "shown": { "type": "string", "maxLength": 512 },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "StreamChunkBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "data_base64"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "data_base64": { "type": "string", "maxLength": 64000 }
+      }
+    },
+    "StreamEndBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_chunks", "sha256"],
+      "properties": {
+        "total_chunks": { "type": "integer", "minimum": 0 },
+        "sha256": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "StreamCancelBody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": { "reason": { "type": "string", "maxLength": 256 } }
+    },
+    "SysLauncherReady": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sent ONLY by Public Guard launcher BEFORE execve/execveat; Guard verifies confinement externally via OS kernel APIs.",
+      "required": ["target_role", "sandbox_mode", "profile_sha256", "launcher_probes_passed"],
+      "properties": {
+        "target_role": { "enum": ["mac_ui", "rust_engine"] },
+        "sandbox_mode": { "enum": ["macos_seatbelt_gui", "macos_seatbelt_headless", "linux_netns_landlock_seccomp", "linux_landlock_seccomp"] },
+        "profile_sha256": { "$ref": "#/$defs/Sha256Hex" },
+        "launcher_probes_passed": { "const": true }
+      }
+    },
+    "SysGuardReady": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["guard_version", "guard_tag", "mode", "tz", "locale", "languages", "theme", "saved_settings"],
+      "properties": {
+        "guard_version": { "type": "string", "maxLength": 64 },
+        "guard_tag": { "type": "string", "maxLength": 64 },
+        "mode": { "enum": ["default", "strict_byok"] },
+        "tz": { "type": "string", "maxLength": 64 },
+        "locale": { "type": "string", "maxLength": 64 },
+        "languages": { "type": "array", "maxItems": 16, "items": { "type": "string", "maxLength": 32 } },
+        "theme": { "enum": ["system", "light", "dark"] },
+        "saved_settings": { "type": "object" }
+      }
+    },
+    "SysPing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nonce"],
+      "properties": { "nonce": { "type": "integer", "minimum": 0 } }
+    },
+    "SysShutdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": { "reason": { "enum": ["user_quit", "update_restart", "guard_exit"] } }
+    },
+    "SysUiNavigate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target"],
+      "properties": {
+        "target": { "type": "string", "maxLength": 512 },
+        "workspace_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "SysLog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "category", "message"],
+      "properties": {
+        "level": { "enum": ["debug", "info", "notice", "error"] },
+        "category": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{0,47}$" },
+        "message": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "SysFocusYield": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anchor_rect"],
+      "properties": {
+        "anchor_rect": { "$ref": "#/$defs/Rect" },
+        "dimmed": { "const": true }
+      }
+    },
+    "NetCatalogCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Deny-by-default op allowlist checked by Guard per role & audience class. Hosted judge policy is owned solely by Guard config; member messages route through trust.request_member_message.",
+      "required": ["op_id", "arguments"],
+      "properties": {
+        "op_id": {
+          "enum": [
+            "cards.list", "cards.get", "cards.put", "cards.tag",
+            "sessions.list", "sessions.get", "sessions.describe", "sessions.tag", "sessions.query",
+            "throws.get", "throws.preview", "throws.withdraw",
+            "chats.reply", "chats.post", "threads.list", "threads.get", "threads.events",
+            "pages.list", "pages.get", "pages.put", "shares.list", "shares.put",
+            "drafts.get", "drafts.missing", "drafts.improve",
+            "instances.list", "instances.get", "instances.history", "weaves.list", "weaves.get", "weaves.call",
+            "topics.list", "topics.get", "topics.items", "tags.list", "tags.put",
+            "intents.list", "intents.put", "workspaces.list", "workspaces.get",
+            "machines.list", "people.get", "usage.get", "bugs.put", "ideas.put",
+            "canvases.list", "canvases.get", "canvases.put"
+          ]
+        },
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "arguments": { "type": "object" },
+        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } },
+        "secret_handles": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Uuid" } }
+      }
+    },
+    "NetSseSubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "streams"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "streams": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "enum": ["inbox", "sessions", "chats", "instances", "live_doors", "canvases"] } }
+      }
+    },
+    "NetSseUnsubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id"],
+      "properties": { "workspace_id": { "$ref": "#/$defs/Uuid" } }
+    },
+    "NetSseEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "stream", "event_type", "payload"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "stream": { "type": "string", "maxLength": 32 },
+        "event_type": { "type": "string", "maxLength": 64 },
+        "payload": { "type": "object" },
+        "words_handle": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "NetBlobFetch": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Guard returns a read-only FD via SCM_RIGHTS (up to 12 MiB images / 16 MiB pages).",
+      "required": ["workspace_id", "blob_id", "purpose"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "blob_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "purpose": { "enum": ["image_view", "page_view", "file_preview"] }
+      }
+    },
+    "NetAuthAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": { "action": { "enum": ["status", "start_oauth", "sign_out", "runtime_setup"] } }
+    },
+    "TrustCardRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "card_id"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "card_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "TrustRequestCardAnswer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "card_id", "button_id", "values"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "card_id": { "$ref": "#/$defs/Uuid" },
+        "button_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "values": { "type": "object" },
+        "secret_handles": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Uuid" } },
+        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } }
+      }
+    },
+    "TrustRequestOnboardSign": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "kind"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "kind": { "enum": ["genesis", "device_added", "self_built_device", "holder_enrolled", "confirm_chain_words"] },
+        "words": { "type": "string", "maxLength": 128 }
+      }
+    },
+    "TrustRequestSealedReveal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "sealed_value_ref"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "sealed_value_ref": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "TrustRequestSecretInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Replaces all 8 closed SecureField inputs; Guard captures secret and returns opaque secret_handle.",
+      "required": ["workspace_id", "kind", "label"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "kind": { "enum": ["card_secret", "oauth_client_secret", "slack_token", "model_api_key"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "allowed_hosts": { "type": "array", "maxItems": 16, "items": { "type": "string", "maxLength": 128 } },
+        "save_for_functions": { "type": "boolean" }
+      }
+    },
+    "TrustRequestMemberMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Creates a SignedMemberMessage verified on trust_chain. In strict_byok mode, Guard owns the compose input.",
+      "required": ["workspace_id", "destination_kind"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "destination_kind": { "enum": ["session", "new", "workspace"] },
+        "destination_id": { "$ref": "#/$defs/Uuid" },
+        "draft_text": { "type": "string", "maxLength": 32768 },
+        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } }
+      }
+    },
+    "TrustChainAndRecovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "action"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "action": { "enum": ["status", "sync_now", "export_recovery_touch_id", "holder_status"] }
+      }
+    },
+    "WebWindowOpen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "workspace_id", "target"],
+      "properties": {
+        "kind": { "enum": ["canvas", "page", "app_display", "conjure", "ui_library"] },
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "target": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "WebWindowClose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["window_id"],
+      "properties": { "window_id": { "$ref": "#/$defs/Uuid" } }
+    },
+    "WebSurfaceRender": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "ONE unified picture surface for Mermaid, web charts, card visuals, and inline pages; returns SCM_RIGHTS RO FD.",
+      "required": ["surface_id", "kind", "workspace_id", "ref", "width", "scale", "color_scheme"],
+      "properties": {
+        "surface_id": { "$ref": "#/$defs/Uuid" },
+        "kind": { "enum": ["mermaid", "chart", "visual_block", "page_block", "instance_display"] },
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "ref": { "type": "string", "minLength": 1, "maxLength": 32768 },
+        "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "tile_offset_y": { "type": "integer", "minimum": 0, "maximum": 65536 },
+        "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "scale": { "type": "number", "minimum": 1.0, "maximum": 4.0 },
+        "color_scheme": { "enum": ["light", "dark"] }
+      }
+    },
+    "WebSurfaceHover": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface_id", "x", "y"],
+      "properties": {
+        "surface_id": { "$ref": "#/$defs/Uuid" },
+        "x": { "type": "number", "minimum": 0 },
+        "y": { "type": "number", "minimum": 0 }
+      }
+    },
+    "WebSurfaceEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface_id", "bridge_op", "payload"],
+      "properties": {
+        "surface_id": { "$ref": "#/$defs/Uuid" },
+        "bridge_op": { "enum": ["measure_height", "hover_hit", "select_explain", "zipper_depth", "form_value", "session_ask"] },
+        "payload": { "type": "object" }
+      }
+    },
+    "OsPastePush": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Guard -> UI ONLY via RegisterEventHotKey(Cmd+V); never carries ConcealedType/AutoGeneratedType secrets.",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["text", "png_fd", "attachments"] },
+        "text": { "type": "string", "maxLength": 49152 },
+        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } }
+      }
+    },
+    "OsClipboardWrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": { "text": { "type": "string", "maxLength": 49152 } }
+    },
+    "OsOpenUrl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "source"],
+      "properties": {
+        "url": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "source": { "enum": ["user_click_rendered", "system_settings", "meadow_browser"] }
+      }
+    },
+    "OsPickOpenFiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allows_multiple", "allow_directories"],
+      "properties": {
+        "allows_multiple": { "type": "boolean" },
+        "allow_directories": { "type": "boolean" },
+        "allowed_utis": { "type": "array", "maxItems": 32, "items": { "type": "string", "maxLength": 128 } },
+        "prompt": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "OsPickSaveFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "blob_ref", "suggested_name"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "blob_ref": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "suggested_name": { "type": "string", "minLength": 1, "maxLength": 255 }
+      }
+    },
+    "OsOpenTerminal": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Requires Touch ID on Guard canonical sheet showing exact shell command.",
+      "required": ["command"],
+      "properties": { "command": { "type": "string", "minLength": 1, "maxLength": 2048 } }
+    },
+    "OsFullControlToggle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enable"],
+      "properties": { "enable": { "type": "boolean" } }
+    },
+    "OsAudioControl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": {
+        "action": { "enum": ["start_dictation", "start_meeting", "stop", "set_mute"] },
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "field": { "type": "string", "maxLength": 128 },
+        "muted": { "type": "boolean" }
+      }
+    },
+    "OsAudioEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["transcript", "level", "stopped"] },
+        "field": { "type": "string", "maxLength": 128 },
+        "text": { "type": "string", "maxLength": 8192 },
+        "settled": { "type": "boolean" },
+        "level": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "OsGatherAndCalendar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": { "action": { "enum": ["gather_context", "list_meetings", "window_shots_status", "access_status"] } }
+    },
+    "OsHotkeyEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": { "action": { "enum": ["toggle_dock", "hold_to_talk_down", "hold_to_talk_up"] } }
+    },
+    "OsKvOp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "namespace", "key"],
+      "properties": {
+        "action": { "enum": ["get", "set", "delete"] },
+        "namespace": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{0,63}$" },
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "value_base64": { "type": "string", "maxLength": 49152 }
+      }
+    },
+    "OsNotifyBadge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unread_count"],
+      "properties": { "unread_count": { "type": "integer", "minimum": 0, "maximum": 99999 } }
+    },
+    "RtSpawnHarness": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pinned by path + Apple Team ID (macOS) / signed hash (Linux). git forbidden; folder_id issued by Guard; words_handle single-use & destination-bound.",
+      "required": ["harness", "mode", "workspace_id", "folder_id", "words_handle"],
+      "properties": {
+        "harness": { "enum": ["claude-code", "codex", "omp", "pi", "antigravity"] },
+        "mode": { "enum": ["new", "continue", "fork"] },
+        "workspace_id": { "$ref": "#/$defs/Uuid" },
+        "session_id": { "$ref": "#/$defs/Uuid" },
+        "folder_id": { "$ref": "#/$defs/Uuid" },
+        "words_handle": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "RtDoorDeliverWords": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "words_handle", "say_mode"],
+      "properties": {
+        "session_id": { "$ref": "#/$defs/Uuid" },
+        "words_handle": { "$ref": "#/$defs/Uuid" },
+        "say_mode": { "enum": ["steer", "follow_up", "force"] },
+        "engine_note": { "type": "string", "maxLength": 1024 }
+      }
+    },
+    "RtDoorEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "event_type", "payload"],
+      "properties": {
+        "session_id": { "$ref": "#/$defs/Uuid" },
+        "event_type": { "enum": ["hello", "state", "moment", "settle", "live", "entries", "closed"] },
+        "payload": { "type": "object" }
+      }
+    },
+    "RtFsReadTranscript": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness", "relative_path", "offset_bytes", "max_bytes"],
+      "properties": {
+        "harness": { "enum": ["claude-code", "codex", "omp", "pi", "antigravity"] },
+        "relative_path": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "offset_bytes": { "type": "integer", "minimum": 0 },
+        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 49152 }
+      }
+    },
+    "RtFsApplyIntegration": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "No free text: engine names driver + entry_id; Guard fills public auditable template.",
+      "required": ["driver", "entry_id"],
+      "properties": {
+        "driver": { "enum": ["claude-code", "codex", "omp", "pi", "antigravity"] },
+        "entry_id": { "enum": ["mcp_config", "hook_loader", "plugin_pointer", "remove_all"] }
+      }
+    },
+    "RtLocalMcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["call_id", "direction", "tool_name", "payload"],
+      "properties": {
+        "call_id": { "$ref": "#/$defs/Uuid" },
+        "direction": { "enum": ["guard_to_engine_req", "engine_to_guard_res"] },
+        "tool_name": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+        "payload": { "type": "object" }
+      }
+    },
+    "RtUpdateStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": { "action": { "enum": ["status", "check_engine", "check_guard"] } }
+    }
+  }
+}

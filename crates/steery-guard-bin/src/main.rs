@@ -6,7 +6,8 @@ mod router;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 use steery_guard_core::chain::{
     CHAIN_VERSION, ChainEntry, ChainEntryBody, ChainError, DeviceClass, KeyLevel, VerifiedChain,
 };
+use steery_guard_core::crypto::{GuardEnvelope, RootKey};
 use steery_guard_core::ffi::{
     steery_guard_sanitize_biometric_reason, steery_guard_string_free,
     steery_guard_strip_terminal_escapes, steery_guard_verify_peer_confinement_json,
@@ -42,7 +44,7 @@ use steery_guard_sandbox::linux::{
     LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_NET_BIND_TCP,
     LANDLOCK_ACCESS_NET_CONNECT_TCP, LandlockPathBeneathAttr, LinuxArch, SECCOMP_RET_ALLOW,
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SeccompData, build_seccomp_allowlist_bpf,
-    eval_seccomp_bpf, landlock_ruleset_attr_for_abi,
+    eval_seccomp_bpf, generate_seccomp_allowlist_json, landlock_ruleset_attr_for_abi,
 };
 use steery_guard_sandbox::transport::{peer_pid, recv_envelope, send_envelope};
 use uuid::Uuid;
@@ -53,7 +55,10 @@ const GUARD_VERSION: &str = "guard-v1.0.0";
 const GUARD_REPO_URL: &str = "https://github.com/steery-dev/guard";
 
 #[derive(Parser)]
-#[command(name = "steery-guard", about = "Steery Public Guard (PolyForm Shield 1.0.0)")]
+#[command(
+    name = "steery-guard",
+    about = "Steery Public Guard (PolyForm Shield 1.0.0)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -68,10 +73,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run live two-process OS confinement + IPC + SCM_RIGHTS + Linux BPF/Landlock + FFI + secret scrub audit.
+    /// Run live OS confinement or Strict/BYOK zero-knowledge egress audits.
     Audit {
         #[arg(long)]
         live: bool,
+        /// Run runtime Strict/BYOK zero-knowledge egress proof against a local loopback sink.
+        #[arg(long)]
+        egress: bool,
+        /// Optional path to write captured egress JSONL wire frames (or set STEERY_GUARD_EGRESS_LOG).
+        #[arg(long, env = "STEERY_GUARD_EGRESS_LOG")]
+        egress_log: Option<PathBuf>,
+        /// Optional canary string to verify 0 plaintext bytes on the wire in --egress mode.
+        #[arg(long)]
+        canary: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -122,12 +136,14 @@ enum Cmd {
         #[arg(long)]
         strict_byok: bool,
     },
-    /// Generate JSON Schema and Swift IPC enum directly from `crates/steery-guard-ipc`.
+    /// Generate JSON Schema, Swift IPC enum, and Linux seccomp allowlist JSON from Rust sources.
     Codegen {
         #[arg(long)]
         schema: Option<PathBuf>,
         #[arg(long)]
         swift: Option<PathBuf>,
+        #[arg(long)]
+        seccomp_allowlist: Option<PathBuf>,
     },
     /// Internal public stub: installs Seatbelt `strict-headless.sb`, self-tests, and execs engine.
     #[command(name = "--internal-lock-headless", hide = true)]
@@ -234,8 +250,8 @@ fn verify_camelcase_secret_scrubbing() -> bool {
         minted += 1;
         Uuid::now_v7()
     });
-    let safe_kept = doc["displayName"] == "Ada"
-        && doc["workspaceId"] == "01a10ff4-65e3-78a3-b20e-2d1b836a497c";
+    let safe_kept =
+        doc["displayName"] == "Ada" && doc["workspaceId"] == "01a10ff4-65e3-78a3-b20e-2d1b836a497c";
     let all_scrubbed = [
         "accessToken",
         "refreshToken",
@@ -251,7 +267,12 @@ fn verify_camelcase_secret_scrubbing() -> bool {
         "X-Api-Key",
     ]
     .iter()
-    .all(|k| doc[k].get("$guard_secret_handle").and_then(|v| v.as_str()).is_some());
+    .all(|k| {
+        doc[k]
+            .get("$guard_secret_handle")
+            .and_then(|v| v.as_str())
+            .is_some()
+    });
 
     safe_kept && all_scrubbed && minted == 12
 }
@@ -272,11 +293,23 @@ fn verify_linux_bpf_and_landlock() -> (bool, bool, usize, usize) {
             LinuxArch::X86_64 => 0x4000_0003,
             LinuxArch::Aarch64 => 0xC000_003E,
         };
-        bpf_ok &= eval_seccomp_bpf(&prog, &SeccompData { nr: 0, arch: wrong, args: [0; 6] })
-            == Ok(SECCOMP_RET_KILL_PROCESS);
+        bpf_ok &= eval_seccomp_bpf(
+            &prog,
+            &SeccompData {
+                nr: 0,
+                arch: wrong,
+                args: [0; 6],
+            },
+        ) == Ok(SECCOMP_RET_KILL_PROCESS);
         for nr in [arch.nr_clone3(), arch.nr_openat2()] {
-            bpf_ok &= eval_seccomp_bpf(&prog, &SeccompData { nr, arch: good, args: [0; 6] })
-                == Ok(SECCOMP_RET_ERRNO | ENOSYS_U32);
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr,
+                    arch: good,
+                    args: [0; 6],
+                },
+            ) == Ok(SECCOMP_RET_ERRNO | ENOSYS_U32);
         }
         bpf_ok &= eval_seccomp_bpf(
             &prog,
@@ -289,7 +322,14 @@ fn verify_linux_bpf_and_landlock() -> (bool, bool, usize, usize) {
         for bad_args in [
             [6, 0, 0, 0, AT_EMPTY_PATH as u64, 0],
             [ENGINE_BIN_FD as u64, 0, 0, 0, 0, 0],
-            [(1u64 << 32) | (ENGINE_BIN_FD as u64), 0, 0, 0, AT_EMPTY_PATH as u64, 0],
+            [
+                (1u64 << 32) | (ENGINE_BIN_FD as u64),
+                0,
+                0,
+                0,
+                AT_EMPTY_PATH as u64,
+                0,
+            ],
         ] {
             bpf_ok &= eval_seccomp_bpf(
                 &prog,
@@ -323,12 +363,24 @@ fn verify_linux_bpf_and_landlock() -> (bool, bool, usize, usize) {
             LinuxArch::Aarch64 => &[198, 203, 200, 221, 117, 425],
         };
         for &nr in blocked {
-            bpf_ok &= eval_seccomp_bpf(&prog, &SeccompData { nr, arch: good, args: [0; 6] })
-                == Ok(SECCOMP_RET_ERRNO | EPERM_U32);
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr,
+                    arch: good,
+                    args: [0; 6],
+                },
+            ) == Ok(SECCOMP_RET_ERRNO | EPERM_U32);
         }
-        for &nr in arch.unconditional_allowlist() {
-            bpf_ok &= eval_seccomp_bpf(&prog, &SeccompData { nr, arch: good, args: [0; 6] })
-                == Ok(SECCOMP_RET_ALLOW);
+        for &(nr, _) in arch.unconditional_allowlist_entries() {
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr,
+                    arch: good,
+                    args: [0; 6],
+                },
+            ) == Ok(SECCOMP_RET_ALLOW);
         }
     }
 
@@ -344,7 +396,8 @@ fn verify_linux_bpf_and_landlock() -> (bool, bool, usize, usize) {
         && (a3.handled_access_fs & LANDLOCK_ACCESS_FS_TRUNCATE) != 0
         && sz5 == 16
         && (a5.handled_access_fs & LANDLOCK_ACCESS_FS_IOCTL_DEV) != 0
-        && a5.handled_access_net == (LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP);
+        && a5.handled_access_net
+            == (LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP);
 
     (bpf_ok, landlock_ok, x86_len, arm_len)
 }
@@ -353,13 +406,19 @@ fn verify_ffi_bridge() -> bool {
     unsafe {
         let rtl_in = CString::new("Approve \u{202E}evil\u{0007} cmd").unwrap();
         let clean_ptr = steery_guard_sanitize_biometric_reason(rtl_in.as_ptr(), 120);
-        let clean = CStr::from_ptr(clean_ptr).to_str().unwrap_or_default().to_owned();
+        let clean = CStr::from_ptr(clean_ptr)
+            .to_str()
+            .unwrap_or_default()
+            .to_owned();
         steery_guard_string_free(clean_ptr);
 
         let esc = '\u{1b}';
         let ansi_in = CString::new(format!("hello {esc}[31mred{esc}[0m")).unwrap();
         let stripped_ptr = steery_guard_strip_terminal_escapes(ansi_in.as_ptr());
-        let stripped = CStr::from_ptr(stripped_ptr).to_str().unwrap_or_default().to_owned();
+        let stripped = CStr::from_ptr(stripped_ptr)
+            .to_str()
+            .unwrap_or_default()
+            .to_owned();
         steery_guard_string_free(stripped_ptr);
 
         let conf_ptr = steery_guard_verify_peer_confinement_json(std::process::id());
@@ -401,7 +460,19 @@ fn main() {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Version { guard: _, json } => run_version(json),
-        Cmd::Audit { live, json } => run_audit(live, json),
+        Cmd::Audit {
+            live,
+            egress,
+            egress_log,
+            canary,
+            json,
+        } => {
+            if egress {
+                run_egress_audit(egress_log, canary, json);
+            } else {
+                run_audit(live, json);
+            }
+        }
         Cmd::EnrollSelfBuilt {
             self_verify,
             chain,
@@ -456,12 +527,20 @@ fn main() {
             socket,
             strict_byok,
         } => run_serve(socket, strict_byok),
-        Cmd::Codegen { schema, swift } => {
+        Cmd::Codegen {
+            schema,
+            swift,
+            seccomp_allowlist,
+        } => {
             if let Some(p) = schema {
                 std::fs::write(&p, generate_envelope_schema_json()).expect("write schema");
             }
             if let Some(p) = swift {
                 std::fs::write(&p, generate_swift_op_enum()).expect("write swift");
+            }
+            if let Some(p) = seccomp_allowlist {
+                std::fs::write(&p, generate_seccomp_allowlist_json())
+                    .expect("write seccomp allowlist");
             }
         }
         Cmd::InternalLockHeadless { .. } | Cmd::InternalEngineStub => unreachable!(),
@@ -508,12 +587,19 @@ fn run_enroll_self_verify(as_json: bool) {
         },
         signatures: vec![],
     };
-    genesis.signatures.push(genesis.sign_for_key("member-a-hw", &a_sk));
+    genesis
+        .signatures
+        .push(genesis.sign_for_key("member-a-hw", &a_sk));
     let genesis_hash = genesis.entry_hash();
 
     // 1. Cross-workspace substitution must fail closed.
     let wrong_ws_rejected = matches!(
-        VerifiedChain::verify(std::slice::from_ref(&genesis), other_ws, Some(&genesis_hash), None),
+        VerifiedChain::verify(
+            std::slice::from_ref(&genesis),
+            other_ws,
+            Some(&genesis_hash),
+            None
+        ),
         Err(ChainError::WorkspaceMismatch)
     );
 
@@ -531,7 +617,12 @@ fn run_enroll_self_verify(as_json: bool) {
         .signatures
         .push(bad_remove_last.sign_for_key("member-a-hw", &a_sk));
     let last_member_protected = matches!(
-        VerifiedChain::verify(&[genesis.clone(), bad_remove_last], ws, Some(&genesis_hash), None),
+        VerifiedChain::verify(
+            &[genesis.clone(), bad_remove_last],
+            ws,
+            Some(&genesis_hash),
+            None
+        ),
         Err(ChainError::CannotRemoveLastMemberKey)
     );
 
@@ -587,8 +678,12 @@ fn run_enroll_self_verify(as_json: bool) {
         },
         signatures: vec![],
     };
-    add_b.signatures.push(add_b.sign_for_key("member-a-hw", &a_sk));
-    add_b.signatures.push(add_b.sign_for_key("member-b-hw", &b_sk));
+    add_b
+        .signatures
+        .push(add_b.sign_for_key("member-a-hw", &a_sk));
+    add_b
+        .signatures
+        .push(add_b.sign_for_key("member-b-hw", &b_sk));
     let b_hash = add_b.entry_hash();
 
     let hijack_sk = generate_p256_key();
@@ -606,8 +701,12 @@ fn run_enroll_self_verify(as_json: bool) {
         signatures: vec![],
     };
     // Only Member A signs for Member B in a 2-member workspace (quorum = 2) -> MUST FAIL.
-    hijack_b.signatures.push(hijack_b.sign_for_key("member-a-hw", &a_sk));
-    hijack_b.signatures.push(hijack_b.sign_for_key("rogue-b-key", &hijack_sk));
+    hijack_b
+        .signatures
+        .push(hijack_b.sign_for_key("member-a-hw", &a_sk));
+    hijack_b
+        .signatures
+        .push(hijack_b.sign_for_key("rogue-b-key", &hijack_sk));
     let cross_member_hijack_rejected = matches!(
         VerifiedChain::verify(
             &[genesis.clone(), add_self_built.clone(), add_b, hijack_b],
@@ -642,7 +741,12 @@ fn run_enroll_self_verify(as_json: bool) {
         .signatures
         .push(blocked_add.sign_for_key("self-built-mac-guard", &self_built_sk));
     let policy_gate_ok = matches!(
-        VerifiedChain::verify(&[disabled_genesis, blocked_add], ws, Some(&disabled_hash), None),
+        VerifiedChain::verify(
+            &[disabled_genesis, blocked_add],
+            ws,
+            Some(&disabled_hash),
+            None
+        ),
         Err(ChainError::SelfBuiltDisabled)
     );
 
@@ -749,7 +853,10 @@ fn run_enroll_self_built(
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
-        println!("Enrolled self_built_device `{}` -> head {}", device_key_id, after.head_hash);
+        println!(
+            "Enrolled self_built_device `{}` -> head {}",
+            device_key_id, after.head_hash
+        );
     }
 }
 
@@ -776,7 +883,8 @@ fn run_update_check(
         let vk = VerifyingKey::from_sec1_bytes(&pk_raw).expect("parse P-256 SEC1 root key");
         keys.insert(kid, vk);
     }
-    let roots = TrustedRootKeySet::new(parsed.threshold, keys).expect("valid threshold root key set");
+    let roots =
+        TrustedRootKeySet::new(parsed.threshold, keys).expect("valid threshold root key set");
     let policy = if manual {
         GuardUpdatePolicy::ManualApproval
     } else {
@@ -835,14 +943,36 @@ fn run_update_self_verify(as_json: bool) {
     // 1. Single signature (and duplicate same-key signature) MUST fail 2-of-3 quorum!
     manifest.sign_with_key("root-1", &root1);
     let single_rejected = matches!(
-        verify_guard_update(&manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
-        Err(UpdateError::InsufficientRootSignatures { verified: 1, required: 2 })
+        verify_guard_update(
+            &manifest,
+            binary,
+            1,
+            target,
+            &roots,
+            GuardUpdatePolicy::VerifiedAuto,
+            None
+        ),
+        Err(UpdateError::InsufficientRootSignatures {
+            verified: 1,
+            required: 2
+        })
     );
     let mut dup_manifest = manifest.clone();
     dup_manifest.sign_with_key("root-1", &root1);
     let dup_rejected = matches!(
-        verify_guard_update(&dup_manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
-        Err(UpdateError::InsufficientRootSignatures { verified: 1, required: 2 })
+        verify_guard_update(
+            &dup_manifest,
+            binary,
+            1,
+            target,
+            &roots,
+            GuardUpdatePolicy::VerifiedAuto,
+            None
+        ),
+        Err(UpdateError::InsufficientRootSignatures {
+            verified: 1,
+            required: 2
+        })
     );
 
     // 2. Second distinct root key completes 2-of-3 quorum -> VerifiedAuto & ManualApproval PASS!
@@ -883,23 +1013,58 @@ fn run_update_self_verify(as_json: bool) {
     let mut nl_manifest = manifest.clone();
     nl_manifest.guard_tag = "guard-v1.1.0\n99".into();
     let newline_rejected = matches!(
-        verify_guard_update(&nl_manifest, binary, 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        verify_guard_update(
+            &nl_manifest,
+            binary,
+            1,
+            target,
+            &roots,
+            GuardUpdatePolicy::VerifiedAuto,
+            None
+        ),
         Err(UpdateError::InvalidMetadata)
     );
 
     // 4. Target triple mismatch MUST fail!
     let wrong_target_rejected = matches!(
-        verify_guard_update(&manifest, binary, 1, "x86_64-unknown-linux-gnu-other", &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        verify_guard_update(
+            &manifest,
+            binary,
+            1,
+            "x86_64-unknown-linux-gnu-other",
+            &roots,
+            GuardUpdatePolicy::VerifiedAuto,
+            None
+        ),
         Err(UpdateError::TargetMismatch { .. })
     );
 
     // 5. Rollback & binary tamper MUST fail!
     let rollback_blocked = matches!(
-        verify_guard_update(&manifest, binary, 2, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
-        Err(UpdateError::Rollback { candidate: 2, installed: 2 })
+        verify_guard_update(
+            &manifest,
+            binary,
+            2,
+            target,
+            &roots,
+            GuardUpdatePolicy::VerifiedAuto,
+            None
+        ),
+        Err(UpdateError::Rollback {
+            candidate: 2,
+            installed: 2
+        })
     );
     let tamper_blocked = matches!(
-        verify_guard_update(&manifest, b"tampered", 1, target, &roots, GuardUpdatePolicy::VerifiedAuto, None),
+        verify_guard_update(
+            &manifest,
+            b"tampered",
+            1,
+            target,
+            &roots,
+            GuardUpdatePolicy::VerifiedAuto,
+            None
+        ),
         Err(UpdateError::BinaryHashMismatch)
     );
 
@@ -1113,6 +1278,334 @@ fn run_audit(live: bool, as_json: bool) {
         if !all_ok {
             std::process::exit(1);
         }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct EgressAuditReport {
+    mode: &'static str,
+    hosted_judge_blocked_error: &'static str,
+    hosted_judge_wire_bytes: usize,
+    outside_workspace_blocked: bool,
+    operator_plain_blocked: bool,
+    sealed_fields_count: usize,
+    sealed_roundtrip_decrypted_ok: bool,
+    loopback_wire_frames: usize,
+    loopback_wire_bytes: usize,
+    canary_plaintext_hits_on_wire: usize,
+    secret_token_hits_on_wire: usize,
+    response_secret_scrub_ok: bool,
+    egress_log_path: Option<String>,
+    verdict: &'static str,
+}
+
+fn read_http_request_bytes(mut stream: TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut header_bytes = Vec::new();
+    let mut request_line = String::new();
+    let mut content_length = 0usize;
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        if request_line.is_empty() {
+            request_line = line.trim().to_string();
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+        header_bytes.extend_from_slice(line.as_bytes());
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    let _ =
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    let _ = stream.flush();
+
+    let mut raw = header_bytes;
+    raw.extend_from_slice(&body);
+    Some((request_line, raw))
+}
+
+fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>, as_json: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local loopback capture sink");
+    let sink_addr = listener.local_addr().expect("sink local_addr");
+
+    let sink_handle = std::thread::spawn(move || {
+        let mut captured: Vec<(String, Vec<u8>)> = Vec::new();
+        for stream in listener.incoming().flatten() {
+            let Some((req_line, raw)) = read_http_request_bytes(stream) else {
+                continue;
+            };
+            if req_line.starts_with("GET /__audit_done") {
+                break;
+            }
+            captured.push((req_line, raw));
+        }
+        captured
+    });
+
+    let mut root_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut root_bytes);
+    let root = RootKey::from_bytes(root_bytes);
+    let workspace_id = Uuid::now_v7();
+    let epoch = 7u64;
+    let now = now_unix();
+
+    let canary = canary_override.unwrap_or_else(|| format!("STEERY_CANARY_{}", Uuid::now_v7()));
+    let secret_token = format!("sk-steery-canary-token-{}", Uuid::now_v7());
+
+    let mut router = GuardRouter::new(
+        GuardMode::StrictByok,
+        format!("http://{sink_addr}/mcp"),
+        std::env::current_exe()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    // 1. Hosted-judge call in Strict/BYOK mode MUST fail closed with ByokBlocksHostedJudge (0 wire bytes).
+    let mut judge_args = serde_json::Map::new();
+    judge_args.insert("name".into(), serde_json::json!("canary-draft"));
+    judge_args.insert("text".into(), serde_json::json!(canary.clone()));
+    let judge_res = router.prepare_catalog_egress(
+        TargetRole::MacUi,
+        1,
+        NetCatalogCall {
+            op_id: CatalogOpId::DraftsImprove,
+            workspace_id: Some(workspace_id),
+            arguments: judge_args,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    );
+    let hosted_judge_blocked = matches!(
+        judge_res,
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::ByokBlocksHostedJudge
+    );
+
+    // 2. Outside-workspace and operator-plain ops MUST fail closed without interactive Guard sheets.
+    let mut outside_args = serde_json::Map::new();
+    outside_args.insert("slug".into(), serde_json::json!("canary-page"));
+    outside_args.insert("body".into(), serde_json::json!(canary.clone()));
+    let outside_blocked = matches!(
+        router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            2,
+            NetCatalogCall {
+                op_id: CatalogOpId::PagesPut,
+                workspace_id: Some(workspace_id),
+                arguments: outside_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::PolicyDenied
+    );
+
+    let mut bug_args = serde_json::Map::new();
+    bug_args.insert("title".into(), serde_json::json!("canary-bug"));
+    bug_args.insert("body".into(), serde_json::json!(canary.clone()));
+    let operator_plain_blocked = matches!(
+        router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            3,
+            NetCatalogCall {
+                op_id: CatalogOpId::BugsPut,
+                workspace_id: Some(workspace_id),
+                arguments: bug_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::PolicyDenied
+    );
+
+    // 3. WorkspaceSealed op with unknown/content fields MUST seal every non-allowlisted field
+    //    before transmitting to the local loopback sink.
+    let mut card_args = serde_json::Map::new();
+    card_args.insert("id".into(), serde_json::json!(Uuid::now_v7().to_string()));
+    card_args.insert("title".into(), serde_json::json!("Safe metadata title"));
+    card_args.insert("body".into(), serde_json::json!(canary.clone()));
+    card_args.insert(
+        "secret_note".into(),
+        serde_json::json!(secret_token.clone()),
+    );
+    card_args.insert(
+        "custom_unlisted_field".into(),
+        serde_json::json!(format!("{canary}:{secret_token}")),
+    );
+    let prepared = router
+        .prepare_catalog_egress(
+            TargetRole::RustEngine,
+            4,
+            NetCatalogCall {
+                op_id: CatalogOpId::CardsPut,
+                workspace_id: Some(workspace_id),
+                arguments: card_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        )
+        .expect("workspace-sealed cards.put must seal and prepare cleanly");
+
+    let wire_json = serde_json::to_vec(&prepared).expect("serialize sealed egress payload");
+    {
+        let mut conn = TcpStream::connect(sink_addr).expect("connect to loopback sink");
+        let req_head = format!(
+            "POST /v1/cards HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire_json.len()
+        );
+        conn.write_all(req_head.as_bytes())
+            .expect("write http headers");
+        conn.write_all(&wire_json).expect("write sealed body");
+        conn.flush().expect("flush sealed body");
+        let mut sink_reply = Vec::new();
+        let _ = conn.read_to_end(&mut sink_reply);
+    }
+
+    // Signal sink thread to exit cleanly after capturing all frames.
+    if let Ok(mut done_conn) = TcpStream::connect(sink_addr) {
+        let _ = done_conn.write_all(
+            b"GET /__audit_done HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let _ = done_conn.flush();
+    }
+    let captured_frames = sink_handle.join().expect("join loopback sink thread");
+
+    // 4. Inspect EVERY raw wire byte captured by the loopback sink.
+    let mut total_wire_bytes = 0usize;
+    let mut hosted_judge_wire_bytes = 0usize;
+    let mut canary_hits = 0usize;
+    let mut secret_hits = 0usize;
+    let mut roundtrip_decrypted_ok = false;
+
+    for (req_line, raw) in &captured_frames {
+        total_wire_bytes += raw.len();
+        if req_line.contains("drafts") || req_line.contains("judge") {
+            hosted_judge_wire_bytes += raw.len();
+        }
+        let raw_text = String::from_utf8_lossy(raw);
+        canary_hits += raw_text.matches(&canary).count();
+        secret_hits += raw_text.matches(&secret_token).count();
+
+        // Parse the transmitted HTTP body and prove AES-256-GCM round-trip decryption recovers exact canary.
+        if let Some((_, body_str)) = raw_text.split_once("\r\n\r\n")
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
+            && let Some(env_val) = parsed["arguments"]["body"]["envelope"].as_object()
+            && parsed["arguments"]["body"]["$steery_zk"] == 2
+            && let Ok(env) =
+                serde_json::from_value::<GuardEnvelope>(serde_json::Value::Object(env_val.clone()))
+            && let Ok(plain_bytes) = env.open(&root, "guard_field:cards.put:body")
+            && let Ok(plain_val) = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+        {
+            roundtrip_decrypted_ok = plain_val == serde_json::json!(canary);
+        }
+    }
+
+    // 5. Verify upstream response secret scrubbing strips synthetic token before Locked Box delivery.
+    let mut upstream_res = serde_json::json!({
+        "ok": true,
+        "accessToken": secret_token.clone(),
+        "apiKey": secret_token.clone(),
+        "refreshToken": secret_token.clone(),
+    });
+    let mut scrubbed_count = 0usize;
+    scrub_response_secrets(&mut upstream_res, &mut |_raw| {
+        scrubbed_count += 1;
+        Uuid::now_v7()
+    });
+    let scrubbed_wire = serde_json::to_string(&upstream_res).unwrap_or_default();
+    let response_secret_scrub_ok = scrubbed_count == 3 && !scrubbed_wire.contains(&secret_token);
+
+    // Optional JSONL egress log export when --egress-log or STEERY_GUARD_EGRESS_LOG is set.
+    let logged_path = if let Some(path) = egress_log {
+        let mut lines = String::new();
+        for (req_line, raw) in &captured_frames {
+            let entry = serde_json::json!({
+                "request": req_line,
+                "wire_bytes": raw.len(),
+                "sha256": hex::encode(Sha256::digest(raw)),
+                "canary_hits": String::from_utf8_lossy(raw).matches(&canary).count(),
+                "secret_hits": String::from_utf8_lossy(raw).matches(&secret_token).count(),
+            });
+            lines.push_str(&serde_json::to_string(&entry).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(&path, lines).expect("write STEERY_GUARD_EGRESS_LOG");
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let all_ok = hosted_judge_blocked
+        && hosted_judge_wire_bytes == 0
+        && outside_blocked
+        && operator_plain_blocked
+        && prepared.sealed_field_count == 3
+        && roundtrip_decrypted_ok
+        && captured_frames.len() == 1
+        && total_wire_bytes > 0
+        && canary_hits == 0
+        && secret_hits == 0
+        && response_secret_scrub_ok;
+
+    let report = EgressAuditReport {
+        mode: "strict_byok",
+        hosted_judge_blocked_error: if hosted_judge_blocked {
+            "ByokBlocksHostedJudge"
+        } else {
+            "NOT_BLOCKED"
+        },
+        hosted_judge_wire_bytes,
+        outside_workspace_blocked: outside_blocked,
+        operator_plain_blocked,
+        sealed_fields_count: prepared.sealed_field_count,
+        sealed_roundtrip_decrypted_ok: roundtrip_decrypted_ok,
+        loopback_wire_frames: captured_frames.len(),
+        loopback_wire_bytes: total_wire_bytes,
+        canary_plaintext_hits_on_wire: canary_hits,
+        secret_token_hits_on_wire: secret_hits,
+        response_secret_scrub_ok,
+        egress_log_path: logged_path,
+        verdict: if all_ok { "VERIFIED" } else { "FAILED" },
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!("{report:?}");
+    }
+    if !all_ok {
+        std::process::exit(1);
     }
 }
 

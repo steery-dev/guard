@@ -148,7 +148,9 @@ const READ_META: CatalogOpPolicy = CatalogOpPolicy {
     allow_mac_ui: true,
     allow_rust_engine: true,
     audience: AudienceClass::ReadOnlyMetadata,
-    allowed_plain_fields: &["id", "limit", "after", "cursor", "parent", "field", "address", "slug"],
+    allowed_plain_fields: &[
+        "id", "limit", "after", "cursor", "parent", "field", "address", "slug",
+    ],
 };
 
 impl CatalogOpId {
@@ -201,7 +203,15 @@ impl CatalogOpId {
                 allow_mac_ui: false,
                 allow_rust_engine: true,
                 audience: AudienceClass::WorkspaceSealed,
-                allowed_plain_fields: &["harness", "external_id", "topic", "chapter", "work", "workstream", "done"],
+                allowed_plain_fields: &[
+                    "harness",
+                    "external_id",
+                    "topic",
+                    "chapter",
+                    "work",
+                    "workstream",
+                    "done",
+                ],
             },
             Self::ThrowsPreview | Self::ThrowsWithdraw => CatalogOpPolicy {
                 allow_mac_ui: true,
@@ -209,12 +219,14 @@ impl CatalogOpId {
                 audience: AudienceClass::WorkspaceSealed,
                 allowed_plain_fields: &["id", "session"],
             },
-            Self::ChatsReply | Self::WeavesCall | Self::IntentsPut | Self::CanvasesPut => CatalogOpPolicy {
-                allow_mac_ui: true,
-                allow_rust_engine: true,
-                audience: AudienceClass::WorkspaceSealed,
-                allowed_plain_fields: &["id", "address", "action", "slug", "title", "area"],
-            },
+            Self::ChatsReply | Self::WeavesCall | Self::IntentsPut | Self::CanvasesPut => {
+                CatalogOpPolicy {
+                    allow_mac_ui: true,
+                    allow_rust_engine: true,
+                    audience: AudienceClass::WorkspaceSealed,
+                    allowed_plain_fields: &["id", "address", "action", "slug", "title", "area"],
+                }
+            }
             Self::DraftsMissing | Self::DraftsImprove => CatalogOpPolicy {
                 allow_mac_ui: true,
                 allow_rust_engine: false,
@@ -264,7 +276,11 @@ impl PlainJudgeBudget {
         }
     }
 
-    pub fn check_and_record(&mut self, now_unix_secs: u64, plain_bytes: usize) -> Result<(), ErrorCode> {
+    pub fn check_and_record(
+        &mut self,
+        now_unix_secs: u64,
+        plain_bytes: usize,
+    ) -> Result<(), ErrorCode> {
         if self.mode == GuardMode::StrictByok {
             return Err(ErrorCode::ByokBlocksHostedJudge);
         }

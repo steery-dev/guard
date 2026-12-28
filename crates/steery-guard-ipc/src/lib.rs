@@ -453,7 +453,10 @@ pub fn decode_frame(bytes: &[u8]) -> Result<IpcEnvelope, CodecError> {
     let raw: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&bytes[4..4 + len])?;
     for k in raw.keys() {
-        if !matches!(k.as_str(), "v" | "id" | "kind" | "deadline_ms" | "op" | "body") {
+        if !matches!(
+            k.as_str(),
+            "v" | "id" | "kind" | "deadline_ms" | "op" | "body"
+        ) {
             return Err(CodecError::Json(serde::de::Error::custom(format!(
                 "unknown top-level field `{k}`"
             ))));

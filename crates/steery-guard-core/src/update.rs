@@ -74,7 +74,10 @@ pub struct TrustedRootKeySet {
 }
 
 impl TrustedRootKeySet {
-    pub fn new(threshold: usize, keys: BTreeMap<String, VerifyingKey>) -> Result<Self, UpdateError> {
+    pub fn new(
+        threshold: usize,
+        keys: BTreeMap<String, VerifyingKey>,
+    ) -> Result<Self, UpdateError> {
         if threshold == 0 || threshold > keys.len() {
             return Err(UpdateError::InvalidRootKeySet);
         }
@@ -190,7 +193,10 @@ pub fn verify_guard_update(
     if manifest.git_commit.len() != 40
         || !manifest.git_commit.bytes().all(|b| b.is_ascii_hexdigit())
         || manifest.binary_sha256.len() != 64
-        || !manifest.binary_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || !manifest
+            .binary_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
         || !manifest.attestation_url.starts_with("https://")
         || !manifest.rekor_log_url.starts_with("https://")
     {

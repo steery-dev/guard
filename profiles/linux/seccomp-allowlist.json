@@ -1,0 +1,343 @@
+{
+  "architectures": {
+    "aarch64": {
+      "audit_arch": "0xc00000b7",
+      "bpf_instruction_count": 83,
+      "explicitly_blocked_examples": [
+        {
+          "name": "socket",
+          "nr": 198
+        },
+        {
+          "name": "connect",
+          "nr": 203
+        },
+        {
+          "name": "bind",
+          "nr": 200
+        },
+        {
+          "name": "execve",
+          "nr": 221
+        },
+        {
+          "name": "ptrace",
+          "nr": 117
+        },
+        {
+          "name": "io_uring_setup",
+          "nr": 425
+        }
+      ],
+      "nr_clone3": 435,
+      "nr_execveat": 281,
+      "nr_openat": 56,
+      "nr_openat2": 437,
+      "unconditional_allowlist": [
+        {
+          "name": "read",
+          "nr": 63
+        },
+        {
+          "name": "write",
+          "nr": 64
+        },
+        {
+          "name": "close",
+          "nr": 57
+        },
+        {
+          "name": "fstat",
+          "nr": 80
+        },
+        {
+          "name": "mmap",
+          "nr": 222
+        },
+        {
+          "name": "mprotect",
+          "nr": 226
+        },
+        {
+          "name": "munmap",
+          "nr": 215
+        },
+        {
+          "name": "brk",
+          "nr": 214
+        },
+        {
+          "name": "rt_sigaction",
+          "nr": 134
+        },
+        {
+          "name": "rt_sigprocmask",
+          "nr": 135
+        },
+        {
+          "name": "rt_sigreturn",
+          "nr": 139
+        },
+        {
+          "name": "sched_yield",
+          "nr": 124
+        },
+        {
+          "name": "nanosleep",
+          "nr": 101
+        },
+        {
+          "name": "recvmsg",
+          "nr": 212
+        },
+        {
+          "name": "clone",
+          "nr": 220
+        },
+        {
+          "name": "exit",
+          "nr": 93
+        },
+        {
+          "name": "sigaltstack",
+          "nr": 132
+        },
+        {
+          "name": "futex",
+          "nr": 98
+        },
+        {
+          "name": "sched_getaffinity",
+          "nr": 123
+        },
+        {
+          "name": "set_tid_address",
+          "nr": 96
+        },
+        {
+          "name": "clock_gettime",
+          "nr": 113
+        },
+        {
+          "name": "exit_group",
+          "nr": 94
+        },
+        {
+          "name": "epoll_pwait",
+          "nr": 22
+        },
+        {
+          "name": "epoll_ctl",
+          "nr": 21
+        },
+        {
+          "name": "tgkill",
+          "nr": 131
+        },
+        {
+          "name": "set_robust_list",
+          "nr": 99
+        },
+        {
+          "name": "epoll_create1",
+          "nr": 20
+        },
+        {
+          "name": "getrandom",
+          "nr": 278
+        },
+        {
+          "name": "rseq",
+          "nr": 293
+        }
+      ]
+    },
+    "x86_64": {
+      "audit_arch": "0xc000003e",
+      "bpf_instruction_count": 85,
+      "explicitly_blocked_examples": [
+        {
+          "name": "socket",
+          "nr": 41
+        },
+        {
+          "name": "connect",
+          "nr": 42
+        },
+        {
+          "name": "bind",
+          "nr": 49
+        },
+        {
+          "name": "execve",
+          "nr": 59
+        },
+        {
+          "name": "ptrace",
+          "nr": 101
+        },
+        {
+          "name": "io_uring_setup",
+          "nr": 425
+        }
+      ],
+      "nr_clone3": 435,
+      "nr_execveat": 322,
+      "nr_openat": 257,
+      "nr_openat2": 437,
+      "unconditional_allowlist": [
+        {
+          "name": "read",
+          "nr": 0
+        },
+        {
+          "name": "write",
+          "nr": 1
+        },
+        {
+          "name": "close",
+          "nr": 3
+        },
+        {
+          "name": "fstat",
+          "nr": 5
+        },
+        {
+          "name": "mmap",
+          "nr": 9
+        },
+        {
+          "name": "mprotect",
+          "nr": 10
+        },
+        {
+          "name": "munmap",
+          "nr": 11
+        },
+        {
+          "name": "brk",
+          "nr": 12
+        },
+        {
+          "name": "rt_sigaction",
+          "nr": 13
+        },
+        {
+          "name": "rt_sigprocmask",
+          "nr": 14
+        },
+        {
+          "name": "rt_sigreturn",
+          "nr": 15
+        },
+        {
+          "name": "sched_yield",
+          "nr": 24
+        },
+        {
+          "name": "nanosleep",
+          "nr": 35
+        },
+        {
+          "name": "recvmsg",
+          "nr": 47
+        },
+        {
+          "name": "clone",
+          "nr": 56
+        },
+        {
+          "name": "exit",
+          "nr": 60
+        },
+        {
+          "name": "sigaltstack",
+          "nr": 131
+        },
+        {
+          "name": "futex",
+          "nr": 202
+        },
+        {
+          "name": "sched_getaffinity",
+          "nr": 204
+        },
+        {
+          "name": "set_tid_address",
+          "nr": 218
+        },
+        {
+          "name": "clock_gettime",
+          "nr": 228
+        },
+        {
+          "name": "exit_group",
+          "nr": 231
+        },
+        {
+          "name": "epoll_wait",
+          "nr": 232
+        },
+        {
+          "name": "epoll_ctl",
+          "nr": 233
+        },
+        {
+          "name": "tgkill",
+          "nr": 234
+        },
+        {
+          "name": "set_robust_list",
+          "nr": 273
+        },
+        {
+          "name": "epoll_pwait",
+          "nr": 281
+        },
+        {
+          "name": "epoll_create1",
+          "nr": 291
+        },
+        {
+          "name": "getrandom",
+          "nr": 318
+        },
+        {
+          "name": "rseq",
+          "nr": 334
+        }
+      ]
+    }
+  },
+  "conditional_rules": {
+    "execveat": {
+      "action": "SECCOMP_RET_ALLOW",
+      "arg0_fd": 5,
+      "arg0_hi": 0,
+      "arg4_mask": "0x1000",
+      "arg4_required_flag": "AT_EMPTY_PATH",
+      "note": "One-shot execveat on O_CLOEXEC engine binary FD 5",
+      "otherwise": "SECCOMP_RET_ERRNO(EPERM)"
+    },
+    "openat": {
+      "action": "SECCOMP_RET_ALLOW",
+      "arg2_denied_flags_mask": "0x400243",
+      "denied_flags": [
+        "O_WRONLY",
+        "O_RDWR",
+        "O_CREAT",
+        "O_TRUNC",
+        "__O_TMPFILE"
+      ],
+      "otherwise": "SECCOMP_RET_ERRNO(EPERM)"
+    }
+  },
+  "default_action": "SECCOMP_RET_ERRNO(EPERM)",
+  "generated_from": "crates/steery-guard-sandbox/src/linux.rs",
+  "glibc_fallback_enosys": [
+    "clone3",
+    "openat2"
+  ],
+  "schema_version": 1,
+  "wrong_arch_action": "SECCOMP_RET_KILL_PROCESS"
+}

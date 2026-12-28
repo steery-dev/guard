@@ -95,13 +95,24 @@ pub fn spawn_locked_headless(
     for a in engine_args {
         arg_cstrs.push(CString::new(*a).expect("arg cstr"));
     }
-    let mut argv: Vec<*mut c_char> = arg_cstrs.iter().map(|s| s.as_ptr() as *mut c_char).collect();
+    let mut argv: Vec<*mut c_char> = arg_cstrs
+        .iter()
+        .map(|s| s.as_ptr() as *mut c_char)
+        .collect();
     argv.push(std::ptr::null_mut());
 
     let env_keep = [
         CString::new("HOME=/var/empty").unwrap(),
-        CString::new(format!("TZ={}", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))).unwrap(),
-        CString::new(format!("LANG={}", std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()))).unwrap(),
+        CString::new(format!(
+            "TZ={}",
+            std::env::var("TZ").unwrap_or_else(|_| "UTC".into())
+        ))
+        .unwrap(),
+        CString::new(format!(
+            "LANG={}",
+            std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into())
+        ))
+        .unwrap(),
     ];
     let mut envp: Vec<*mut c_char> = env_keep.iter().map(|s| s.as_ptr() as *mut c_char).collect();
     envp.push(std::ptr::null_mut());
@@ -178,7 +189,8 @@ pub fn lock_headless_and_exec(
     ];
 
     let mut err_buf: *mut c_char = std::ptr::null_mut();
-    let rc = unsafe { sandbox_init_with_parameters(prof_c.as_ptr(), 0, params.as_ptr(), &mut err_buf) };
+    let rc =
+        unsafe { sandbox_init_with_parameters(prof_c.as_ptr(), 0, params.as_ptr(), &mut err_buf) };
     if rc != 0 {
         let msg = if err_buf.is_null() {
             format!("rc={rc}")
@@ -275,7 +287,13 @@ pub fn run_headless_self_probes(real_home: &str) -> Result<(), MacSandboxError> 
     }
 
     // 2. Disk write to /tmp must fail
-    let wf = unsafe { libc::open(c"/tmp/steery-guard-self-probe".as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600) };
+    let wf = unsafe {
+        libc::open(
+            c"/tmp/steery-guard-self-probe".as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY,
+            0o600,
+        )
+    };
     if wf >= 0 {
         unsafe { libc::close(wf) };
         return Err(MacSandboxError::SelfTestFailed("disk_write not blocked"));

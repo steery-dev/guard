@@ -13,10 +13,14 @@
 //! Both the BPF instruction compiler/VM evaluator and the Landlock ABI ruleset builder compile
 //! cross-platform so every instruction and ABI mask is unit-tested on macOS and Linux.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub const ENGINE_BIN_FD: u32 = 5;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
+/// `openat` flag mask blocking any write/create/truncate/tmpfile open (`O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | __O_TMPFILE`).
+pub const WRITE_OPEN_FLAGS: u32 = 0x1 | 0x2 | 0x40 | 0x200 | 0x40_0000;
 
 /// Portable representation of `struct sock_filter` for cross-platform BPF generation & verification.
 #[repr(C)]
@@ -180,73 +184,184 @@ impl LinuxArch {
     }
 
     /// Minimal thread/signal/I/O allowlist (zero network, zero fork/execve, zero io_uring, zero ptrace).
-    pub fn unconditional_allowlist(self) -> &'static [u32] {
+    pub fn unconditional_allowlist_entries(self) -> &'static [(u32, &'static str)] {
         match self {
             Self::X86_64 => &[
-                0,   // read
-                1,   // write
-                3,   // close
-                5,   // fstat
-                9,   // mmap
-                10,  // mprotect
-                11,  // munmap
-                12,  // brk
-                13,  // rt_sigaction
-                14,  // rt_sigprocmask
-                15,  // rt_sigreturn
-                24,  // sched_yield
-                35,  // nanosleep
-                47,  // recvmsg (for SCM_RIGHTS on inherited FD 3)
-                56,  // clone (thread-only; fork/vfork blocked)
-                60,  // exit
-                131, // sigaltstack
-                202, // futex
-                204, // sched_getaffinity
-                218, // set_tid_address
-                228, // clock_gettime
-                231, // exit_group
-                232, // epoll_wait
-                233, // epoll_ctl
-                234, // tgkill
-                273, // set_robust_list
-                281, // epoll_pwait
-                291, // epoll_create1
-                318, // getrandom
-                334, // rseq
+                (0, "read"),
+                (1, "write"),
+                (3, "close"),
+                (5, "fstat"),
+                (9, "mmap"),
+                (10, "mprotect"),
+                (11, "munmap"),
+                (12, "brk"),
+                (13, "rt_sigaction"),
+                (14, "rt_sigprocmask"),
+                (15, "rt_sigreturn"),
+                (24, "sched_yield"),
+                (35, "nanosleep"),
+                (47, "recvmsg"),
+                (56, "clone"),
+                (60, "exit"),
+                (131, "sigaltstack"),
+                (202, "futex"),
+                (204, "sched_getaffinity"),
+                (218, "set_tid_address"),
+                (228, "clock_gettime"),
+                (231, "exit_group"),
+                (232, "epoll_wait"),
+                (233, "epoll_ctl"),
+                (234, "tgkill"),
+                (273, "set_robust_list"),
+                (281, "epoll_pwait"),
+                (291, "epoll_create1"),
+                (318, "getrandom"),
+                (334, "rseq"),
             ],
             Self::Aarch64 => &[
-                63,  // read
-                64,  // write
-                57,  // close
-                80,  // fstat
-                222, // mmap
-                226, // mprotect
-                215, // munmap
-                214, // brk
-                134, // rt_sigaction
-                135, // rt_sigprocmask
-                139, // rt_sigreturn
-                124, // sched_yield
-                101, // nanosleep
-                212, // recvmsg (for SCM_RIGHTS on inherited FD 3)
-                220, // clone
-                93,  // exit
-                132, // sigaltstack
-                98,  // futex
-                123, // sched_getaffinity
-                96,  // set_tid_address
-                113, // clock_gettime
-                94,  // exit_group
-                22,  // epoll_pwait
-                21,  // epoll_ctl
-                131, // tgkill
-                99,  // set_robust_list
-                20,  // epoll_create1
-                278, // getrandom
-                293, // rseq
+                (63, "read"),
+                (64, "write"),
+                (57, "close"),
+                (80, "fstat"),
+                (222, "mmap"),
+                (226, "mprotect"),
+                (215, "munmap"),
+                (214, "brk"),
+                (134, "rt_sigaction"),
+                (135, "rt_sigprocmask"),
+                (139, "rt_sigreturn"),
+                (124, "sched_yield"),
+                (101, "nanosleep"),
+                (212, "recvmsg"),
+                (220, "clone"),
+                (93, "exit"),
+                (132, "sigaltstack"),
+                (98, "futex"),
+                (123, "sched_getaffinity"),
+                (96, "set_tid_address"),
+                (113, "clock_gettime"),
+                (94, "exit_group"),
+                (22, "epoll_pwait"),
+                (21, "epoll_ctl"),
+                (131, "tgkill"),
+                (99, "set_robust_list"),
+                (20, "epoll_create1"),
+                (278, "getrandom"),
+                (293, "rseq"),
             ],
         }
     }
+
+    pub fn explicitly_blocked_examples(self) -> &'static [(u32, &'static str)] {
+        match self {
+            Self::X86_64 => &[
+                (41, "socket"),
+                (42, "connect"),
+                (49, "bind"),
+                (59, "execve"),
+                (101, "ptrace"),
+                (425, "io_uring_setup"),
+            ],
+            Self::Aarch64 => &[
+                (198, "socket"),
+                (203, "connect"),
+                (200, "bind"),
+                (221, "execve"),
+                (117, "ptrace"),
+                (425, "io_uring_setup"),
+            ],
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyscallEntryDoc {
+    pub nr: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchSeccompAllowlistDoc {
+    pub audit_arch: String,
+    pub bpf_instruction_count: usize,
+    pub nr_clone3: u32,
+    pub nr_openat2: u32,
+    pub nr_openat: u32,
+    pub nr_execveat: u32,
+    pub unconditional_allowlist: Vec<SyscallEntryDoc>,
+    pub explicitly_blocked_examples: Vec<SyscallEntryDoc>,
+}
+
+/// Generates the canonical declarative `profiles/linux/seccomp-allowlist.json`
+/// directly from `LinuxArch` and `build_seccomp_allowlist_bpf` (single source of truth).
+pub fn generate_seccomp_allowlist_json() -> String {
+    let mut architectures = BTreeMap::new();
+    for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+        let prog = build_seccomp_allowlist_bpf(arch);
+        architectures.insert(
+            arch.name().to_string(),
+            ArchSeccompAllowlistDoc {
+                audit_arch: format!("0x{:08x}", arch.audit_arch()),
+                bpf_instruction_count: prog.len(),
+                nr_clone3: arch.nr_clone3(),
+                nr_openat2: arch.nr_openat2(),
+                nr_openat: arch.nr_openat(),
+                nr_execveat: arch.nr_execveat(),
+                unconditional_allowlist: arch
+                    .unconditional_allowlist_entries()
+                    .iter()
+                    .map(|&(nr, name)| SyscallEntryDoc {
+                        nr,
+                        name: name.to_string(),
+                    })
+                    .collect(),
+                explicitly_blocked_examples: arch
+                    .explicitly_blocked_examples()
+                    .iter()
+                    .map(|&(nr, name)| SyscallEntryDoc {
+                        nr,
+                        name: name.to_string(),
+                    })
+                    .collect(),
+            },
+        );
+    }
+
+    let doc = serde_json::json!({
+        "schema_version": 1,
+        "generated_from": "crates/steery-guard-sandbox/src/linux.rs",
+        "default_action": "SECCOMP_RET_ERRNO(EPERM)",
+        "wrong_arch_action": "SECCOMP_RET_KILL_PROCESS",
+        "glibc_fallback_enosys": ["clone3", "openat2"],
+        "conditional_rules": {
+            "execveat": {
+                "action": "SECCOMP_RET_ALLOW",
+                "arg0_fd": ENGINE_BIN_FD,
+                "arg0_hi": 0,
+                "arg4_required_flag": "AT_EMPTY_PATH",
+                "arg4_mask": format!("0x{AT_EMPTY_PATH:x}"),
+                "otherwise": "SECCOMP_RET_ERRNO(EPERM)",
+                "note": "One-shot execveat on O_CLOEXEC engine binary FD 5"
+            },
+            "openat": {
+                "action": "SECCOMP_RET_ALLOW",
+                "arg2_denied_flags_mask": format!("0x{WRITE_OPEN_FLAGS:x}"),
+                "denied_flags": ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "__O_TMPFILE"],
+                "otherwise": "SECCOMP_RET_ERRNO(EPERM)"
+            }
+        },
+        "architectures": architectures,
+    });
+    let mut out = serde_json::to_string_pretty(&doc).expect("serialize seccomp allowlist");
+    out.push('\n');
+    out
 }
 
 fn stmt(code: u16, k: u32) -> SockFilter {
@@ -295,10 +410,8 @@ pub fn build_seccomp_allowlist_bpf(arch: LinuxArch) -> Vec<SockFilter> {
     // Reload nr after inspecting execveat args
     f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
 
-    // 5. Read-only `openat`: deny if flags (arg2) contain O_WRONLY (1), O_RDWR (2),
-    //    O_CREAT (0x40), O_TRUNC (0x200), or __O_TMPFILE (0x400000).
+    // 5. Read-only `openat`: deny if flags (arg2) contain WRITE_OPEN_FLAGS.
     //    If nr != nr_openat, skip all 4 instructions below to land directly on `LD OFFSET_NR`.
-    const WRITE_OPEN_FLAGS: u32 = 0x1 | 0x2 | 0x40 | 0x200 | 0x40_0000;
     f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_openat(), 0, 4));
     f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_LO));
     f.push(jump(BPF_JMP | BPF_JSET | BPF_K, WRITE_OPEN_FLAGS, 0, 1));
@@ -307,7 +420,7 @@ pub fn build_seccomp_allowlist_bpf(arch: LinuxArch) -> Vec<SockFilter> {
 
     // Reload nr for unconditional allowlist
     f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
-    for &nr in arch.unconditional_allowlist() {
+    for &(nr, _) in arch.unconditional_allowlist_entries() {
         f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
         f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
@@ -363,7 +476,11 @@ pub fn eval_seccomp_bpf(prog: &[SockFilter], data: &SeccompData) -> Result<u32, 
                 pc = pc + 1 + jump_off;
             }
             c if c == (BPF_JMP | BPF_JSET | BPF_K) => {
-                let jump_off = if (acc & insn.k) != 0 { insn.jt } else { insn.jf } as usize;
+                let jump_off = if (acc & insn.k) != 0 {
+                    insn.jt
+                } else {
+                    insn.jf
+                } as usize;
                 pc = pc + 1 + jump_off;
             }
             c if c == (BPF_RET | BPF_K) => return Ok(insn.k),
@@ -463,7 +580,10 @@ pub fn apply_landlock_for_engine(engine_fd: i32) -> Result<u32, String> {
     for dir in ro_dirs {
         let fd = unsafe { libc::open(dir.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
         if fd >= 0 {
-            let res = add_fd_rule(fd, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+            let res = add_fd_rule(
+                fd,
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
+            );
             unsafe { libc::close(fd) };
             if let Err(e) = res {
                 unsafe { libc::close(ruleset_fd) };
@@ -473,7 +593,8 @@ pub fn apply_landlock_for_engine(engine_fd: i32) -> Result<u32, String> {
     }
 
     // 3. Grant strictly READ_FILE on `/etc/ld.so.cache` if present.
-    let cache_fd = unsafe { libc::open(c"/etc/ld.so.cache".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    let cache_fd =
+        unsafe { libc::open(c"/etc/ld.so.cache".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if cache_fd >= 0 {
         let res = add_fd_rule(cache_fd, LANDLOCK_ACCESS_FS_READ_FILE);
         unsafe { libc::close(cache_fd) };
@@ -571,7 +692,11 @@ pub fn lock_and_exec_linux(
         len: prog.len() as u16,
         filter: prog.as_ptr(),
     };
-    const SYS_SECCOMP: libc::c_long = if cfg!(target_arch = "x86_64") { 317 } else { 277 };
+    const SYS_SECCOMP: libc::c_long = if cfg!(target_arch = "x86_64") {
+        317
+    } else {
+        277
+    };
     const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
     const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
     let sc_rc = unsafe {
@@ -590,7 +715,11 @@ pub fn lock_and_exec_linux(
     }
 
     // 5. One-shot execveat on O_CLOEXEC FD 5
-    const SYS_EXECVEAT: libc::c_long = if cfg!(target_arch = "x86_64") { 322 } else { 281 };
+    const SYS_EXECVEAT: libc::c_long = if cfg!(target_arch = "x86_64") {
+        322
+    } else {
+        281
+    };
     let empty = c"";
     let argv: [*const libc::c_char; 2] = [c"steery-engine".as_ptr(), std::ptr::null()];
     let envp: [*const libc::c_char; 3] = [

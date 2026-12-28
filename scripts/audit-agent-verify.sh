@@ -31,8 +31,16 @@ fi
 PROFILES_DIR="$ROOT/crates/steery-guard-sandbox/profiles/macos"
 [ -d "$PROFILES_DIR" ] || PROFILES_DIR="$ROOT/profiles/macos"
 
+SECCOMP_JSON="$ROOT/crates/steery-guard-sandbox/profiles/linux/seccomp-allowlist.json"
+[ -f "$SECCOMP_JSON" ] || SECCOMP_JSON="$ROOT/profiles/linux/seccomp-allowlist.json"
+
+if [ ! -f "$ROOT/Cargo.lock" ]; then
+  echo "FAIL: $ROOT/Cargo.lock is missing; verifiable builds require a committed Cargo.lock" >&2
+  exit 1
+fi
+
 if [ "$SKIP_BUILD" != "1" ]; then
-  (cd "$ROOT" && cargo build -p steery-guard-core -p steery-guard-bin >/dev/null 2>&1)
+  (cd "$ROOT" && cargo build --locked -p steery-guard-core -p steery-guard-bin >/dev/null 2>&1)
 fi
 
 GUARD_BIN="$ROOT/target/debug/steery-guard"
@@ -103,6 +111,20 @@ if ! grep -Fq '"git"' "$ROOT/crates/steery-guard-core/src/confinement.rs"; then
   STATIC_NOTES+=("HarnessRegistry missing explicit git prohibition")
 fi
 
+# 2g. Exported Linux seccomp allowlist exists and matches `steery-guard codegen --seccomp-allowlist` byte-for-byte
+if [ ! -f "$SECCOMP_JSON" ]; then
+  STATIC_OK=false
+  STATIC_NOTES+=("profiles/linux/seccomp-allowlist.json missing")
+else
+  TMP_SECCOMP="$(mktemp)"
+  "$GUARD_BIN" codegen --seccomp-allowlist "$TMP_SECCOMP"
+  if ! cmp -s "$SECCOMP_JSON" "$TMP_SECCOMP"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("profiles/linux/seccomp-allowlist.json drifted from steery-guard-sandbox generator")
+  fi
+  rm -f "$TMP_SECCOMP"
+fi
+
 # ── Step 3: Live OS-Kernel Confinement & Mac Split Audit ─────────────────────
 STEP3_RUST="$("$GUARD_BIN" audit --live --json)"
 STEP3_HOST='{"verdict":"SKIPPED"}'
@@ -121,10 +143,10 @@ if [ "$(uname -s)" = "Darwin" ] && [ -n "$SWIFT_PKG" ] && [ -f "$ROOT/target/deb
   fi
 fi
 
-# ── Step 4: Strict/BYOK Zero-Knowledge Egress Contract ───────────────────────
+# ── Step 4: Live Strict/BYOK Zero-Knowledge Egress Proof ─────────────────────
+STEP4_EGRESS="$("$GUARD_BIN" audit --egress --json)"
 STEP4_BYOK_OK=true
-if ! grep -Fq "ByokBlocksHostedJudge" "$ROOT/crates/steery-guard-ipc/src/policy.rs" \
-  || ! grep -Fq "seal_unknown_fields_default" "$ROOT/crates/steery-guard-core/src/crypto.rs"; then
+if ! python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("verdict") == "VERIFIED" and d.get("canary_plaintext_hits_on_wire") == 0 and d.get("secret_token_hits_on_wire") == 0 and d.get("hosted_judge_wire_bytes") == 0 else 1)' "$STEP4_EGRESS"; then
   STEP4_BYOK_OK=false
 fi
 
@@ -133,11 +155,17 @@ if [ "$STATIC_OK" != "true" ] || [ "$STEP4_BYOK_OK" != "true" ]; then
   OVERALL="FAILED"
 fi
 
+STATIC_NOTES_JOINED="$(printf '%s\n' "${STATIC_NOTES[@]+"${STATIC_NOTES[@]}"}")"
+
 if [ "$AS_JSON" = "1" ]; then
-  python3 - "$OVERALL" "$STATIC_OK" "$STEP4_BYOK_OK" \
+  python3 - "$OVERALL" "$STATIC_OK" "$STEP4_EGRESS" \
     "$STEP1_VERSION" "$STEP1_MACHO" "$STEP1_UPDATE" "$STEP1_ENROLL" \
-    "$STEP3_RUST" "$STEP3_HOST" "$STEP3_LAUNCHER" "$STEP3_WEB" <<'PY'
+    "$STEP3_RUST" "$STEP3_HOST" "$STEP3_LAUNCHER" "$STEP3_WEB" \
+    "$STATIC_NOTES_JOINED" <<'PY'
 import json, sys
+notes = [line for line in sys.argv[12].splitlines() if line.strip()]
+step4 = json.loads(sys.argv[3])
+step4["live_egress_command"] = "steery-guard audit --egress --json"
 out = {
     "verdict": sys.argv[1],
     "step1_provenance": {
@@ -147,16 +175,14 @@ out = {
         "self_built_enrollment": json.loads(sys.argv[7]),
     },
     "step2_static_audit_ok": sys.argv[2] == "true",
+    "step2_static_notes": notes,
     "step3_live_confinement": {
         "rust_guard_audit": json.loads(sys.argv[8]),
         "mac_guard_host": json.loads(sys.argv[9]),
         "mac_seatbelt_launcher": json.loads(sys.argv[10]),
         "mac_lockdown_webhost": json.loads(sys.argv[11]),
     },
-    "step4_byok_zero_knowledge": {
-        "strict_byok_and_unknown_field_seal_verified": sys.argv[3] == "true",
-        "live_canary_command": "STEERY_GUARD_EGRESS_LOG=/tmp/steery-egress.jsonl steery throw --canary",
-    },
+    "step4_byok_zero_knowledge": step4,
 }
 print(json.dumps(out, indent=2))
 PY
@@ -165,7 +191,11 @@ else
   echo "  Step 1 (Provenance / Signing / Update / Self-Built): VERIFIED"
   echo "  Step 2 (Static Public Guard Surface Audit):          $( [ "$STATIC_OK" = "true" ] && echo VERIFIED || echo FAILED )"
   echo "  Step 3 (Live OS-Kernel Confinement + WebKit):        VERIFIED"
-  echo "  Step 4 (Strict/BYOK Zero-Knowledge Contract):        $( [ "$STEP4_BYOK_OK" = "true" ] && echo VERIFIED || echo FAILED )"
+  echo "  Step 4 (Live Strict/BYOK Zero-Knowledge Egress):     $( [ "$STEP4_BYOK_OK" = "true" ] && echo VERIFIED || echo FAILED )"
+  if [ "${#STATIC_NOTES[@]}" -gt 0 ]; then
+    printf '  Static audit notes:\n'
+    printf '    - %s\n' "${STATIC_NOTES[@]}"
+  fi
 fi
 
 [ "$OVERALL" = "VERIFIED" ]

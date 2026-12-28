@@ -100,8 +100,8 @@ fn open_readonly_beneath_root(root: &Path, rel: &Path) -> Result<File, Confineme
     const RESOLVE_BENEATH: u64 = 0x08;
     const RESOLVE_NO_SYMLINKS: u64 = 0x10;
 
-    let root_c = CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| ConfinementError::PathTraversal)?;
+    let root_c =
+        CString::new(root.as_os_str().as_bytes()).map_err(|_| ConfinementError::PathTraversal)?;
     let dir_fd = unsafe {
         libc::open(
             root_c.as_ptr(),
@@ -114,8 +114,8 @@ fn open_readonly_beneath_root(root: &Path, rel: &Path) -> Result<File, Confineme
         ));
     }
 
-    let rel_c = CString::new(rel.as_os_str().as_bytes())
-        .map_err(|_| ConfinementError::PathTraversal)?;
+    let rel_c =
+        CString::new(rel.as_os_str().as_bytes()).map_err(|_| ConfinementError::PathTraversal)?;
     let how = OpenHow {
         flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
         mode: 0,
@@ -197,7 +197,9 @@ pub struct HarnessRegistry {
 impl HarnessRegistry {
     pub fn register(&mut self, harness: HarnessId, pin: BinaryPin) -> Result<(), ConfinementError> {
         let p = match &pin {
-            BinaryPin::MacPathAndTeamId { path, .. } | BinaryPin::PathAndSha256 { path, .. } => path,
+            BinaryPin::MacPathAndTeamId { path, .. } | BinaryPin::PathAndSha256 { path, .. } => {
+                path
+            }
         };
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
             let lower = name.to_ascii_lowercase();

@@ -4,7 +4,9 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use steery_guard_ipc::{CodecError, IpcEnvelope, MAX_CONTROL_FRAME_BYTES, decode_frame, encode_frame};
+use steery_guard_ipc::{
+    CodecError, IpcEnvelope, MAX_CONTROL_FRAME_BYTES, decode_frame, encode_frame,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -76,7 +78,11 @@ pub fn peer_pid(fd: RawFd) -> Result<u32, TransportError> {
 }
 
 /// Writes an `IpcEnvelope` frame (<= 64 KiB) with an optional read-only FD via `SCM_RIGHTS`.
-pub fn send_envelope(fd: RawFd, env: &IpcEnvelope, attach_fd: Option<RawFd>) -> Result<(), TransportError> {
+pub fn send_envelope(
+    fd: RawFd,
+    env: &IpcEnvelope,
+    attach_fd: Option<RawFd>,
+) -> Result<(), TransportError> {
     let wire = encode_frame(env)?;
     if let Some(passed_fd) = attach_fd {
         send_with_fd(fd, &wire, passed_fd)?;

@@ -82,11 +82,20 @@ impl SignedMemberMessage {
             return Err(SignedMessageError::UnsupportedVersion(self.v));
         }
         if self.body_sha256.len() != 64
-            || !self.body_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !self
+                .body_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             || self.chain_head.len() != 64
-            || !self.chain_head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !self
+                .chain_head
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             || self.nonce.len() != 32
-            || !self.nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !self
+                .nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
             return Err(SignedMessageError::InvalidFieldFormat);
         }

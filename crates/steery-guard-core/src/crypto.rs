@@ -36,7 +36,11 @@ impl RootKey {
         Self(bytes)
     }
 
-    pub fn derive_data_key(&self, workspace_id: Uuid, epoch: u64) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    pub fn derive_data_key(
+        &self,
+        workspace_id: Uuid,
+        epoch: u64,
+    ) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
         let hk = Hkdf::<Sha256>::new(Some(DATA_SALT), &self.0);
         let info = format!("data\n{workspace_id}\n{epoch}");
         let mut out = Zeroizing::new([0u8; 32]);

@@ -41,13 +41,9 @@ pub unsafe extern "C" fn steery_guard_verify_chain_json(
         let head = cstr_opt(pinned_head)?;
         let entries: Vec<ChainEntry> =
             serde_json::from_str(&raw).map_err(|e| format!("invalid entries JSON: {e}"))?;
-        let verified = VerifiedChain::verify(
-            &entries,
-            expected_ws,
-            genesis.as_deref(),
-            head.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
+        let verified =
+            VerifiedChain::verify(&entries, expected_ws, genesis.as_deref(), head.as_deref())
+                .map_err(|e| e.to_string())?;
         Ok(json!({
             "ok": true,
             "workspace_id": verified.workspace_id,
@@ -99,8 +95,8 @@ pub unsafe extern "C" fn steery_guard_verify_update_json(
                 .map_err(|_| format!("invalid P-256 SEC1 key for '{kid}'"))?;
             vk_map.insert(kid, vk);
         }
-        let roots = TrustedRootKeySet::new(parsed_roots.threshold, vk_map)
-            .map_err(|e| e.to_string())?;
+        let roots =
+            TrustedRootKeySet::new(parsed_roots.threshold, vk_map).map_err(|e| e.to_string())?;
         let bin = URL_SAFE_NO_PAD
             .decode(bin_b64)
             .map_err(|_| "invalid binary base64".to_string())?;

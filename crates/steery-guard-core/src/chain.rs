@@ -102,8 +102,7 @@ pub struct ChainEntry {
 
 impl ChainEntry {
     pub fn canonical_body_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&(&self.v, &self.prev_head, &self.body))
-            .expect("chain entry serializes")
+        serde_json::to_vec(&(&self.v, &self.prev_head, &self.body)).expect("chain entry serializes")
     }
 
     pub fn entry_hash(&self) -> String {

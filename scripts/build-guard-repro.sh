@@ -58,15 +58,16 @@ build_once() {
     cargo_home_remap="--remap-path-prefix=${HOME}/.cargo=/cargo-home"
   fi
 
-  local rflags="--remap-path-prefix=${ROOT}=/steery-guard ${cargo_home_remap} -C codegen-units=1"
+  local rflags="--remap-path-prefix=${ROOT}=/steery-guard --remap-path-prefix=${target_dir}=/target ${cargo_home_remap} -C codegen-units=1 -C debuginfo=0"
   if [ "$(uname -s)" = "Darwin" ]; then
     rflags="${rflags} -C link-arg=-Wl,-reproducible"
   fi
 
-  local lock_flag=()
-  if [ -f "$ROOT/Cargo.lock" ]; then
-    lock_flag=(--locked)
+  if [ ! -f "$ROOT/Cargo.lock" ]; then
+    echo "FAIL: $ROOT/Cargo.lock is missing; reproducible builds require a committed Cargo.lock (--locked)" >&2
+    exit 1
   fi
+  local lock_flag=(--locked)
 
   (
     cd "$ROOT"

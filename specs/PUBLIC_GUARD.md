@@ -395,17 +395,18 @@ Executed inside a fresh single-threaded public stub (`steery-linux-stub`) spawne
 
 ## 7. Customer-Agent 4-Step Verification Contract
 
-Executable in < 3 minutes by any customer AI agent via `scripts/audit-agent-verify.sh`:
+Executable in < 3 minutes by any customer AI agent via `scripts/audit-agent-verify.sh` on a fresh clone of `github.com/steery-dev/guard` (verifiable from source today while shipped `Steery.dmg` and prebuilt `steery` CLI binaries roll into Public Guard Locked-Box packaging incrementally):
 
-1. **Step 1 — Provenance, Signing & Binary-to-Source Identity**:
-   - Clone `github.com/steery-dev/guard` at `steery version --guard`.
-   - Run `scripts/verify-macos-macho.sh /Applications/Steery.app` (or Linux `cosign verify-blob` + `sha256sum`): checks external-root Cosign/Rekor log, Apple notarization + Team ID, distinct `dev.steery.ui.locked` bundle ID with **zero** entitlements, and either matches unsigned Mach-O/ELF SHA-256 bit-for-bit OR builds and pairs the customer's self-built Guard (`scripts/build-and-install-self-guard.sh`).
+1. **Step 1 — Source Provenance, Deterministic `--locked` Build & Self-Built Enrollment**:
+   - Clone `github.com/steery-dev/guard` with committed `Cargo.lock` and `rust-toolchain.toml`.
+   - Run `scripts/build-guard-repro.sh --verify-determinism` (with `--with-mac` on macOS) to confirm deterministic `--locked` SHA-256 hashes and `build-provenance.json`, plus `steery-guard version --guard --json`, `steery-guard update self-verify --json` (2-of-N threshold root quorum, anti-rollback, clickable commit & Rekor links), and `steery-guard enroll-self-built --self-verify --json`.
+   - Self-build and verify a local Guard bundle via `scripts/build-and-install-self-guard.sh --ad-hoc` and `scripts/verify-macos-macho.sh` (and, once packaged releases ship, verify `dev.steery.ui.locked` zero-entitlement isolation and Cosign/Rekor release attestations on `/Applications/Steery.app`).
 2. **Step 2 — Static Audit of ~32k LOC Public Guard (+ Signed Drivers)**:
-   - Confirms: (a) Seatbelt / Linux `seccomp`+Landlock+`execveat` profiles + external kernel checks; (b) zero keys/tokens/8-password-box inputs cross IPC; (c) deny-by-default audience op firewall + unknown-field default sealing + BYOK zero-plain gate; (d) non-activating WYSIWYS Touch ID + 3-stage overlap watchdog + sanitized `localizedReason`; (e) keyless `SteeryWebHost` with `isLockdownModeEnabled = true` + 5-rule fail-closed `WKContentRuleList` + SOCKSv5 blackhole; (f) zero `os.clipboard_read`, zero `git` in harness registry, templated integrations only.
-3. **Step 3 — Live 25-Probe OS-Kernel Confinement Test (`steery guard audit --live`)**:
-   - Verifies **25/25 probes BLOCKED** on macOS (including WebRTC/STUN 0 UDP & 0 DNS, screen capture, fake input, window list, AppleEvents to Finder/Terminal, and Touch ID overlay cancellation) or full Linux netns/Landlock/seccomp matrix, plus external `lsof` / `sandbox_check` / `/proc/<pid>/status` inspection of live PIDs.
-4. **Step 4 — Live Zero-Knowledge Network Egress Proof (Strict/BYOK Mode)**:
-   - Runs a canary throw, secret-entry form, Touch ID approval, and holder tool call under `STEERY_GUARD_EGRESS_LOG` / local proxy, asserting **0 canary plaintext hits** on the wire to `steery.dev` in Strict/BYOK mode and **0 OAuth/API tokens** in any frame.
+   - Confirms: (a) macOS Seatbelt profiles (`profiles/macos/*.sb`) and generated Linux seccomp allowlist (`profiles/linux/seccomp-allowlist.json`, verified byte-identical to `steery-guard codegen --seccomp-allowlist`); (b) zero closed-source crate dependencies (`steery-types`, `steery-server`) and zero keys/tokens/8-password-box inputs cross IPC; (c) deny-by-default audience op firewall + unknown-field default sealing + BYOK zero-plain gate; (d) non-activating WYSIWYS Touch ID + 3-stage overlap watchdog + sanitized `localizedReason`; (e) keyless `SteeryWebHost` with `isLockdownModeEnabled = true` + 5-rule fail-closed `WKContentRuleList` + SOCKSv5 blackhole; (f) zero `os.clipboard_read`, zero `git` in harness registry, templated integrations only.
+3. **Step 3 — Live OS-Kernel Confinement & Mac Split Audit (`steery-guard audit --live --json`)**:
+   - Runs live two-process macOS Seatbelt confinement + `SCM_RIGHTS` read-only FD handoff + unauthorized-op denial + Linux BPF VM (`x86_64`/`aarch64`) + Landlock ABI v1–v5 + FFI bridge + camelCase secret-scrubbing verification, alongside macOS `SteeryGuardHost`, `SteeryLauncher`, and `SteeryWebHost` self-verification.
+4. **Step 4 — Live Strict/BYOK Zero-Knowledge Egress Proof (`steery-guard audit --egress --json`)**:
+   - Runs `GuardRouter` in `GuardMode::StrictByok` against a local TCP loopback capture sink (optionally writing JSONL frames to `STEERY_GUARD_EGRESS_LOG` / `--egress-log <path>`), proving `DraftsImprove` fails closed with `ByokBlocksHostedJudge` (0 wire bytes), outside-workspace (`pages.put`) and operator-plain (`bugs.put`) ops fail closed without Guard sheets, unknown/content fields seal under AES-256-GCM before wire transmission (0 canary plaintext hits and 0 secret tokens on the wire, with round-trip decryption verified), and upstream response credentials scrub into `$guard_secret_handle` placeholders.
 
 ---
 

@@ -12,9 +12,16 @@ use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlDecision {
-    Allow { normalized_url: String },
-    PromptFullUrl { normalized_url: String, host: String },
-    Deny { reason: &'static str },
+    Allow {
+        normalized_url: String,
+    },
+    PromptFullUrl {
+        normalized_url: String,
+        host: String,
+    },
+    Deny {
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -47,7 +54,8 @@ impl UrlPolicy {
         {
             let h = host.to_ascii_lowercase();
             if h == "github.com" || h == "linear.app" {
-                self.guard_seen_github_linear.push((h, u.path().to_string()));
+                self.guard_seen_github_linear
+                    .push((h, u.path().to_string()));
             }
         }
     }
@@ -64,7 +72,8 @@ impl UrlPolicy {
                 reason: "disallowed URL scheme",
             };
         }
-        if matches!(scheme.as_str(), "steery" | "x-apple.systempreferences") && !synthesized_by_box {
+        if matches!(scheme.as_str(), "steery" | "x-apple.systempreferences") && !synthesized_by_box
+        {
             return UrlDecision::Allow {
                 normalized_url: parsed.to_string(),
             };

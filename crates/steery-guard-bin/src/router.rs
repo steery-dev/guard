@@ -4,17 +4,31 @@
 
 use std::os::fd::OwnedFd;
 
+use serde::Serialize;
 use steery_guard_core::confinement::{FolderRegistry, HarnessRegistry};
+use steery_guard_core::crypto::{RootKey, seal_unknown_fields_default};
 use steery_guard_core::secrets::SecretHandleStore;
 use steery_guard_ipc::integration_templates::render_integration;
-use steery_guard_ipc::policy::{AudienceClass, PlainJudgeBudget, strip_terminal_escapes};
+use steery_guard_ipc::policy::{
+    AudienceClass, CatalogOpId, PlainJudgeBudget, strip_terminal_escapes,
+};
 use steery_guard_ipc::signed_message::{WordsBinding, WordsHandleStore};
 use steery_guard_ipc::url_policy::{UrlDecision, UrlPolicy};
 use steery_guard_ipc::{
     EnvelopePayload, ErrorBody, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
-    PROTOCOL_VERSION, SysPing, TargetRole,
+    NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
 };
 use steery_guard_sandbox::transport::make_readonly_mem_fd;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreparedEgress {
+    pub op: String,
+    pub audience: &'static str,
+    pub workspace_id: Option<Uuid>,
+    pub sealed_field_count: usize,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
 
 pub struct GuardRouter {
     pub mode: GuardMode,
@@ -43,6 +57,112 @@ impl GuardRouter {
         }
     }
 
+    /// Evaluates role/secret/BYOK/audience policy for `net.catalog_call` and seals every
+    /// non-allowlisted argument field under `root` for sealed audience classes before egress.
+    pub fn prepare_catalog_egress(
+        &mut self,
+        role: TargetRole,
+        id: u64,
+        mut call: NetCatalogCall,
+        root: Option<(&RootKey, u64)>,
+        now_unix: u64,
+    ) -> Result<PreparedEgress, IpcEnvelope> {
+        let op = "net.catalog_call";
+        let pol = call.op_id.policy();
+        if !pol.admits_role(role) {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "catalog op denied for role",
+            ));
+        }
+        self.secrets.prune_expired(now_unix);
+        for handle in &call.secret_handles {
+            if self.secrets.take(*handle, now_unix).is_none() {
+                return Err(err_env(
+                    id,
+                    op,
+                    ErrorCode::NotFound,
+                    "unknown or expired secret_handle",
+                ));
+            }
+        }
+        if call.op_id == CatalogOpId::DraftsImprove {
+            let arg_bytes = serde_json::to_vec(&call.arguments)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            if let Err(code) = self.judge_budget.check_and_record(now_unix, arg_bytes) {
+                return Err(err_env(
+                    id,
+                    op,
+                    code,
+                    "hosted judge blocked by mode or hourly plain-byte cap",
+                ));
+            }
+        }
+        let op_label = serde_json::to_value(call.op_id)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        match pol.audience {
+            AudienceClass::OutsideWorkspaceConsent => Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "outside-workspace op requires interactive Guard Consent Sheet",
+            )),
+            AudienceClass::OperatorPlainPreview => Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "operator plaintext report requires Guard Preview Sheet",
+            )),
+            AudienceClass::ReadOnlyMetadata => Ok(PreparedEgress {
+                op: op_label,
+                audience: "read_only_metadata",
+                workspace_id: call.workspace_id,
+                sealed_field_count: 0,
+                arguments: call.arguments,
+            }),
+            AudienceClass::WorkspaceSealed | AudienceClass::MemberSealed => {
+                let audience_label = match pol.audience {
+                    AudienceClass::WorkspaceSealed => "workspace_sealed",
+                    AudienceClass::MemberSealed => "member_sealed",
+                    _ => unreachable!(),
+                };
+                let sealed_field_count = if let Some((root_key, epoch)) = root {
+                    let Some(ws_id) = call.workspace_id else {
+                        return Err(err_env(
+                            id,
+                            op,
+                            ErrorCode::SchemaViolation,
+                            "sealed catalog op requires workspace_id",
+                        ));
+                    };
+                    seal_unknown_fields_default(
+                        &mut call.arguments,
+                        pol.allowed_plain_fields,
+                        root_key,
+                        ws_id,
+                        epoch,
+                        &op_label,
+                    )
+                    .map_err(|e| err_env(id, op, ErrorCode::Upstream, &e.to_string()))?
+                } else {
+                    0
+                };
+                Ok(PreparedEgress {
+                    op: op_label,
+                    audience: audience_label,
+                    workspace_id: call.workspace_id,
+                    sealed_field_count,
+                    arguments: call.arguments,
+                })
+            }
+        }
+    }
+
     pub fn handle(
         &mut self,
         role: TargetRole,
@@ -52,7 +172,12 @@ impl GuardRouter {
         let id = req.id;
         let EnvelopePayload::Message(msg) = req.payload else {
             return (
-                err_env(id, "sys.protocol", ErrorCode::SchemaViolation, "expected message request"),
+                err_env(
+                    id,
+                    "sys.protocol",
+                    ErrorCode::SchemaViolation,
+                    "expected message request",
+                ),
                 None,
             );
         };
@@ -88,70 +213,28 @@ impl GuardRouter {
                         id,
                         kind: FrameKind::Res,
                         deadline_ms: None,
-                        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 0 })),
+                        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing {
+                            nonce: 0,
+                        })),
                     },
                     None,
                 )
             }
             GuardMessage::NetCatalogCall(call) => {
-                let pol = call.op_id.policy();
-                if !pol.admits_role(role) {
-                    return (
-                        err_env(id, op, ErrorCode::PolicyDenied, "catalog op denied for role"),
-                        None,
-                    );
-                }
-                self.secrets.prune_expired(now_unix);
-                for handle in &call.secret_handles {
-                    if self.secrets.take(*handle, now_unix).is_none() {
-                        return (
-                            err_env(id, op, ErrorCode::NotFound, "unknown or expired secret_handle"),
-                            None,
-                        );
-                    }
-                }
-                if call.op_id == steery_guard_ipc::policy::CatalogOpId::DraftsImprove {
-                    let arg_bytes = serde_json::to_vec(&call.arguments)
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                    if let Err(code) = self.judge_budget.check_and_record(now_unix, arg_bytes) {
-                        return (
-                            err_env(id, op, code, "hosted judge blocked by mode or hourly plain-byte cap"),
-                            None,
-                        );
-                    }
-                }
-                match pol.audience {
-                    AudienceClass::OutsideWorkspaceConsent => (
-                        err_env(
-                            id,
-                            op,
-                            ErrorCode::PolicyDenied,
-                            "outside-workspace op requires interactive Guard Consent Sheet",
-                        ),
-                        None,
-                    ),
-                    AudienceClass::OperatorPlainPreview => (
-                        err_env(
-                            id,
-                            op,
-                            ErrorCode::PolicyDenied,
-                            "operator plaintext report requires Guard Preview Sheet",
-                        ),
-                        None,
-                    ),
-                    AudienceClass::ReadOnlyMetadata
-                    | AudienceClass::WorkspaceSealed
-                    | AudienceClass::MemberSealed => (
+                match self.prepare_catalog_egress(role, id, call, None, now_unix) {
+                    Ok(_) => (
                         IpcEnvelope {
                             v: PROTOCOL_VERSION,
                             id,
                             kind: FrameKind::Res,
                             deadline_ms: None,
-                            payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 1 })),
+                            payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing {
+                                nonce: 1,
+                            })),
                         },
                         None,
                     ),
+                    Err(env) => (env, None),
                 }
             }
             GuardMessage::NetBlobFetch(req) => {
@@ -187,7 +270,9 @@ impl GuardRouter {
                         id,
                         kind: FrameKind::Res,
                         deadline_ms: None,
-                        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 1 })),
+                        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing {
+                            nonce: 1,
+                        })),
                     },
                     None,
                 )
@@ -195,13 +280,23 @@ impl GuardRouter {
             GuardMessage::RtSpawnHarness(req) => {
                 if self.folders.resolve(req.folder_id).is_err() {
                     return (
-                        err_env(id, op, ErrorCode::PolicyDenied, "unknown or unapproved folder_id"),
+                        err_env(
+                            id,
+                            op,
+                            ErrorCode::PolicyDenied,
+                            "unknown or unapproved folder_id",
+                        ),
                         None,
                     );
                 }
                 if self.harnesses.lookup(req.harness).is_err() {
                     return (
-                        err_env(id, op, ErrorCode::PolicyDenied, "harness not registered or pin mismatch"),
+                        err_env(
+                            id,
+                            op,
+                            ErrorCode::PolicyDenied,
+                            "harness not registered or pin mismatch",
+                        ),
                         None,
                     );
                 }
@@ -211,19 +306,29 @@ impl GuardRouter {
                     harness: req.harness,
                     folder_id: req.folder_id,
                 };
-                match self.words_handles.consume(req.words_handle, binding, now_unix) {
+                match self
+                    .words_handles
+                    .consume(req.words_handle, binding, now_unix)
+                {
                     Ok(_) => (
                         IpcEnvelope {
                             v: PROTOCOL_VERSION,
                             id,
                             kind: FrameKind::Res,
                             deadline_ms: None,
-                            payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 1 })),
+                            payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing {
+                                nonce: 1,
+                            })),
                         },
                         None,
                     ),
                     Err(_) => (
-                        err_env(id, op, ErrorCode::PolicyDenied, "invalid, expired, or misbound words_handle"),
+                        err_env(
+                            id,
+                            op,
+                            ErrorCode::PolicyDenied,
+                            "invalid, expired, or misbound words_handle",
+                        ),
                         None,
                     ),
                 }
@@ -238,18 +343,32 @@ impl GuardRouter {
                         id,
                         kind: FrameKind::Res,
                         deadline_ms: None,
-                        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 1 })),
+                        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing {
+                            nonce: 1,
+                        })),
                     },
                     None,
                 ),
                 UrlDecision::PromptFullUrl { .. } => (
-                    err_env(id, op, ErrorCode::UnknownUrlCancelled, "host requires per-host Guard URL consent"),
+                    err_env(
+                        id,
+                        op,
+                        ErrorCode::UnknownUrlCancelled,
+                        "host requires per-host Guard URL consent",
+                    ),
                     None,
                 ),
-                UrlDecision::Deny { reason } => (err_env(id, op, ErrorCode::PolicyDenied, reason), None),
+                UrlDecision::Deny { reason } => {
+                    (err_env(id, op, ErrorCode::PolicyDenied, reason), None)
+                }
             },
             _ => (
-                err_env(id, op, ErrorCode::PolicyDenied, "operation requires live host handler"),
+                err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    "operation requires live host handler",
+                ),
                 None,
             ),
         }

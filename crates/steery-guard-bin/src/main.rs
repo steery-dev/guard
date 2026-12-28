@@ -1487,7 +1487,7 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         conn.write_all(req_head.as_bytes())
             .expect("write http headers");
         conn.write_all(&wire_json).expect("write sealed body");
-        conn.flush().expect("flush sealed body");
+        conn.flush().expect("send sealed body");
         let mut sink_reply = Vec::new();
         let _ = conn.read_to_end(&mut sink_reply);
     }

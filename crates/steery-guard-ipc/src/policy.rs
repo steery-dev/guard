@@ -24,12 +24,112 @@ pub enum AudienceClass {
     OutsideWorkspaceConsent,
 }
 
+/// Maximum UTF-8 byte length of a scalar Tier 0 allowlisted plaintext field.
+pub const MAX_PLAIN_SCALAR_BYTES: usize = 256;
+
+/// Maximum item count of a flat string array Tier 0 allowlisted plaintext field.
+pub const MAX_PLAIN_ARRAY_ITEMS: usize = 32;
+
+/// Maximum UTF-8 byte length of each string element in a flat string array plain field.
+pub const MAX_PLAIN_ARRAY_ITEM_BYTES: usize = 128;
+
+/// Reason an allowlisted Tier 0 plaintext field failed validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlainFieldError {
+    #[error(
+        "plain field `{key}` exceeds {MAX_PLAIN_SCALAR_BYTES}-byte scalar cap ({actual} bytes)"
+    )]
+    ScalarTooLarge { key: String, actual: usize },
+    #[error("plain field `{key}` array exceeds {MAX_PLAIN_ARRAY_ITEMS}-item cap ({actual} items)")]
+    ArrayTooLong { key: String, actual: usize },
+    #[error(
+        "plain field `{key}` array element {index} exceeds {MAX_PLAIN_ARRAY_ITEM_BYTES}-byte cap ({actual} bytes)"
+    )]
+    ArrayItemTooLarge {
+        key: String,
+        index: usize,
+        actual: usize,
+    },
+    #[error("plain field `{key}` array element {index} must be a string")]
+    ArrayItemNotString { key: String, index: usize },
+    #[error(
+        "plain field `{key}` must be a bounded scalar or flat string array (nested objects forbidden)"
+    )]
+    NestedObject { key: String },
+}
+
+/// Validates that an allowlisted Tier 0 plaintext argument value is either a bounded scalar
+/// (`null`, `bool`, JSON `number` <= 256 bytes, or `string` <= 256 bytes) or a small flat
+/// string array (<= 32 items, each a `string` <= 128 bytes; no nested objects or nested arrays).
+pub fn validate_allowed_plain_field(
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(), PlainFieldError> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => Ok(()),
+        serde_json::Value::Number(n) => {
+            let actual = n.to_string().len();
+            if actual > MAX_PLAIN_SCALAR_BYTES {
+                return Err(PlainFieldError::ScalarTooLarge {
+                    key: key.to_owned(),
+                    actual,
+                });
+            }
+            Ok(())
+        }
+        serde_json::Value::String(s) => {
+            if s.len() > MAX_PLAIN_SCALAR_BYTES {
+                return Err(PlainFieldError::ScalarTooLarge {
+                    key: key.to_owned(),
+                    actual: s.len(),
+                });
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            if items.len() > MAX_PLAIN_ARRAY_ITEMS {
+                return Err(PlainFieldError::ArrayTooLong {
+                    key: key.to_owned(),
+                    actual: items.len(),
+                });
+            }
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    serde_json::Value::String(s) => {
+                        if s.len() > MAX_PLAIN_ARRAY_ITEM_BYTES {
+                            return Err(PlainFieldError::ArrayItemTooLarge {
+                                key: key.to_owned(),
+                                index,
+                                actual: s.len(),
+                            });
+                        }
+                    }
+                    _ => {
+                        return Err(PlainFieldError::ArrayItemNotString {
+                            key: key.to_owned(),
+                            index,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(_) => Err(PlainFieldError::NestedObject {
+            key: key.to_owned(),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogOpPolicy {
     pub allow_mac_ui: bool,
     pub allow_rust_engine: bool,
     pub audience: AudienceClass,
-    /// Known safe Tier 0 plaintext field names (length-capped); all other string fields seal by default.
+    /// True when the operation invokes a Steery-hosted judge on draft or prompt text.
+    /// Blocked with `ByokBlocksHostedJudge` in `StrictByok` and metered by `PlainJudgeBudget` in `Default`.
+    pub hosted_judge: bool,
+    /// Known safe Tier 0 plaintext field names (bounded scalars <= 256 B or flat string arrays
+    /// <= 32 x 128 B); unlisted keys reject on `ReadOnlyMetadata` and seal by default on sealed ops.
     pub allowed_plain_fields: &'static [&'static str],
 }
 
@@ -39,6 +139,23 @@ impl CatalogOpPolicy {
             TargetRole::MacUi => self.allow_mac_ui,
             TargetRole::RustEngine => self.allow_rust_engine,
         }
+    }
+
+    /// Validates that every argument key is in `allowed_plain_fields` and every value satisfies
+    /// the Tier 0 plain-field scalar/small-flat-string-array cap.
+    pub fn validate_read_only_arguments(
+        self,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        for (k, v) in arguments {
+            if !self.allowed_plain_fields.contains(&k.as_str()) {
+                return Err(format!(
+                    "unlisted argument key `{k}` on read-only metadata op"
+                ));
+            }
+            validate_allowed_plain_field(k, v).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -148,12 +265,65 @@ const READ_META: CatalogOpPolicy = CatalogOpPolicy {
     allow_mac_ui: true,
     allow_rust_engine: true,
     audience: AudienceClass::ReadOnlyMetadata,
+    hosted_judge: false,
     allowed_plain_fields: &[
         "id", "limit", "after", "cursor", "parent", "field", "address", "slug",
     ],
 };
 
 impl CatalogOpId {
+    /// Complete closed list of all 48 allowlisted `net.catalog_call` operations.
+    pub const ALL: &'static [Self] = &[
+        Self::CardsList,
+        Self::CardsGet,
+        Self::CardsPut,
+        Self::CardsTag,
+        Self::SessionsList,
+        Self::SessionsGet,
+        Self::SessionsDescribe,
+        Self::SessionsTag,
+        Self::SessionsQuery,
+        Self::ThrowsGet,
+        Self::ThrowsPreview,
+        Self::ThrowsWithdraw,
+        Self::ChatsReply,
+        Self::ChatsPost,
+        Self::ThreadsList,
+        Self::ThreadsGet,
+        Self::ThreadsEvents,
+        Self::PagesList,
+        Self::PagesGet,
+        Self::PagesPut,
+        Self::SharesList,
+        Self::SharesPut,
+        Self::DraftsGet,
+        Self::DraftsMissing,
+        Self::DraftsImprove,
+        Self::InstancesList,
+        Self::InstancesGet,
+        Self::InstancesHistory,
+        Self::WeavesList,
+        Self::WeavesGet,
+        Self::WeavesCall,
+        Self::TopicsList,
+        Self::TopicsGet,
+        Self::TopicsItems,
+        Self::TagsList,
+        Self::TagsPut,
+        Self::IntentsList,
+        Self::IntentsPut,
+        Self::WorkspacesList,
+        Self::WorkspacesGet,
+        Self::MachinesList,
+        Self::PeopleGet,
+        Self::UsageGet,
+        Self::BugsPut,
+        Self::IdeasPut,
+        Self::CanvasesList,
+        Self::CanvasesGet,
+        Self::CanvasesPut,
+    ];
+
     pub fn policy(self) -> CatalogOpPolicy {
         match self {
             Self::CardsList
@@ -191,18 +361,21 @@ impl CatalogOpId {
                 allow_mac_ui: false,
                 allow_rust_engine: true,
                 audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
                 allowed_plain_fields: &["id", "title", "session", "tags", "assignees", "proof"],
             },
             Self::CardsTag | Self::SessionsTag | Self::TagsPut => CatalogOpPolicy {
                 allow_mac_ui: true,
                 allow_rust_engine: true,
                 audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
                 allowed_plain_fields: &["id", "tags", "name"],
             },
             Self::SessionsDescribe => CatalogOpPolicy {
                 allow_mac_ui: false,
                 allow_rust_engine: true,
                 audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
                 allowed_plain_fields: &[
                     "harness",
                     "external_id",
@@ -217,6 +390,7 @@ impl CatalogOpId {
                 allow_mac_ui: true,
                 allow_rust_engine: true,
                 audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
                 allowed_plain_fields: &["id", "session"],
             },
             Self::ChatsReply | Self::WeavesCall | Self::IntentsPut | Self::CanvasesPut => {
@@ -224,6 +398,7 @@ impl CatalogOpId {
                     allow_mac_ui: true,
                     allow_rust_engine: true,
                     audience: AudienceClass::WorkspaceSealed,
+                    hosted_judge: false,
                     allowed_plain_fields: &["id", "address", "action", "slug", "title", "area"],
                 }
             }
@@ -231,18 +406,21 @@ impl CatalogOpId {
                 allow_mac_ui: true,
                 allow_rust_engine: false,
                 audience: AudienceClass::MemberSealed,
+                hosted_judge: true,
                 allowed_plain_fields: &["name"],
             },
             Self::BugsPut | Self::IdeasPut => CatalogOpPolicy {
                 allow_mac_ui: true,
                 allow_rust_engine: true,
                 audience: AudienceClass::OperatorPlainPreview,
+                hosted_judge: false,
                 allowed_plain_fields: &["fingerprint", "title"],
             },
             Self::PagesPut | Self::SharesPut | Self::ChatsPost => CatalogOpPolicy {
                 allow_mac_ui: true,
                 allow_rust_engine: true,
                 audience: AudienceClass::OutsideWorkspaceConsent,
+                hosted_judge: false,
                 allowed_plain_fields: &["slug", "title", "channel", "visibility"],
             },
         }
@@ -276,14 +454,19 @@ impl PlainJudgeBudget {
         }
     }
 
+    pub fn ensure_mode_allows(&self) -> Result<(), ErrorCode> {
+        if self.mode == GuardMode::StrictByok {
+            return Err(ErrorCode::ByokBlocksHostedJudge);
+        }
+        Ok(())
+    }
+
     pub fn check_and_record(
         &mut self,
         now_unix_secs: u64,
         plain_bytes: usize,
     ) -> Result<(), ErrorCode> {
-        if self.mode == GuardMode::StrictByok {
-            return Err(ErrorCode::ByokBlocksHostedJudge);
-        }
+        self.ensure_mode_allows()?;
         let cutoff = now_unix_secs.saturating_sub(3600);
         while let Some(&(ts, sz)) = self.window.front() {
             if ts < cutoff {

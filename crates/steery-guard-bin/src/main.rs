@@ -34,7 +34,10 @@ use steery_guard_core::update::{
     current_target_triple, verify_guard_update,
 };
 use steery_guard_ipc::codegen::{generate_envelope_schema_json, generate_swift_op_enum};
-use steery_guard_ipc::policy::{CatalogOpId, scrub_response_secrets};
+use steery_guard_ipc::policy::{
+    AudienceClass, CatalogOpId, MAX_PLAIN_ARRAY_ITEM_BYTES, MAX_PLAIN_ARRAY_ITEMS,
+    MAX_PLAIN_SCALAR_BYTES, PlainJudgeBudget, scrub_response_secrets,
+};
 use steery_guard_ipc::{
     BlobPurpose, EnvelopePayload, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
     NetBlobFetch, NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
@@ -1285,6 +1288,12 @@ fn run_audit(live: bool, as_json: bool) {
 struct EgressAuditReport {
     mode: &'static str,
     hosted_judge_blocked_error: &'static str,
+    drafts_missing_byok_blocked: bool,
+    drafts_missing_default_budget_enforced: bool,
+    sealed_without_root_denied: bool,
+    read_only_unknown_keys_denied_ops: usize,
+    read_only_unknown_keys_all_denied: bool,
+    plain_field_caps_enforced: bool,
     hosted_judge_wire_bytes: usize,
     outside_workspace_blocked: bool,
     operator_plain_blocked: bool,
@@ -1375,30 +1384,336 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
             .into_owned(),
     );
 
-    // 1. Hosted-judge call in Strict/BYOK mode MUST fail closed with ByokBlocksHostedJudge (0 wire bytes).
+    // 1. Hosted-judge calls (both DraftsImprove and DraftsMissing) MUST fail closed in Strict/BYOK
+    //    with ByokBlocksHostedJudge (0 wire bytes), and DraftsMissing MUST enforce PlainJudgeBudget in Default.
     let mut judge_args = serde_json::Map::new();
     judge_args.insert("name".into(), serde_json::json!("canary-draft"));
     judge_args.insert("text".into(), serde_json::json!(canary.clone()));
-    let judge_res = router.prepare_catalog_egress(
-        TargetRole::MacUi,
-        1,
-        NetCatalogCall {
-            op_id: CatalogOpId::DraftsImprove,
-            workspace_id: Some(workspace_id),
-            arguments: judge_args,
-            attachment_ids: vec![],
-            secret_handles: vec![],
-        },
-        Some((&root, epoch)),
-        now,
-    );
-    let hosted_judge_blocked = matches!(
-        judge_res,
+    let judge_improve_blocked = matches!(
+        router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            1,
+            NetCatalogCall {
+                op_id: CatalogOpId::DraftsImprove,
+                workspace_id: Some(workspace_id),
+                arguments: judge_args.clone(),
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ),
         Err(IpcEnvelope {
             payload: EnvelopePayload::Error { ref body, .. },
             ..
         }) if body.code == ErrorCode::ByokBlocksHostedJudge
     );
+    let drafts_missing_byok_blocked = matches!(
+        router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            101,
+            NetCatalogCall {
+                op_id: CatalogOpId::DraftsMissing,
+                workspace_id: Some(workspace_id),
+                arguments: judge_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::ByokBlocksHostedJudge
+    );
+    let hosted_judge_blocked = judge_improve_blocked && drafts_missing_byok_blocked;
+
+    let mut default_router = GuardRouter::new(
+        GuardMode::Default,
+        format!("http://{sink_addr}/mcp"),
+        std::env::current_exe()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let mut oversized_draft_args = serde_json::Map::new();
+    oversized_draft_args.insert("name".into(), serde_json::json!("canary-draft"));
+    oversized_draft_args.insert(
+        "text".into(),
+        serde_json::json!("p".repeat(PlainJudgeBudget::DEFAULT_MAX_BYTES_PER_HOUR + 1)),
+    );
+    let drafts_missing_default_budget_enforced = matches!(
+        default_router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            102,
+            NetCatalogCall {
+                op_id: CatalogOpId::DraftsMissing,
+                workspace_id: Some(workspace_id),
+                arguments: oversized_draft_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::QuotaExceeded
+    );
+
+    // 1b. WorkspaceSealed and MemberSealed ops MUST fail closed with PolicyDenied when root is None
+    //     (both directly on prepare_catalog_egress and via live GuardRouter::handle).
+    let mut unkeyed_card_args = serde_json::Map::new();
+    unkeyed_card_args.insert("title".into(), serde_json::json!("unkeyed"));
+    unkeyed_card_args.insert("body".into(), serde_json::json!(canary.clone()));
+    let sealed_prepare_no_root_denied = matches!(
+        router.prepare_catalog_egress(
+            TargetRole::RustEngine,
+            103,
+            NetCatalogCall {
+                op_id: CatalogOpId::CardsPut,
+                workspace_id: Some(workspace_id),
+                arguments: unkeyed_card_args.clone(),
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            None,
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::PolicyDenied
+    );
+    let (handle_no_root_res, _) = router.handle(
+        TargetRole::RustEngine,
+        IpcEnvelope {
+            v: PROTOCOL_VERSION,
+            id: 104,
+            kind: FrameKind::Req,
+            deadline_ms: Some(2000),
+            payload: EnvelopePayload::Message(GuardMessage::NetCatalogCall(NetCatalogCall {
+                op_id: CatalogOpId::CardsPut,
+                workspace_id: Some(workspace_id),
+                arguments: unkeyed_card_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            })),
+        },
+        now,
+    );
+    let sealed_handle_no_root_denied = matches!(
+        handle_no_root_res.payload,
+        EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::PolicyDenied
+    );
+    let mut unkeyed_draft_args = serde_json::Map::new();
+    unkeyed_draft_args.insert("name".into(), serde_json::json!("canary-draft"));
+    unkeyed_draft_args.insert("text".into(), serde_json::json!(canary.clone()));
+    let member_sealed_no_root_denied = matches!(
+        default_router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            105,
+            NetCatalogCall {
+                op_id: CatalogOpId::DraftsMissing,
+                workspace_id: Some(workspace_id),
+                arguments: unkeyed_draft_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            None,
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::PolicyDenied
+    );
+    let sealed_without_root_denied = sealed_prepare_no_root_denied
+        && sealed_handle_no_root_denied
+        && member_sealed_no_root_denied;
+
+    // 1c. Every ReadOnlyMetadata op (all 30) MUST reject unlisted keys with SchemaViolation,
+    //     while permitting bounded allowlisted metadata keys.
+    let mut read_only_total = 0usize;
+    let mut read_only_unknown_keys_denied_ops = 0usize;
+    for (idx, &op_id) in CatalogOpId::ALL.iter().enumerate() {
+        if op_id.policy().audience != AudienceClass::ReadOnlyMetadata {
+            continue;
+        }
+        read_only_total += 1;
+        let mut ro_args = serde_json::Map::new();
+        ro_args.insert("id".into(), serde_json::json!("ok-id"));
+        ro_args.insert("leaked_body".into(), serde_json::json!(canary.clone()));
+        if matches!(
+            router.prepare_catalog_egress(
+                TargetRole::MacUi,
+                200 + idx as u64,
+                NetCatalogCall {
+                    op_id,
+                    workspace_id: Some(workspace_id),
+                    arguments: ro_args,
+                    attachment_ids: vec![],
+                    secret_handles: vec![],
+                },
+                Some((&root, epoch)),
+                now,
+            ),
+            Err(IpcEnvelope {
+                payload: EnvelopePayload::Error { ref body, .. },
+                ..
+            }) if body.code == ErrorCode::SchemaViolation
+        ) {
+            read_only_unknown_keys_denied_ops += 1;
+        }
+    }
+    let mut valid_ro_args = serde_json::Map::new();
+    valid_ro_args.insert("limit".into(), serde_json::json!(20));
+    valid_ro_args.insert("slug".into(), serde_json::json!("inbox"));
+    let read_only_valid_allowed = router
+        .prepare_catalog_egress(
+            TargetRole::MacUi,
+            299,
+            NetCatalogCall {
+                op_id: CatalogOpId::CardsList,
+                workspace_id: Some(workspace_id),
+                arguments: valid_ro_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        )
+        .is_ok();
+    let read_only_unknown_keys_all_denied =
+        read_only_total == 30 && read_only_unknown_keys_denied_ops == 30 && read_only_valid_allowed;
+
+    // 1d. Allowlisted plain fields MUST fail closed with SchemaViolation on >256 B scalars,
+    //     >32 array items, >128 B array items, or nested objects (on both sealed and read-only ops).
+    let is_schema_violation = |res: Result<_, IpcEnvelope>| {
+        matches!(
+            res,
+            Err(IpcEnvelope {
+                payload: EnvelopePayload::Error { ref body, .. },
+                ..
+            }) if body.code == ErrorCode::SchemaViolation
+        )
+    };
+    let mut over_scalar_sealed = serde_json::Map::new();
+    over_scalar_sealed.insert(
+        "title".into(),
+        serde_json::json!("x".repeat(MAX_PLAIN_SCALAR_BYTES + 1)),
+    );
+    let cap_scalar_sealed_denied = is_schema_violation(router.prepare_catalog_egress(
+        TargetRole::RustEngine,
+        301,
+        NetCatalogCall {
+            op_id: CatalogOpId::CardsPut,
+            workspace_id: Some(workspace_id),
+            arguments: over_scalar_sealed,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    ));
+
+    let mut over_scalar_ro = serde_json::Map::new();
+    over_scalar_ro.insert(
+        "slug".into(),
+        serde_json::json!("x".repeat(MAX_PLAIN_SCALAR_BYTES + 1)),
+    );
+    let cap_scalar_ro_denied = is_schema_violation(router.prepare_catalog_egress(
+        TargetRole::MacUi,
+        302,
+        NetCatalogCall {
+            op_id: CatalogOpId::CardsList,
+            workspace_id: Some(workspace_id),
+            arguments: over_scalar_ro,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    ));
+
+    let mut nested_obj_plain = serde_json::Map::new();
+    nested_obj_plain.insert("proof".into(), serde_json::json!({ "leaked": canary }));
+    let cap_nested_obj_denied = is_schema_violation(router.prepare_catalog_egress(
+        TargetRole::RustEngine,
+        303,
+        NetCatalogCall {
+            op_id: CatalogOpId::CardsPut,
+            workspace_id: Some(workspace_id),
+            arguments: nested_obj_plain,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    ));
+
+    let mut over_array_len = serde_json::Map::new();
+    over_array_len.insert(
+        "tags".into(),
+        serde_json::json!(vec!["t"; MAX_PLAIN_ARRAY_ITEMS + 1]),
+    );
+    let cap_array_len_denied = is_schema_violation(router.prepare_catalog_egress(
+        TargetRole::RustEngine,
+        304,
+        NetCatalogCall {
+            op_id: CatalogOpId::CardsPut,
+            workspace_id: Some(workspace_id),
+            arguments: over_array_len,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    ));
+
+    let mut over_array_item = serde_json::Map::new();
+    over_array_item.insert(
+        "tags".into(),
+        serde_json::json!(["x".repeat(MAX_PLAIN_ARRAY_ITEM_BYTES + 1)]),
+    );
+    let cap_array_item_denied = is_schema_violation(router.prepare_catalog_egress(
+        TargetRole::RustEngine,
+        305,
+        NetCatalogCall {
+            op_id: CatalogOpId::CardsPut,
+            workspace_id: Some(workspace_id),
+            arguments: over_array_item,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    ));
+
+    let mut nested_array_obj = serde_json::Map::new();
+    nested_array_obj.insert("tags".into(), serde_json::json!([{ "leaked": canary }]));
+    let cap_array_nested_denied = is_schema_violation(router.prepare_catalog_egress(
+        TargetRole::RustEngine,
+        306,
+        NetCatalogCall {
+            op_id: CatalogOpId::CardsPut,
+            workspace_id: Some(workspace_id),
+            arguments: nested_array_obj,
+            attachment_ids: vec![],
+            secret_handles: vec![],
+        },
+        Some((&root, epoch)),
+        now,
+    ));
+
+    let plain_field_caps_enforced = cap_scalar_sealed_denied
+        && cap_scalar_ro_denied
+        && cap_nested_obj_denied
+        && cap_array_len_denied
+        && cap_array_item_denied
+        && cap_array_nested_denied;
 
     // 2. Outside-workspace and operator-plain ops MUST fail closed without interactive Guard sheets.
     let mut outside_args = serde_json::Map::new();
@@ -1452,6 +1767,7 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     let mut card_args = serde_json::Map::new();
     card_args.insert("id".into(), serde_json::json!(Uuid::now_v7().to_string()));
     card_args.insert("title".into(), serde_json::json!("Safe metadata title"));
+    card_args.insert("tags".into(), serde_json::json!(["security", "egress"]));
     card_args.insert("body".into(), serde_json::json!(canary.clone()));
     card_args.insert(
         "secret_note".into(),
@@ -1567,6 +1883,11 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     };
 
     let all_ok = hosted_judge_blocked
+        && drafts_missing_byok_blocked
+        && drafts_missing_default_budget_enforced
+        && sealed_without_root_denied
+        && read_only_unknown_keys_all_denied
+        && plain_field_caps_enforced
         && hosted_judge_wire_bytes == 0
         && outside_blocked
         && operator_plain_blocked
@@ -1585,6 +1906,12 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         } else {
             "NOT_BLOCKED"
         },
+        drafts_missing_byok_blocked,
+        drafts_missing_default_budget_enforced,
+        sealed_without_root_denied,
+        read_only_unknown_keys_denied_ops,
+        read_only_unknown_keys_all_denied,
+        plain_field_caps_enforced,
         hosted_judge_wire_bytes,
         outside_workspace_blocked: outside_blocked,
         operator_plain_blocked,

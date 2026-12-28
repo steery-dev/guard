@@ -6,12 +6,10 @@ use std::os::fd::OwnedFd;
 
 use serde::Serialize;
 use steery_guard_core::confinement::{FolderRegistry, HarnessRegistry};
-use steery_guard_core::crypto::{RootKey, seal_unknown_fields_default};
+use steery_guard_core::crypto::{CryptoError, RootKey, seal_unknown_fields_default};
 use steery_guard_core::secrets::SecretHandleStore;
 use steery_guard_ipc::integration_templates::render_integration;
-use steery_guard_ipc::policy::{
-    AudienceClass, CatalogOpId, PlainJudgeBudget, strip_terminal_escapes,
-};
+use steery_guard_ipc::policy::{AudienceClass, PlainJudgeBudget, strip_terminal_escapes};
 use steery_guard_ipc::signed_message::{WordsBinding, WordsHandleStore};
 use steery_guard_ipc::url_policy::{UrlDecision, UrlPolicy};
 use steery_guard_ipc::{
@@ -57,8 +55,8 @@ impl GuardRouter {
         }
     }
 
-    /// Evaluates role/secret/BYOK/audience policy for `net.catalog_call` and seals every
-    /// non-allowlisted argument field under `root` for sealed audience classes before egress.
+    /// Evaluates role/BYOK/audience/plain-field/secret policy for `net.catalog_call` and seals
+    /// every non-allowlisted argument field under `root` for sealed audience classes before egress.
     pub fn prepare_catalog_egress(
         &mut self,
         role: TargetRole,
@@ -77,6 +75,102 @@ impl GuardRouter {
                 "catalog op denied for role",
             ));
         }
+        if pol.hosted_judge
+            && let Err(code) = self.judge_budget.ensure_mode_allows()
+        {
+            return Err(err_env(
+                id,
+                op,
+                code,
+                "hosted judge blocked by mode or hourly plain-byte cap",
+            ));
+        }
+        let plain_arg_bytes = if pol.hosted_judge {
+            serde_json::to_vec(&call.arguments)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let op_label = serde_json::to_value(call.op_id)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        let (audience, sealed_field_count) = match pol.audience {
+            AudienceClass::OutsideWorkspaceConsent => {
+                return Err(err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    "outside-workspace op requires interactive Guard Consent Sheet",
+                ));
+            }
+            AudienceClass::OperatorPlainPreview => {
+                return Err(err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    "operator plaintext report requires Guard Preview Sheet",
+                ));
+            }
+            AudienceClass::ReadOnlyMetadata => {
+                if let Err(reason) = pol.validate_read_only_arguments(&call.arguments) {
+                    return Err(err_env(id, op, ErrorCode::SchemaViolation, &reason));
+                }
+                ("read_only_metadata", 0)
+            }
+            AudienceClass::WorkspaceSealed | AudienceClass::MemberSealed => {
+                let audience_label = match pol.audience {
+                    AudienceClass::WorkspaceSealed => "workspace_sealed",
+                    AudienceClass::MemberSealed => "member_sealed",
+                    _ => unreachable!(),
+                };
+                let Some((root_key, epoch)) = root else {
+                    return Err(err_env(
+                        id,
+                        op,
+                        ErrorCode::PolicyDenied,
+                        "sealed catalog op requires active workspace or member root key",
+                    ));
+                };
+                let Some(ws_id) = call.workspace_id else {
+                    return Err(err_env(
+                        id,
+                        op,
+                        ErrorCode::SchemaViolation,
+                        "sealed catalog op requires workspace_id",
+                    ));
+                };
+                let sealed_field_count = seal_unknown_fields_default(
+                    &mut call.arguments,
+                    pol.allowed_plain_fields,
+                    root_key,
+                    ws_id,
+                    epoch,
+                    &op_label,
+                )
+                .map_err(|e| {
+                    let code = match e {
+                        CryptoError::PlainFieldViolation(_) => ErrorCode::SchemaViolation,
+                        _ => ErrorCode::Upstream,
+                    };
+                    err_env(id, op, code, &e.to_string())
+                })?;
+                (audience_label, sealed_field_count)
+            }
+        };
+        if pol.hosted_judge
+            && let Err(code) = self
+                .judge_budget
+                .check_and_record(now_unix, plain_arg_bytes)
+        {
+            return Err(err_env(
+                id,
+                op,
+                code,
+                "hosted judge blocked by mode or hourly plain-byte cap",
+            ));
+        }
         self.secrets.prune_expired(now_unix);
         for handle in &call.secret_handles {
             if self.secrets.take(*handle, now_unix).is_none() {
@@ -88,79 +182,13 @@ impl GuardRouter {
                 ));
             }
         }
-        if call.op_id == CatalogOpId::DraftsImprove {
-            let arg_bytes = serde_json::to_vec(&call.arguments)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            if let Err(code) = self.judge_budget.check_and_record(now_unix, arg_bytes) {
-                return Err(err_env(
-                    id,
-                    op,
-                    code,
-                    "hosted judge blocked by mode or hourly plain-byte cap",
-                ));
-            }
-        }
-        let op_label = serde_json::to_value(call.op_id)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_else(|| "unknown".into());
-        match pol.audience {
-            AudienceClass::OutsideWorkspaceConsent => Err(err_env(
-                id,
-                op,
-                ErrorCode::PolicyDenied,
-                "outside-workspace op requires interactive Guard Consent Sheet",
-            )),
-            AudienceClass::OperatorPlainPreview => Err(err_env(
-                id,
-                op,
-                ErrorCode::PolicyDenied,
-                "operator plaintext report requires Guard Preview Sheet",
-            )),
-            AudienceClass::ReadOnlyMetadata => Ok(PreparedEgress {
-                op: op_label,
-                audience: "read_only_metadata",
-                workspace_id: call.workspace_id,
-                sealed_field_count: 0,
-                arguments: call.arguments,
-            }),
-            AudienceClass::WorkspaceSealed | AudienceClass::MemberSealed => {
-                let audience_label = match pol.audience {
-                    AudienceClass::WorkspaceSealed => "workspace_sealed",
-                    AudienceClass::MemberSealed => "member_sealed",
-                    _ => unreachable!(),
-                };
-                let sealed_field_count = if let Some((root_key, epoch)) = root {
-                    let Some(ws_id) = call.workspace_id else {
-                        return Err(err_env(
-                            id,
-                            op,
-                            ErrorCode::SchemaViolation,
-                            "sealed catalog op requires workspace_id",
-                        ));
-                    };
-                    seal_unknown_fields_default(
-                        &mut call.arguments,
-                        pol.allowed_plain_fields,
-                        root_key,
-                        ws_id,
-                        epoch,
-                        &op_label,
-                    )
-                    .map_err(|e| err_env(id, op, ErrorCode::Upstream, &e.to_string()))?
-                } else {
-                    0
-                };
-                Ok(PreparedEgress {
-                    op: op_label,
-                    audience: audience_label,
-                    workspace_id: call.workspace_id,
-                    sealed_field_count,
-                    arguments: call.arguments,
-                })
-            }
-        }
+        Ok(PreparedEgress {
+            op: op_label,
+            audience,
+            workspace_id: call.workspace_id,
+            sealed_field_count,
+            arguments: call.arguments,
+        })
     }
 
     pub fn handle(

@@ -8,6 +8,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use steery_guard_ipc::policy::{PlainFieldError, validate_allowed_plain_field};
 use thiserror::Error;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -24,6 +25,8 @@ pub enum CryptoError {
     Encoding,
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("allowlisted plain field violation: {0}")]
+    PlainFieldViolation(#[from] PlainFieldError),
 }
 
 /// 32-byte workspace or member root key zeroized on drop.
@@ -126,7 +129,9 @@ impl GuardEnvelope {
 }
 
 /// Fail-closed default field sealer:
-/// Any key NOT listed in `allowed_plain_fields` is encrypted under `root` before egress.
+/// - Every key listed in `allowed_plain_fields` MUST satisfy `validate_allowed_plain_field`
+///   (bounded scalar <= 256 B or flat string array <= 32 items <= 128 B, no nested objects).
+/// - Every other key is encrypted under `root` before egress.
 pub fn seal_unknown_fields_default(
     arguments: &mut serde_json::Map<String, serde_json::Value>,
     allowed_plain_fields: &[&str],
@@ -135,6 +140,12 @@ pub fn seal_unknown_fields_default(
     epoch: u64,
     op_label: &str,
 ) -> Result<usize, CryptoError> {
+    // Validate all allowlisted plain fields first so failures leave arguments untouched.
+    for (k, v) in arguments.iter() {
+        if allowed_plain_fields.contains(&k.as_str()) {
+            validate_allowed_plain_field(k, v)?;
+        }
+    }
     let mut sealed_count = 0usize;
     for (k, v) in arguments.iter_mut() {
         if allowed_plain_fields.contains(&k.as_str()) {

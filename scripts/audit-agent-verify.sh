@@ -114,12 +114,31 @@ for req_deny in "(deny network*)" "(deny file-write*)" "(deny appleevent-send)" 
   fi
 done
 
-# 2d. WebKit airlock enforces Lockdown Mode + 5 separate rules + non-failover SOCKSv5 blackhole
+# 2d. WebKit airlock enforces Lockdown Mode + 5 separate rules + non-failover SOCKSv5 blackhole + WKNavigationDelegate/WKUIDelegate
 AIRLOCK_SWIFT="$SWIFT_PKG/Sources/SteeryWebHost/LockdownWebAirlock.swift"
 if [ -f "$AIRLOCK_SWIFT" ]; then
-  if ! grep -Fq "isLockdownModeEnabled = true" "$AIRLOCK_SWIFT" || ! grep -Fq "allowFailover = false" "$AIRLOCK_SWIFT"; then
+  if ! grep -Fq "isLockdownModeEnabled = true" "$AIRLOCK_SWIFT" \
+    || ! grep -Fq "allowFailover = false" "$AIRLOCK_SWIFT" \
+    || ! grep -Fq "WKNavigationDelegate" "$AIRLOCK_SWIFT" \
+    || ! grep -Fq "WKUIDelegate" "$AIRLOCK_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("LockdownWebAirlock missing isLockdownModeEnabled or allowFailover=false")
+    STATIC_NOTES+=("LockdownWebAirlock missing isLockdownModeEnabled, allowFailover=false, WKNavigationDelegate, or WKUIDelegate")
+  fi
+fi
+
+# 2d2. GuardDaemonHost enforces atomic umask(0o177) socket bind + LOCAL_PEERCRED UID, and GuardIpcTransport uses O_NOFOLLOW
+DAEMON_HOST_SWIFT="$SWIFT_PKG/Sources/SteeryGuardHost/GuardDaemonHost.swift"
+if [ -f "$DAEMON_HOST_SWIFT" ]; then
+  if ! grep -Fq "umask(0o177)" "$DAEMON_HOST_SWIFT" || ! grep -Fq "peerEffectiveUID" "$DAEMON_HOST_SWIFT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("GuardDaemonHost missing umask(0o177) atomic bind or peerEffectiveUID check")
+  fi
+fi
+IPC_TRANSPORT_SWIFT="$SWIFT_PKG/Sources/SteeryGuardBridge/GuardIpcTransport.swift"
+if [ -f "$IPC_TRANSPORT_SWIFT" ]; then
+  if ! grep -Fq "O_NOFOLLOW" "$IPC_TRANSPORT_SWIFT" || ! grep -Fq "st_ino" "$IPC_TRANSPORT_SWIFT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("GuardIpcTransport missing O_NOFOLLOW or fstat st_ino check in makeReadOnlyMemoryFD")
   fi
 fi
 

@@ -87,6 +87,7 @@ public final class GuardDaemonHost {
     public let pasteHotkey: GuardPasteHotkeyController
     public let features: GuardMacFeatureRouter
 
+    private static let bindUmaskLock = NSLock()
     private var listenFD: Int32 = -1
     private var uiMonitorSource: DispatchSourceProcess?
 
@@ -123,11 +124,52 @@ public final class GuardDaemonHost {
         return "\(home)/.config/steery/run/guard.sock"
     }
 
-    /// Binds `~/.config/steery/run/guard.sock` with strict `0600` mode.
+    /// Binds `~/.config/steery/run/guard.sock` inside a verified owner-only `0700` directory
+    /// with atomic `umask(0o177)` socket creation so the socket inode is `0600` from the instant of `bind()`.
     public func bindSocket() throws -> Int32 {
         let dir = (socketPath as NSString).deletingLastPathComponent
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        Darwin.unlink(socketPath)
+        let expectedUID = Darwin.geteuid()
+
+        var dirStat = stat()
+        let dirLstatRC = dir.withCString { Darwin.lstat($0, &dirStat) }
+        if dirLstatRC != 0 {
+            if errno != ENOENT {
+                throw GuardTransportError.posix(errno, "lstat guard run directory failed")
+            }
+            try FileManager.default.createDirectory(
+                atPath: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } else {
+            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw GuardTransportError.invalidEnvelope("guard run directory path is not a real directory")
+            }
+            guard dirStat.st_uid == expectedUID else {
+                throw GuardTransportError.invalidEnvelope("guard run directory is not owned by current user")
+            }
+        }
+
+        if dir.withCString({ Darwin.chmod($0, 0o700) }) != 0 {
+            throw GuardTransportError.posix(errno, "chmod 0700 on guard run directory failed")
+        }
+        guard dir.withCString({ Darwin.lstat($0, &dirStat) }) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == expectedUID,
+              (dirStat.st_mode & 0o077) == 0 else {
+            throw GuardTransportError.invalidEnvelope("guard run directory failed 0700 owner verification")
+        }
+
+        var existingStat = stat()
+        if socketPath.withCString({ Darwin.lstat($0, &existingStat) }) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFSOCK,
+                  existingStat.st_uid == expectedUID else {
+                throw GuardTransportError.invalidEnvelope("refusing to unlink non-socket or foreign path at \(socketPath)")
+            }
+            if socketPath.withCString({ Darwin.unlink($0) }) != 0 && errno != ENOENT {
+                throw GuardTransportError.posix(errno, "unlink stale guard.sock failed")
+            }
+        }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -150,35 +192,74 @@ public final class GuardDaemonHost {
             }
         }
 
+        Self.bindUmaskLock.lock()
+        let prevUmask = Darwin.umask(0o177)
         let bindRC = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
+        let bindErr = errno
+        _ = Darwin.umask(prevUmask)
+        Self.bindUmaskLock.unlock()
+
         if bindRC != 0 {
-            let err = errno
             Darwin.close(fd)
-            throw GuardTransportError.posix(err, "bind guard.sock failed")
+            throw GuardTransportError.posix(bindErr, "bind guard.sock failed")
         }
-        _ = Darwin.chmod(socketPath, 0o600)
+
+        var sockStat = stat()
+        guard socketPath.withCString({ Darwin.lstat($0, &sockStat) }) == 0,
+              (sockStat.st_mode & S_IFMT) == S_IFSOCK,
+              sockStat.st_uid == expectedUID,
+              (sockStat.st_mode & 0o777) == 0o600 else {
+            Darwin.close(fd)
+            _ = socketPath.withCString { Darwin.unlink($0) }
+            throw GuardTransportError.invalidEnvelope("bound guard.sock failed 0600 owner verification")
+        }
+
         if Darwin.listen(fd, 8) != 0 {
             let err = errno
             Darwin.close(fd)
+            _ = socketPath.withCString { Darwin.unlink($0) }
             throw GuardTransportError.posix(err, "listen guard.sock failed")
         }
         self.listenFD = fd
         return fd
     }
 
-    /// Verifies external kernel confinement of a connected `SteeryUI` peer via `LOCAL_PEERPID`
-    /// + Rust `steery_guard_verify_peer_confinement_json` (never trusting self-reported health!).
+    /// Validates that a peer's kernel-attested effective UID matches this Guard daemon's UID/EUID.
+    public static func validatePeerUID(
+        _ peerUID: uid_t,
+        expectedUID: uid_t = Darwin.getuid(),
+        expectedEUID: uid_t = Darwin.geteuid()
+    ) throws {
+        guard peerUID == expectedUID && peerUID == expectedEUID else {
+            throw GuardTransportError.invalidEnvelope(
+                "peer effective UID \(peerUID) does not match guard UID \(expectedUID)/\(expectedEUID)"
+            )
+        }
+    }
+
+    /// Verifies external kernel confinement and same-user UID of a connected `SteeryUI` peer via
+    /// `LOCAL_PEERCRED` + `LOCAL_PEERPID` + Rust `steery_guard_verify_peer_confinement_json`
+    /// (never trusting self-reported health!).
     public func verifyPeerAndBuildReadyEnvelope(
         peerFD: Int32,
         allowUnconfinedInDebug: Bool = false
     ) throws -> (pid: UInt32, ready: GuardWireEnvelope) {
+        let peerUID = try GuardIpcTransport.peerEffectiveUID(of: peerFD)
+        try Self.validatePeerUID(peerUID)
+
         let pid = try GuardIpcTransport.peerPID(of: peerFD)
         let conf = try SteeryGuardCoreFFI.verifyPeerConfinement(pid: pid)
-        if !(conf.ok && conf.networkBlockedByKernel == true) && !allowUnconfinedInDebug {
+        let allowUnconfined: Bool
+        #if DEBUG
+        allowUnconfined = allowUnconfinedInDebug
+        #else
+        allowUnconfined = false
+        #endif
+        if !(conf.ok && conf.networkBlockedByKernel == true) && !allowUnconfined {
             throw GuardTransportError.invalidEnvelope(
                 conf.error ?? "peer PID \(pid) failed external kernel sandbox_check"
             )

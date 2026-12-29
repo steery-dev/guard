@@ -18,6 +18,8 @@ struct HostSelfVerifyReport: Codable {
     var manualUpdateModelLinksOK: Bool
     var sanitizedLocalizedReasonOK: Bool
     var scmRightsReadOnlyFDOK: Bool
+    var socketAtomic0600And0700DirOK: Bool
+    var peerCredUIDCheckOK: Bool
     var localeSnapshotCaptured: Bool
     var verdict: String
 }
@@ -172,10 +174,22 @@ struct SteeryGuardHostMain {
         let sanitizedOK = !bioReq.sanitizedLocalizedReason.contains("\u{202E}")
             && !bioReq.sanitizedLocalizedReason.contains("\u{0007}")
 
-        // 8. Verify Swift SCM_RIGHTS RO-FD handoff over AF_UNIX socketpair.
+        // 8. Verify Swift SCM_RIGHTS RO-FD handoff over AF_UNIX socketpair + LOCAL_PEERCRED UID check.
         var scmOK = false
+        var peerCredOK = false
         if let (sA, sB) = try? GuardIpcTransport.createSocketPair() {
             defer { Darwin.close(sA); Darwin.close(sB) }
+            if let uid = try? GuardIpcTransport.peerEffectiveUID(of: sB) {
+                let sameUIDOK = (try? GuardDaemonHost.validatePeerUID(uid)) != nil
+                let wrongUIDRejected: Bool
+                do {
+                    try GuardDaemonHost.validatePeerUID(uid &+ 1, expectedUID: uid, expectedEUID: uid)
+                    wrongUIDRejected = false
+                } catch {
+                    wrongUIDRejected = true
+                }
+                peerCredOK = (uid == Darwin.geteuid()) && sameUIDOK && wrongUIDRejected
+            }
             if let roFD = try? GuardIpcTransport.makeReadOnlyMemoryFD(Data("retina-png-tile-bytes".utf8)) {
                 let env = GuardWireEnvelope(id: 7, kind: .res, op: .webSurfaceRender, body: ["width": .integer(640)])
                 try? GuardIpcTransport.sendEnvelope(fd: sA, envelope: env, attachFD: roFD)
@@ -188,13 +202,39 @@ struct SteeryGuardHostMain {
             }
         }
 
+        // 8b. Verify atomic 0600 guard.sock creation inside 0700 dir and refusal of bare /tmp.
+        var socketHardeningOK = false
+        let tempBase = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let sockDir = "/\(tempBase)/steery-guard-sock-verify-\(getpid())"
+        let verifySockPath = "\(sockDir)/guard.sock"
+        let sockHost = GuardDaemonHost(mode: .strictByok, socketPath: verifySockPath)
+        defer {
+            sockHost.stop()
+            try? FileManager.default.removeItem(atPath: sockDir)
+        }
+        if (try? sockHost.bindSocket()) != nil {
+            var dSt = stat()
+            var sSt = stat()
+            let dirOK = sockDir.withCString { Darwin.lstat($0, &dSt) } == 0
+                && (dSt.st_mode & 0o777) == 0o700
+                && dSt.st_uid == Darwin.geteuid()
+            let sockOK = verifySockPath.withCString { Darwin.lstat($0, &sSt) } == 0
+                && (sSt.st_mode & S_IFMT) == S_IFSOCK
+                && (sSt.st_mode & 0o777) == 0o600
+                && sSt.st_uid == Darwin.geteuid()
+            let bareTmpHost = GuardDaemonHost(mode: .strictByok, socketPath: "/tmp/steery-guard-bad-\(getpid()).sock")
+            let bareTmpRejected = (try? bareTmpHost.bindSocket()) == nil
+            bareTmpHost.stop()
+            socketHardeningOK = dirOK && sockOK && bareTmpRejected
+        }
+
         // 9. Verify host locale/TZ snapshot.
         let loc = GuardHostLocaleSnapshot.captureCurrent()
         let locOK = !loc.tz.isEmpty && !loc.appleLocale.isEmpty && !loc.appleLanguages.isEmpty
 
         let allOK = concealedBlocked && plainAllowed && deeplinkExtracted && slackAndPrefsOK
             && shortGH && closedBoxPrompted && vaultOK && quarantineOK && audioOK
-            && updOK && sanitizedOK && scmOK && locOK
+            && updOK && sanitizedOK && scmOK && socketHardeningOK && peerCredOK && locOK
 
         let report = HostSelfVerifyReport(
             concealedPasteBlocked: concealedBlocked,
@@ -209,6 +249,8 @@ struct SteeryGuardHostMain {
             manualUpdateModelLinksOK: updOK,
             sanitizedLocalizedReasonOK: sanitizedOK,
             scmRightsReadOnlyFDOK: scmOK,
+            socketAtomic0600And0700DirOK: socketHardeningOK,
+            peerCredUIDCheckOK: peerCredOK,
             localeSnapshotCaptured: locOK,
             verdict: allOK ? "VERIFIED" : "FAILED"
         )
@@ -249,9 +291,23 @@ struct SteeryGuardHostMain {
 
     @MainActor
     static func runLauncherVerify(launcherBin: String, profilePath: String) {
-        let sockPath = "/tmp/steery-pg4-launcher-\(getpid()).sock"
+        let baseTmp = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var dirTmpl = Array("/\(baseTmp)/steery-pg4-launcher-XXXXXX".utf8CString)
+        let dirOK = dirTmpl.withUnsafeMutableBufferPointer { buf -> Bool in
+            guard let p = buf.baseAddress else { return false }
+            return Darwin.mkdtemp(p) != nil
+        }
+        guard dirOK else {
+            fputs("launcher verify failed: mkdtemp error \(errno)\n", stderr)
+            exit(1)
+        }
+        let sockDir = String(decoding: dirTmpl.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let sockPath = "\(sockDir)/guard.sock"
         let host = GuardDaemonHost(mode: .strictByok, socketPath: sockPath)
-        defer { host.stop() }
+        defer {
+            host.stop()
+            try? FileManager.default.removeItem(atPath: sockDir)
+        }
         do {
             let listenFD = try host.bindSocket()
             let selfBin = CommandLine.arguments[0]

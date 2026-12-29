@@ -49,26 +49,131 @@ public enum GuardIpcTransport {
         return UInt32(pid)
     }
 
+    /// Reads the kernel-verified peer effective UID of a connected `AF_UNIX` socket via `LOCAL_PEERCRED`.
+    public static func peerEffectiveUID(of fd: Int32) throws -> uid_t {
+        let localPeerCredOption: Int32 = 0x001 // LOCAL_PEERCRED
+        let solLocal: Int32 = 0                // SOL_LOCAL
+        var cred = xucred()
+        var len = socklen_t(MemoryLayout<xucred>.size)
+        let rc = withUnsafeMutablePointer(to: &cred) { ptr in
+            Darwin.getsockopt(fd, solLocal, localPeerCredOption, ptr, &len)
+        }
+        if rc != 0 || len != socklen_t(MemoryLayout<xucred>.size) || cred.cr_version != UInt32(XUCRED_VERSION) {
+            throw GuardTransportError.posix(rc != 0 ? errno : EINVAL, "LOCAL_PEERCRED failed")
+        }
+        return cred.cr_uid
+    }
+
+    /// Returns a private per-user base directory for staging temporary files (never bare world-traversable `/tmp`).
+    private static func privateTempBaseDirectory() throws -> String {
+        let needed = Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
+        if needed > 1 {
+            var buf = [CChar](repeating: 0, count: needed)
+            let written = Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count)
+            if written > 1 {
+                let raw = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        let fallback = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/steery/run"
+        try FileManager.default.createDirectory(
+            atPath: fallback,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return fallback
+    }
+
     /// Creates an unlinked strictly `O_RDONLY` file descriptor holding `data` for zero-copy
     /// `SCM_RIGHTS` delivery (images up to 12 MiB, pages up to 16 MiB, Retina web picture tiles).
+    /// Stages exclusively inside a fresh `0700` per-call directory, opens with `O_NOFOLLOW | O_CLOEXEC`,
+    /// verifies `fstat` `(st_dev, st_ino)` identity match before unlink, and writes bytes only after unlink.
     public static func makeReadOnlyMemoryFD(_ data: Data) throws -> Int32 {
-        var template = Array("/tmp/steery-guard-ro-XXXXXX".utf8CString)
-        let rwFD = template.withUnsafeMutableBufferPointer { buf -> Int32 in
-            Darwin.mkstemp(buf.baseAddress)
+        let baseDir = try privateTempBaseDirectory()
+        var dirTemplate = Array("\(baseDir)/steery-guard-ro-XXXXXX".utf8CString)
+        let dirOK = dirTemplate.withUnsafeMutableBufferPointer { buf -> Bool in
+            guard let ptr = buf.baseAddress else { return false }
+            return Darwin.mkdtemp(ptr) != nil
+        }
+        guard dirOK else {
+            throw GuardTransportError.posix(errno, "mkdtemp for RO memory FD failed")
+        }
+        let dirPath = String(
+            decoding: dirTemplate.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) },
+            as: UTF8.self
+        )
+        defer {
+            _ = dirPath.withCString { Darwin.rmdir($0) }
+        }
+
+        let expectedUID = Darwin.geteuid()
+        var dirStat = stat()
+        guard dirPath.withCString({ Darwin.lstat($0, &dirStat) }) == 0 else {
+            throw GuardTransportError.posix(errno, "lstat staging dir failed")
+        }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == expectedUID,
+              (dirStat.st_mode & 0o077) == 0 else {
+            throw GuardTransportError.invalidEnvelope("RO staging directory failed 0700 owner verification")
+        }
+
+        let filePath = "\(dirPath)/tile"
+        let rwFD = filePath.withCString {
+            Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         }
         if rwFD < 0 {
-            throw GuardTransportError.posix(errno, "mkstemp failed")
+            throw GuardTransportError.posix(errno, "open O_CREAT|O_EXCL|O_NOFOLLOW failed")
         }
-        let roFD = template.withUnsafeBufferPointer { buf -> Int32 in
-            let fd = Darwin.open(buf.baseAddress!, O_RDONLY | O_CLOEXEC)
-            Darwin.unlink(buf.baseAddress!)
-            return fd
+
+        var unlinked = false
+        defer {
+            if !unlinked {
+                _ = filePath.withCString { Darwin.unlink($0) }
+            }
+        }
+
+        var rwStat = stat()
+        guard Darwin.fstat(rwFD, &rwStat) == 0,
+              (rwStat.st_mode & S_IFMT) == S_IFREG,
+              rwStat.st_uid == expectedUID,
+              (rwStat.st_mode & 0o077) == 0 else {
+            let err = errno
+            Darwin.close(rwFD)
+            throw GuardTransportError.posix(err == 0 ? EACCES : err, "fstat rwFD verification failed")
+        }
+
+        let roFD = filePath.withCString {
+            Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         }
         if roFD < 0 {
             let err = errno
             Darwin.close(rwFD)
-            throw GuardTransportError.posix(err, "open O_RDONLY failed")
+            throw GuardTransportError.posix(err, "open O_RDONLY|O_NOFOLLOW failed")
         }
+
+        var roStat = stat()
+        guard Darwin.fstat(roFD, &roStat) == 0,
+              (roStat.st_mode & S_IFMT) == S_IFREG,
+              roStat.st_uid == expectedUID,
+              roStat.st_dev == rwStat.st_dev,
+              roStat.st_ino == rwStat.st_ino else {
+            Darwin.close(rwFD)
+            Darwin.close(roFD)
+            throw GuardTransportError.invalidEnvelope("RO FD inode identity mismatch before unlink")
+        }
+
+        let unlinkRC = filePath.withCString { Darwin.unlink($0) }
+        unlinked = true
+        if unlinkRC != 0 {
+            let err = errno
+            Darwin.close(rwFD)
+            Darwin.close(roFD)
+            throw GuardTransportError.posix(err, "unlink RO staging tile failed")
+        }
+
         do {
             try writeAll(fd: rwFD, data: data)
             Darwin.close(rwFD)

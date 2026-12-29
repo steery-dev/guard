@@ -13,6 +13,11 @@ struct WebHostSelfVerifyReport: Codable {
     var tileByteSize: Int
     var tileReadOnlyFDWriteDenied: Bool
     var hoverHitLabel: String?
+    var hoverNonFiniteRejected: Bool
+    var invalidSurfaceIDsRejected: Bool
+    var nonAirlockSchemesBlocked: Bool
+    var blockedNavigationCount: Int
+    var standaloneWindowHasDelegates: Bool
     var closedBridgeRejectsUnknown: Bool
     var verdict: String
 }
@@ -59,6 +64,72 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
 
             let rtcType = await surface.evaluateJSString(surfaceID: "verify-chart-1", script: "window.__rtcType")
             let hover = await surface.queryHover(surfaceID: "verify-chart-1", x: 60, y: 50)
+            let hoverNaN = await surface.queryHover(surfaceID: "verify-chart-1", x: .nan, y: 50)
+            let hoverInf = await surface.queryHover(surfaceID: "verify-chart-1", x: 60, y: .infinity)
+            let hoverNonFiniteRejected = !hoverNaN.hit && !hoverInf.hit
+
+            // Verify invalid surfaceIDs / windowIDs are rejected (no URL authority injection or force-unwrap).
+            let badIDs = ["", "../evil", "a@b", "foo/bar", "bad:80", "-leading", "trailing-"]
+            var invalidSurfaceIDsRejected = true
+            for badID in badIDs {
+                if (try? LockdownWebAirlock.validateSurfaceID(badID)) != nil {
+                    invalidSurfaceIDsRejected = false
+                }
+                if (try? surface.openStandaloneWindow(windowID: badID, title: "Bad", html: html, orderFront: false)) != nil {
+                    invalidSurfaceIDsRejected = false
+                }
+            }
+
+            // Verify live navigation blocking of non-airlock schemes on offscreen WebView.
+            let escapeTargets = [
+                "file:///etc/passwd",
+                "ssh://attacker@example.com",
+                "mailto:leak@example.com",
+                "steery://open/evil",
+                "x-apple.systempreferences:com.apple.preference.security",
+                "steery-guard-web://other-surface/index.html",
+            ]
+            for target in escapeTargets {
+                _ = await surface.evaluateJSString(
+                    surfaceID: "verify-chart-1",
+                    script: "window.location.href = '\(target)'; 'triggered';"
+                )
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            _ = await surface.evaluateJSString(
+                surfaceID: "verify-chart-1",
+                script: "window.open('steery://open/popup', '_blank'); 'popup';"
+            )
+            try? await Task.sleep(for: .milliseconds(40))
+
+            let offscreenDelegate = surface.offscreenAirlockDelegate(surfaceID: "verify-chart-1")
+            let currentHref = await surface.evaluateJSString(surfaceID: "verify-chart-1", script: "window.location.href")
+            let delegateBlocksAllEscapeSchemes = offscreenDelegate.map { del in
+                escapeTargets.allSatisfy { !del.isAllowedAirlockURL(URL(string: $0)) }
+                    && del.isAllowedAirlockURL(URL(string: "steery-guard-web://verify-chart-1/index.html"))
+            } ?? false
+            let blockedNavCount = offscreenDelegate?.blockedNavigationCount ?? 0
+            let nonAirlockSchemesBlocked = delegateBlocksAllEscapeSchemes
+                && surface.offscreenHasAirlockDelegates(surfaceID: "verify-chart-1")
+                && blockedNavCount >= 1
+                && currentHref == "steery-guard-web://verify-chart-1/index.html"
+
+            // Verify standalone window also installs and retains fail-closed WKNavigationDelegate + WKUIDelegate.
+            try surface.openStandaloneWindow(
+                windowID: "verify-standalone-1",
+                title: "Verify Standalone",
+                html: html,
+                width: 320,
+                height: 200,
+                orderFront: false
+            )
+            let standaloneDelegate = surface.standaloneAirlockDelegate(windowID: "verify-standalone-1")
+            let standaloneWindowHasDelegates = standaloneDelegate != nil
+                && surface.standaloneHasAirlockDelegates(windowID: "verify-standalone-1")
+                && (standaloneDelegate?.isAllowedAirlockURL(URL(string: "steery-guard-web://verify-standalone-1/index.html")) == true)
+                && (standaloneDelegate?.isAllowedAirlockURL(URL(string: "file:///etc/passwd")) == false)
+                && (standaloneDelegate?.isAllowedAirlockURL(URL(string: "steery://open/evil")) == false)
+            surface.closeStandaloneWindow(windowID: "verify-standalone-1")
 
             let badRejected: Bool
             do {
@@ -70,7 +141,9 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
 
             let hits = airlock.blackhole.hitCount
             let rtcOK = rtcType == "undefined"
-            let allOK = rtcOK && hits == 0 && pngMagic && writeDenied && hover.label == "Revenue Q4" && badRejected
+            let allOK = rtcOK && hits == 0 && pngMagic && writeDenied && hover.label == "Revenue Q4"
+                && hoverNonFiniteRejected && invalidSurfaceIDsRejected
+                && nonAirlockSchemesBlocked && standaloneWindowHasDelegates && badRejected
 
             let report = WebHostSelfVerifyReport(
                 contentRulesCompiled: true,
@@ -80,6 +153,11 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
                 tileByteSize: bytes.count,
                 tileReadOnlyFDWriteDenied: writeDenied,
                 hoverHitLabel: hover.label,
+                hoverNonFiniteRejected: hoverNonFiniteRejected,
+                invalidSurfaceIDsRejected: invalidSurfaceIDsRejected,
+                nonAirlockSchemesBlocked: nonAirlockSchemesBlocked,
+                blockedNavigationCount: blockedNavCount,
+                standaloneWindowHasDelegates: standaloneWindowHasDelegates,
                 closedBridgeRejectsUnknown: badRejected,
                 verdict: allOK ? "VERIFIED" : "FAILED"
             )

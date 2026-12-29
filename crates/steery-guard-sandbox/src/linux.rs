@@ -830,10 +830,60 @@ pub fn spawn_locked_headless(
     }
 
     let mut actions: libc::posix_spawn_file_actions_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::posix_spawn_file_actions_init(&mut actions);
-        libc::posix_spawn_file_actions_adddup2(&mut actions, tmp_ipc, IPC_FD as libc::c_int);
-        libc::posix_spawn_file_actions_adddup2(&mut actions, tmp_eng, ENGINE_BIN_FD as libc::c_int);
+    let init_rc = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
+    if init_rc != 0 {
+        unsafe {
+            libc::close(tmp_ipc);
+            libc::close(tmp_eng);
+        }
+        return Err(format!(
+            "posix_spawn_file_actions_init failed: {}",
+            std::io::Error::from_raw_os_error(init_rc)
+        ));
+    }
+    let action_rc = unsafe {
+        let mut r = libc::posix_spawn_file_actions_addopen(
+            &mut actions,
+            0,
+            c"/dev/null".as_ptr(),
+            libc::O_RDWR,
+            0,
+        );
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 1);
+        }
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 2);
+        }
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(
+                &mut actions,
+                tmp_ipc,
+                IPC_FD as libc::c_int,
+            );
+        }
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(
+                &mut actions,
+                tmp_eng,
+                ENGINE_BIN_FD as libc::c_int,
+            );
+        }
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_addclose(&mut actions, 4);
+        }
+        r
+    };
+    if action_rc != 0 {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::close(tmp_ipc);
+            libc::close(tmp_eng);
+        }
+        return Err(format!(
+            "posix_spawn_file_actions failed: {}",
+            std::io::Error::from_raw_os_error(action_rc)
+        ));
     }
 
     let mut arg_cstrs = vec![
@@ -1036,7 +1086,8 @@ pub fn lock_and_exec_linux(
         return Err("linux stub must be single-threaded before locking".into());
     }
 
-    // Move engine_fd onto ENGINE_BIN_FD (5) with O_CLOEXEC, redirect 0..2 to /dev/null, close others.
+    // Move engine_fd onto ENGINE_BIN_FD (5) with O_CLOEXEC, redirect 0..2 to /dev/null, and close
+    // every other FD >= 4 via close_range / /proc/self/fd / RLIMIT_NOFILE before confinement.
     unsafe {
         if engine_fd != ENGINE_BIN_FD as i32 {
             if libc::dup2(engine_fd, ENGINE_BIN_FD as i32) < 0 {
@@ -1054,11 +1105,7 @@ pub fn lock_and_exec_linux(
                 libc::close(devnull);
             }
         }
-        for fd in 4..256 {
-            if fd != ENGINE_BIN_FD as i32 {
-                libc::close(fd);
-            }
-        }
+        crate::transport::close_fds_from(4, Some(ENGINE_BIN_FD as i32));
         if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
             return Err("PR_SET_DUMPABLE=0 failed".into());
         }

@@ -2,7 +2,7 @@
   "architectures": {
     "aarch64": {
       "audit_arch": "0xc00000b7",
-      "bpf_instruction_count": 83,
+      "bpf_instruction_count": 101,
       "explicitly_blocked_examples": [
         {
           "name": "socket",
@@ -29,10 +29,12 @@
           "nr": 425
         }
       ],
+      "nr_clone": 220,
       "nr_clone3": 435,
       "nr_execveat": 281,
       "nr_openat": 56,
       "nr_openat2": 437,
+      "nr_recvmsg": 212,
       "unconditional_allowlist": [
         {
           "name": "read",
@@ -85,14 +87,6 @@
         {
           "name": "nanosleep",
           "nr": 101
-        },
-        {
-          "name": "recvmsg",
-          "nr": 212
-        },
-        {
-          "name": "clone",
-          "nr": 220
         },
         {
           "name": "exit",
@@ -154,7 +148,7 @@
     },
     "x86_64": {
       "audit_arch": "0xc000003e",
-      "bpf_instruction_count": 85,
+      "bpf_instruction_count": 103,
       "explicitly_blocked_examples": [
         {
           "name": "socket",
@@ -181,10 +175,12 @@
           "nr": 425
         }
       ],
+      "nr_clone": 56,
       "nr_clone3": 435,
       "nr_execveat": 322,
       "nr_openat": 257,
       "nr_openat2": 437,
+      "nr_recvmsg": 47,
       "unconditional_allowlist": [
         {
           "name": "read",
@@ -237,14 +233,6 @@
         {
           "name": "nanosleep",
           "nr": 35
-        },
-        {
-          "name": "recvmsg",
-          "nr": 47
-        },
-        {
-          "name": "clone",
-          "nr": 56
         },
         {
           "name": "exit",
@@ -310,6 +298,20 @@
     }
   },
   "conditional_rules": {
+    "clone": {
+      "action": "SECCOMP_RET_ALLOW",
+      "arg0_allowed_mask": "0x017d0f00",
+      "arg0_disallowed_mask": "0xfe82f0ff",
+      "arg0_hi": 0,
+      "arg0_required_mask": "0x00010900",
+      "note": "Thread-only clone for glibc/musl pthread_create; blocks fork, vfork, CSIGNAL, CLONE_PTRACE, and all CLONE_NEW* namespace flags",
+      "otherwise": "SECCOMP_RET_ERRNO(EPERM)",
+      "required_flags": [
+        "CLONE_VM",
+        "CLONE_SIGHAND",
+        "CLONE_THREAD"
+      ]
+    },
     "execveat": {
       "action": "SECCOMP_RET_ALLOW",
       "arg0_fd": 5,
@@ -329,6 +331,19 @@
         "O_TRUNC",
         "__O_TMPFILE"
       ],
+      "otherwise": "SECCOMP_RET_ERRNO(EPERM)"
+    },
+    "recvmsg": {
+      "action": "SECCOMP_RET_ALLOW",
+      "allowed_flags": [
+        "0",
+        "MSG_CMSG_CLOEXEC"
+      ],
+      "arg0_fd": 3,
+      "arg0_hi": 0,
+      "arg2_allowed_flags_mask": "0x40000000",
+      "arg2_hi": 0,
+      "note": "SCM_RIGHTS read-only FD handoff strictly on Guard IPC socketpair FD 3; blocked on all other FDs",
       "otherwise": "SECCOMP_RET_ERRNO(EPERM)"
     }
   },

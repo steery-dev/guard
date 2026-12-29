@@ -8,6 +8,9 @@
 //!    - `SECCOMP_RET_KILL_PROCESS` on wrong `AUDIT_ARCH`
 //!    - Returns `ENOSYS` for `clone3` and `openat2` (clean glibc fallback)
 //!    - Allows one-shot `execveat(fd == 5, "", AT_EMPTY_PATH)` where FD 5 carries `O_CLOEXEC`
+//!    - Restricts `openat` to read-only flags (`WRITE_OPEN_FLAGS` denied)
+//!    - Restricts `clone` strictly to `CLONE_THREAD` allowlist flags (blocks `fork`, `vfork`, `CLONE_NEW*`, `CLONE_PTRACE`)
+//!    - Restricts `recvmsg` strictly to `IPC_FD` (3) with `0 | MSG_CMSG_CLOEXEC` (for `SCM_RIGHTS` RO FD handoff)
 //!    - Blocks `socket`, `connect`, `bind`, `execve`, `fork`, `ptrace`, `io_uring_setup`, write `openat`.
 //!
 //! Both the BPF instruction compiler/VM evaluator and the Landlock ABI ruleset builder compile
@@ -17,10 +20,55 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub const IPC_FD: u32 = 3;
 pub const ENGINE_BIN_FD: u32 = 5;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+/// Individual write/create/truncate/tmpfile `openat` flag bits denied by seccomp.
+pub const WRITE_OPEN_FLAG_BITS: &[u32] = &[0x1, 0x2, 0x40, 0x200, 0x40_0000];
 /// `openat` flag mask blocking any write/create/truncate/tmpfile open (`O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | __O_TMPFILE`).
 pub const WRITE_OPEN_FLAGS: u32 = 0x1 | 0x2 | 0x40 | 0x200 | 0x40_0000;
+
+// Linux `clone(2)` thread flag constants (identical on x86_64 and aarch64).
+pub const CLONE_VM: u32 = 0x0000_0100;
+pub const CLONE_FS: u32 = 0x0000_0200;
+pub const CLONE_FILES: u32 = 0x0000_0400;
+pub const CLONE_SIGHAND: u32 = 0x0000_0800;
+pub const CLONE_THREAD: u32 = 0x0001_0000;
+pub const CLONE_SYSVSEM: u32 = 0x0004_0000;
+pub const CLONE_SETTLS: u32 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u32 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u32 = 0x0020_0000;
+pub const CLONE_DETACHED: u32 = 0x0040_0000;
+pub const CLONE_CHILD_SETTID: u32 = 0x0100_0000;
+
+/// Required `clone(2)` flags for every allowed thread creation (blocks fork/process creation).
+pub const CLONE_THREAD_REQUIRED_FLAGS: u32 = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+
+/// Complete allowlist of `clone(2)` flags permitted for glibc/musl `pthread_create`.
+/// Every other bit (CSIGNAL, CLONE_VFORK, CLONE_PTRACE, CLONE_PIDFD, CLONE_PARENT,
+/// CLONE_UNTRACED, CLONE_IO, and all CLONE_NEW* namespace flags) is denied with `EPERM`.
+pub const CLONE_THREAD_ALLOWED_FLAGS: u32 = CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
+    | CLONE_CHILD_SETTID;
+
+/// Denied `clone(2)` flag mask (`!CLONE_THREAD_ALLOWED_FLAGS`).
+pub const CLONE_DISALLOWED_FLAGS: u32 = !CLONE_THREAD_ALLOWED_FLAGS;
+
+/// Linux `MSG_CMSG_CLOEXEC` flag (identical on x86_64 and aarch64).
+pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+/// Allowed `recvmsg(2)` flags on `IPC_FD` (strictly `0` or `MSG_CMSG_CLOEXEC`).
+pub const RECVMSG_ALLOWED_FLAGS: u32 = MSG_CMSG_CLOEXEC;
+/// Denied `recvmsg(2)` flag mask (`!RECVMSG_ALLOWED_FLAGS`).
+pub const RECVMSG_DISALLOWED_FLAGS: u32 = !RECVMSG_ALLOWED_FLAGS;
 
 /// Portable representation of `struct sock_filter` for cross-platform BPF generation & verification.
 #[repr(C)]
@@ -36,6 +84,8 @@ pub struct SockFilter {
 const BPF_LD: u16 = 0x00;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
+const BPF_ALU: u16 = 0x04;
+const BPF_AND: u16 = 0x50;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
 const BPF_JSET: u16 = 0x40;
@@ -55,6 +105,7 @@ const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0_LO: u32 = 16;
 const OFFSET_ARG0_HI: u32 = 20;
 const OFFSET_ARG2_LO: u32 = 32;
+const OFFSET_ARG2_HI: u32 = 36;
 const OFFSET_ARG4_LO: u32 = 48;
 
 // Linux Landlock LSM UAPI constants (ABI v1–v5)
@@ -183,7 +234,22 @@ impl LinuxArch {
         }
     }
 
+    pub fn nr_clone(self) -> u32 {
+        match self {
+            Self::X86_64 => 56,
+            Self::Aarch64 => 220,
+        }
+    }
+
+    pub fn nr_recvmsg(self) -> u32 {
+        match self {
+            Self::X86_64 => 47,
+            Self::Aarch64 => 212,
+        }
+    }
+
     /// Minimal thread/signal/I/O allowlist (zero network, zero fork/execve, zero io_uring, zero ptrace).
+    /// `clone` and `recvmsg` are intentionally excluded here and enforced via strict BPF argument filters.
     pub fn unconditional_allowlist_entries(self) -> &'static [(u32, &'static str)] {
         match self {
             Self::X86_64 => &[
@@ -200,8 +266,6 @@ impl LinuxArch {
                 (15, "rt_sigreturn"),
                 (24, "sched_yield"),
                 (35, "nanosleep"),
-                (47, "recvmsg"),
-                (56, "clone"),
                 (60, "exit"),
                 (131, "sigaltstack"),
                 (202, "futex"),
@@ -232,8 +296,6 @@ impl LinuxArch {
                 (139, "rt_sigreturn"),
                 (124, "sched_yield"),
                 (101, "nanosleep"),
-                (212, "recvmsg"),
-                (220, "clone"),
                 (93, "exit"),
                 (132, "sigaltstack"),
                 (98, "futex"),
@@ -295,6 +357,8 @@ pub struct ArchSeccompAllowlistDoc {
     pub nr_openat2: u32,
     pub nr_openat: u32,
     pub nr_execveat: u32,
+    pub nr_clone: u32,
+    pub nr_recvmsg: u32,
     pub unconditional_allowlist: Vec<SyscallEntryDoc>,
     pub explicitly_blocked_examples: Vec<SyscallEntryDoc>,
 }
@@ -314,6 +378,8 @@ pub fn generate_seccomp_allowlist_json() -> String {
                 nr_openat2: arch.nr_openat2(),
                 nr_openat: arch.nr_openat(),
                 nr_execveat: arch.nr_execveat(),
+                nr_clone: arch.nr_clone(),
+                nr_recvmsg: arch.nr_recvmsg(),
                 unconditional_allowlist: arch
                     .unconditional_allowlist_entries()
                     .iter()
@@ -341,6 +407,16 @@ pub fn generate_seccomp_allowlist_json() -> String {
         "wrong_arch_action": "SECCOMP_RET_KILL_PROCESS",
         "glibc_fallback_enosys": ["clone3", "openat2"],
         "conditional_rules": {
+            "clone": {
+                "action": "SECCOMP_RET_ALLOW",
+                "arg0_hi": 0,
+                "arg0_required_mask": format!("0x{CLONE_THREAD_REQUIRED_FLAGS:08x}"),
+                "required_flags": ["CLONE_VM", "CLONE_SIGHAND", "CLONE_THREAD"],
+                "arg0_allowed_mask": format!("0x{CLONE_THREAD_ALLOWED_FLAGS:08x}"),
+                "arg0_disallowed_mask": format!("0x{CLONE_DISALLOWED_FLAGS:08x}"),
+                "otherwise": "SECCOMP_RET_ERRNO(EPERM)",
+                "note": "Thread-only clone for glibc/musl pthread_create; blocks fork, vfork, CSIGNAL, CLONE_PTRACE, and all CLONE_NEW* namespace flags"
+            },
             "execveat": {
                 "action": "SECCOMP_RET_ALLOW",
                 "arg0_fd": ENGINE_BIN_FD,
@@ -355,6 +431,16 @@ pub fn generate_seccomp_allowlist_json() -> String {
                 "arg2_denied_flags_mask": format!("0x{WRITE_OPEN_FLAGS:x}"),
                 "denied_flags": ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "__O_TMPFILE"],
                 "otherwise": "SECCOMP_RET_ERRNO(EPERM)"
+            },
+            "recvmsg": {
+                "action": "SECCOMP_RET_ALLOW",
+                "arg0_fd": IPC_FD,
+                "arg0_hi": 0,
+                "arg2_hi": 0,
+                "arg2_allowed_flags_mask": format!("0x{RECVMSG_ALLOWED_FLAGS:08x}"),
+                "allowed_flags": ["0", "MSG_CMSG_CLOEXEC"],
+                "otherwise": "SECCOMP_RET_ERRNO(EPERM)",
+                "note": "SCM_RIGHTS read-only FD handoff strictly on Guard IPC socketpair FD 3; blocked on all other FDs"
             }
         },
         "architectures": architectures,
@@ -418,6 +504,55 @@ pub fn build_seccomp_allowlist_bpf(arch: LinuxArch) -> Vec<SockFilter> {
     f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
     f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
+    // Reload nr after inspecting openat args
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
+
+    // 6. Thread-only `clone`: require `arg0_hi == 0`, zero disallowed bits (`!CLONE_THREAD_ALLOWED_FLAGS`),
+    //    and all required thread bits (`CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`).
+    //    If nr != nr_clone, skip all 8 instructions below to land directly on `LD OFFSET_NR`.
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_clone(), 0, 8));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+    f.push(jump(
+        BPF_JMP | BPF_JSET | BPF_K,
+        CLONE_DISALLOWED_FLAGS,
+        2,
+        0,
+    ));
+    f.push(stmt(BPF_ALU | BPF_AND | BPF_K, CLONE_THREAD_REQUIRED_FLAGS));
+    f.push(jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        CLONE_THREAD_REQUIRED_FLAGS,
+        1,
+        0,
+    ));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
+    // Reload nr after inspecting clone args
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
+
+    // 7. IPC-only `recvmsg`: strictly `arg0 == IPC_FD` (3) and `arg2` in `0 | MSG_CMSG_CLOEXEC`
+    //    for receiving `SCM_RIGHTS` read-only FDs from Guard over the pre-opened socketpair.
+    //    If nr != nr_recvmsg, skip all 10 instructions below to land directly on `LD OFFSET_NR`.
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, arch.nr_recvmsg(), 0, 10));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_HI));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 6));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, IPC_FD, 0, 4));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_HI));
+    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2));
+    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_LO));
+    f.push(jump(
+        BPF_JMP | BPF_JSET | BPF_K,
+        RECVMSG_DISALLOWED_FLAGS,
+        0,
+        1,
+    ));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
+    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
     // Reload nr for unconditional allowlist
     f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
     for &(nr, _) in arch.unconditional_allowlist_entries() {
@@ -425,7 +560,7 @@ pub fn build_seccomp_allowlist_bpf(arch: LinuxArch) -> Vec<SockFilter> {
         f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
 
-    // 6. Default deny: EPERM for everything else (socket, connect, bind, execve, fork, ptrace, io_uring_setup...).
+    // 8. Default deny: EPERM for everything else (socket, connect, bind, execve, fork, ptrace, io_uring_setup...).
     f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM_U32));
     f
 }
@@ -469,6 +604,10 @@ pub fn eval_seccomp_bpf(prog: &[SockFilter], data: &SeccompData) -> Result<u32, 
         match insn.code {
             c if c == (BPF_LD | BPF_W | BPF_ABS) => {
                 acc = data.load_u32(insn.k)?;
+                pc += 1;
+            }
+            c if c == (BPF_ALU | BPF_AND | BPF_K) => {
+                acc &= insn.k;
                 pc += 1;
             }
             c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
@@ -615,14 +754,279 @@ pub fn apply_landlock_for_engine(engine_fd: i32) -> Result<u32, String> {
     Ok(abi)
 }
 
+/// Live handle to a Linux netns + Landlock + seccomp confined child process owned by Public Guard.
+#[cfg(target_os = "linux")]
+pub struct LockedChildLinux {
+    pub pid: u32,
+    pub ipc_fd: std::os::fd::OwnedFd,
+    pub confinement: steery_guard_core::confinement::ExternalConfinementReport,
+}
+
+#[cfg(target_os = "linux")]
+impl LockedChildLinux {
+    pub fn wait(self) -> i32 {
+        let mut status: libc::c_int = 0;
+        unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, 0) };
+        status
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_linux_child(pid: libc::pid_t) {
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status: libc::c_int = 0;
+        libc::waitpid(pid, &mut status, 0);
+    }
+}
+
+/// Spawns `launcher_bin` with `--internal-lock-headless <engine_bin> <engine_args...>`, inherits
+/// socketpair FD 3 (`IPC_FD`) and read-only engine FD 5 (`ENGINE_BIN_FD`), receives
+/// `sys.launcher_ready` sent BEFORE `execveat`, and verifies confinement externally via
+/// `/proc/<pid>/status` (`Seccomp: 2`) and `/proc/<pid>/ns/net`.
+#[cfg(target_os = "linux")]
+pub fn spawn_locked_headless(
+    launcher_bin: &std::path::Path,
+    engine_bin: &std::path::Path,
+    engine_args: &[&str],
+) -> Result<LockedChildLinux, String> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    use steery_guard_core::confinement::verify_peer_confinement;
+    use steery_guard_ipc::{EnvelopePayload, GuardMessage, SandboxMode, TargetRole};
+
+    use crate::linux_seccomp_allowlist_sha256;
+    use crate::transport::{create_socketpair, recv_envelope};
+
+    let (guard_fd, child_fd) = create_socketpair().map_err(|e| e.to_string())?;
+    let engine_c = CString::new(engine_bin.as_os_str().as_bytes())
+        .map_err(|_| "engine path contains NUL".to_string())?;
+    let engine_raw = unsafe { libc::open(engine_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if engine_raw < 0 {
+        return Err(format!(
+            "open engine binary failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // Duplicate child IPC & engine FDs to >= 6 so dup2 onto IPC_FD (3) and ENGINE_BIN_FD (5)
+    // can never collide regardless of inherited descriptor numbers.
+    let tmp_ipc = unsafe { libc::fcntl(child_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 6) };
+    let tmp_eng = unsafe { libc::fcntl(engine_raw, libc::F_DUPFD_CLOEXEC, 6) };
+    unsafe { libc::close(engine_raw) };
+    if tmp_ipc < 0 || tmp_eng < 0 {
+        if tmp_ipc >= 0 {
+            unsafe { libc::close(tmp_ipc) };
+        }
+        if tmp_eng >= 0 {
+            unsafe { libc::close(tmp_eng) };
+        }
+        return Err(format!(
+            "F_DUPFD_CLOEXEC failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut actions: libc::posix_spawn_file_actions_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::posix_spawn_file_actions_init(&mut actions);
+        libc::posix_spawn_file_actions_adddup2(&mut actions, tmp_ipc, IPC_FD as libc::c_int);
+        libc::posix_spawn_file_actions_adddup2(&mut actions, tmp_eng, ENGINE_BIN_FD as libc::c_int);
+    }
+
+    let mut arg_cstrs = vec![
+        CString::new(launcher_bin.as_os_str().as_bytes())
+            .map_err(|_| "launcher path contains NUL".to_string())?,
+        CString::new("--internal-lock-headless").expect("static cstr"),
+        engine_c,
+    ];
+    for a in engine_args {
+        arg_cstrs.push(CString::new(*a).map_err(|_| "engine arg contains NUL".to_string())?);
+    }
+    let mut argv: Vec<*mut libc::c_char> = arg_cstrs
+        .iter()
+        .map(|s| s.as_ptr() as *mut libc::c_char)
+        .collect();
+    argv.push(std::ptr::null_mut());
+
+    let env_keep = [
+        CString::new("HOME=/var/empty").unwrap(),
+        CString::new(format!(
+            "TZ={}",
+            std::env::var("TZ").unwrap_or_else(|_| "UTC".into())
+        ))
+        .unwrap(),
+        CString::new(format!(
+            "LANG={}",
+            std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into())
+        ))
+        .unwrap(),
+    ];
+    let mut envp: Vec<*mut libc::c_char> = env_keep
+        .iter()
+        .map(|s| s.as_ptr() as *mut libc::c_char)
+        .collect();
+    envp.push(std::ptr::null_mut());
+
+    let mut pid: libc::pid_t = 0;
+    let rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            arg_cstrs[0].as_ptr(),
+            &actions,
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    unsafe {
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::close(tmp_ipc);
+        libc::close(tmp_eng);
+    }
+    drop(child_fd);
+    if rc != 0 {
+        return Err(format!(
+            "posix_spawn linux stub failed: {}",
+            std::io::Error::from_raw_os_error(rc)
+        ));
+    }
+
+    let (hello, _) = match recv_envelope(guard_fd.as_raw_fd()) {
+        Ok(v) => v,
+        Err(e) => {
+            reap_linux_child(pid);
+            return Err(format!("linux stub handshake failed before ready: {e}"));
+        }
+    };
+    let expected_hash = linux_seccomp_allowlist_sha256();
+    match hello.payload {
+        EnvelopePayload::Message(GuardMessage::SysLauncherReady(r))
+            if r.target_role == TargetRole::RustEngine
+                && matches!(
+                    r.sandbox_mode,
+                    SandboxMode::LinuxNetnsLandlockSeccomp | SandboxMode::LinuxLandlockSeccomp
+                )
+                && r.profile_sha256 == expected_hash
+                && r.launcher_probes_passed => {}
+        _ => {
+            reap_linux_child(pid);
+            return Err("unexpected linux launcher handshake payload".into());
+        }
+    }
+
+    let confinement = match verify_peer_confinement(pid as u32) {
+        Ok(c) => c,
+        Err(e) => {
+            reap_linux_child(pid);
+            return Err(format!("external linux confinement check failed: {e}"));
+        }
+    };
+
+    Ok(LockedChildLinux {
+        pid: pid as u32,
+        ipc_fd: guard_fd,
+        confinement,
+    })
+}
+
+/// Fail-closed 4-probe confinement self-test executed inside the Linux stub AFTER seccomp install
+/// and BEFORE `execveat`: blocks `socket`, write `openat`, `clone(SIGCHLD)`, and non-IPC `recvmsg`.
+#[cfg(target_os = "linux")]
+fn run_linux_self_probes() -> Result<(), String> {
+    // 1. Outbound socket creation must fail with EPERM.
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if s >= 0 {
+        unsafe { libc::close(s) };
+        return Err("linux self-probe failed: socket(AF_INET) allowed".into());
+    }
+
+    // 2. Write openat to /tmp must fail with EPERM/EACCES.
+    let wf = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c"/tmp/steery-guard-self-probe".as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY,
+            0o600,
+        )
+    };
+    if wf >= 0 {
+        unsafe { libc::close(wf) };
+        return Err("linux self-probe failed: write openat allowed".into());
+    }
+
+    // 3. Process fork via clone(SIGCHLD, 0) must fail with EPERM (never fork a child).
+    #[cfg(target_arch = "x86_64")]
+    let nr_clone = LinuxArch::X86_64.nr_clone() as libc::c_long;
+    #[cfg(target_arch = "aarch64")]
+    let nr_clone = LinuxArch::Aarch64.nr_clone() as libc::c_long;
+    let clone_rc = unsafe {
+        libc::syscall(
+            nr_clone,
+            libc::SIGCHLD as libc::c_ulong,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
+    if clone_rc >= 0 {
+        if clone_rc == 0 {
+            unsafe { libc::_exit(77) };
+        }
+        return Err("linux self-probe failed: clone(SIGCHLD) fork allowed".into());
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return Err(format!(
+            "linux self-probe failed: clone(SIGCHLD) returned {}, expected EPERM",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // 4. recvmsg on non-IPC FD (FD 0) must be rejected by seccomp with EPERM (before ENOTSOCK).
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    let rm_rc = unsafe { libc::recvmsg(0, &mut msg, 0) };
+    if rm_rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return Err(format!(
+            "linux self-probe failed: recvmsg(fd=0) returned rc={rm_rc} err={}, expected EPERM",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    Ok(())
+}
+
 /// Applies the full Linux 4-layer confinement stack inside a fresh single-threaded stub
-/// before invoking `execveat(ENGINE_BIN_FD, "", ..., AT_EMPTY_PATH)`.
+/// before sending `sys.launcher_ready` and invoking `execveat(ENGINE_BIN_FD, "", ..., AT_EMPTY_PATH)`.
 #[cfg(target_os = "linux")]
 pub fn lock_and_exec_linux(
     engine_fd: i32,
     require_netns: bool,
     require_landlock: bool,
+    engine_args: &[String],
 ) -> Result<std::convert::Infallible, String> {
+    use std::ffi::CString;
+
+    use steery_guard_ipc::{
+        EnvelopePayload, FrameKind, GuardMessage, IpcEnvelope, PROTOCOL_VERSION, SandboxMode,
+        SysLauncherReady, TargetRole,
+    };
+
+    use crate::linux_seccomp_allowlist_sha256;
+    use crate::transport::send_envelope;
+
+    // Precompute profile hash and execveat argv/envp before installing seccomp.
+    let profile_sha256 = linux_seccomp_allowlist_sha256();
+    let mut arg_cstrs = vec![CString::new("steery-engine").expect("static cstr")];
+    for a in engine_args {
+        arg_cstrs
+            .push(CString::new(a.as_str()).map_err(|_| "engine arg contains NUL".to_string())?);
+    }
+    let mut argv: Vec<*const libc::c_char> = arg_cstrs.iter().map(|s| s.as_ptr()).collect();
+    argv.push(std::ptr::null());
+
     // 1. Single-threaded check
     let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
     let single = status
@@ -646,7 +1050,7 @@ pub fn lock_and_exec_linux(
             libc::dup2(devnull, 0);
             libc::dup2(devnull, 1);
             libc::dup2(devnull, 2);
-            if devnull > 3 && devnull != ENGINE_BIN_FD as i32 {
+            if devnull > IPC_FD as i32 && devnull != ENGINE_BIN_FD as i32 {
                 libc::close(devnull);
             }
         }
@@ -666,15 +1070,16 @@ pub fn lock_and_exec_linux(
     // 2. Unprivileged User + Net + IPC namespaces (Ubuntu 24.04 AppArmor may return EPERM)
     let ns_rc =
         unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWIPC) };
-    if ns_rc != 0 && require_netns {
+    let netns_isolated = ns_rc == 0;
+    if !netns_isolated && require_netns {
         return Err("CLONE_NEWNET required but denied by host userns policy".into());
     }
 
     // 3. Landlock LSM (ABI v1–v5: RO system libs, NO EXECUTE on writable dirs, single-inode exec on FD 5)
-    if let Err(e) = apply_landlock_for_engine(ENGINE_BIN_FD as i32) {
-        if require_landlock {
-            return Err(e);
-        }
+    if let Err(e) = apply_landlock_for_engine(ENGINE_BIN_FD as i32)
+        && require_landlock
+    {
+        return Err(e);
     }
 
     // 4. Install strict allowlist seccomp-bpf (with SECCOMP_FILTER_FLAG_TSYNC)
@@ -714,14 +1119,34 @@ pub fn lock_and_exec_linux(
         ));
     }
 
-    // 5. One-shot execveat on O_CLOEXEC FD 5
+    // 5. Run fail-closed self-probes under seccomp before signaling ready & calling execveat.
+    run_linux_self_probes()?;
+
+    let ready = IpcEnvelope {
+        v: PROTOCOL_VERSION,
+        id: 1,
+        kind: FrameKind::Req,
+        deadline_ms: Some(5000),
+        payload: EnvelopePayload::Message(GuardMessage::SysLauncherReady(SysLauncherReady {
+            target_role: TargetRole::RustEngine,
+            sandbox_mode: if netns_isolated {
+                SandboxMode::LinuxNetnsLandlockSeccomp
+            } else {
+                SandboxMode::LinuxLandlockSeccomp
+            },
+            profile_sha256,
+            launcher_probes_passed: true,
+        })),
+    };
+    send_envelope(IPC_FD as i32, &ready, None).map_err(|e| e.to_string())?;
+
+    // 6. One-shot execveat on O_CLOEXEC FD 5
     const SYS_EXECVEAT: libc::c_long = if cfg!(target_arch = "x86_64") {
         322
     } else {
         281
     };
     let empty = c"";
-    let argv: [*const libc::c_char; 2] = [c"steery-engine".as_ptr(), std::ptr::null()];
     let envp: [*const libc::c_char; 3] = [
         c"HOME=/var/empty".as_ptr(),
         c"STEERY_IPC_FD=3".as_ptr(),

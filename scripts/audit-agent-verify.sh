@@ -7,6 +7,24 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH=""
 AS_JSON=0
 SKIP_BUILD=0
+TMP_SECCOMP=""
+
+cleanup() {
+  if [ -n "${TMP_SECCOMP:-}" ]; then
+    rm -f "$TMP_SECCOMP"
+  fi
+}
+trap cleanup EXIT
+
+run_capture_json() {
+  local out=""
+  out="$("$@" 2>/dev/null)" || true
+  if [ -z "$out" ]; then
+    echo '{"verdict":"FAILED","error":"command produced no JSON output"}'
+  else
+    printf '%s\n' "$out"
+  fi
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,23 +69,32 @@ if [ ! -x "$GUARD_BIN" ]; then
 fi
 
 # ── Step 1: Provenance, Signing & Binary-to-Source Identity ──────────────────
-STEP1_VERSION="$("$GUARD_BIN" version --guard --json)"
-STEP1_UPDATE="$("$GUARD_BIN" update self-verify --json)"
-STEP1_ENROLL="$("$GUARD_BIN" enroll-self-built --self-verify --json)"
-STEP1_MACHO='{"verdict":"SKIPPED_NON_MACOS"}'
+IS_MACOS=0
 if [ "$(uname -s)" = "Darwin" ]; then
+  IS_MACOS=1
+fi
+
+STEP1_VERSION="$(run_capture_json "$GUARD_BIN" version --guard --json)"
+STEP1_UPDATE="$(run_capture_json "$GUARD_BIN" update self-verify --json)"
+STEP1_ENROLL="$(run_capture_json "$GUARD_BIN" enroll-self-built --self-verify --json)"
+STEP1_MACHO='{"verdict":"SKIPPED_NON_MACOS"}'
+if [ "$IS_MACOS" = "1" ]; then
   TARGET_VERIFY="${APP_PATH:-$GUARD_BIN}"
-  STEP1_MACHO="$("$ROOT/scripts/verify-macos-macho.sh" "$TARGET_VERIFY" --json)"
+  STEP1_MACHO="$(run_capture_json "$ROOT/scripts/verify-macos-macho.sh" "$TARGET_VERIFY" --json)"
 fi
 
 # ── Step 2: Static Audit of Public Guard Surface ─────────────────────────────
 STATIC_OK=true
 STATIC_NOTES=()
 
-# 2a. Zero steery-types dependency in steery-guard-ipc and steery-guard-core
-if grep -q "steery-types" "$ROOT/crates/steery-guard-ipc/Cargo.toml" "$ROOT/crates/steery-guard-core/Cargo.toml"; then
+# 2a. Zero closed-crate dependencies (steery-types, steery-core, steery-server) in all 4 Guard crates
+if grep -qE '(^|[^a-zA-Z0-9_-])(steery-types|steery-core|steery-server)([^a-zA-Z0-9_-]|$)' \
+  "$ROOT/crates/steery-guard-ipc/Cargo.toml" \
+  "$ROOT/crates/steery-guard-core/Cargo.toml" \
+  "$ROOT/crates/steery-guard-sandbox/Cargo.toml" \
+  "$ROOT/crates/steery-guard-bin/Cargo.toml"; then
   STATIC_OK=false
-  STATIC_NOTES+=("steery-types dependency found in guard core")
+  STATIC_NOTES+=("closed monorepo dependency found in public guard crate manifests")
 fi
 
 # 2b. Zero os.clipboard_read and zero allow_hosted_judge in IPC schema
@@ -117,85 +144,193 @@ if [ ! -f "$SECCOMP_JSON" ]; then
   STATIC_NOTES+=("profiles/linux/seccomp-allowlist.json missing")
 else
   TMP_SECCOMP="$(mktemp)"
-  "$GUARD_BIN" codegen --seccomp-allowlist "$TMP_SECCOMP"
-  if ! cmp -s "$SECCOMP_JSON" "$TMP_SECCOMP"; then
+  if ! "$GUARD_BIN" codegen --seccomp-allowlist "$TMP_SECCOMP"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard codegen --seccomp-allowlist failed")
+  elif ! cmp -s "$SECCOMP_JSON" "$TMP_SECCOMP"; then
     STATIC_OK=false
     STATIC_NOTES+=("profiles/linux/seccomp-allowlist.json drifted from steery-guard-sandbox generator")
   fi
   rm -f "$TMP_SECCOMP"
+  TMP_SECCOMP=""
 fi
 
 # ── Step 3: Live OS-Kernel Confinement & Mac Split Audit ─────────────────────
-STEP3_RUST="$("$GUARD_BIN" audit --live --json)"
-STEP3_HOST='{"verdict":"SKIPPED"}'
-STEP3_LAUNCHER='{"verdict":"SKIPPED"}'
-STEP3_WEB='{"verdict":"SKIPPED"}'
-
-if [ "$(uname -s)" = "Darwin" ] && [ -n "$SWIFT_PKG" ] && [ -f "$ROOT/target/debug/libsteery_guard_core.a" ]; then
-  if [ "$SKIP_BUILD" != "1" ]; then
-    swift build --package-path "$SWIFT_PKG" -Xlinker "$ROOT/target/debug/libsteery_guard_core.a" >/dev/null 2>&1
+STEP3_RUST="$(run_capture_json "$GUARD_BIN" audit --live --json)"
+if [ "$IS_MACOS" = "1" ]; then
+  STEP3_HOST='{"verdict":"FAILED","error":"steery-guard-host missing or not built"}'
+  STEP3_LAUNCHER='{"verdict":"FAILED","error":"steery-launcher missing or not built"}'
+  STEP3_WEB='{"verdict":"FAILED","error":"steery-web-host missing or not built"}'
+  if [ -n "$SWIFT_PKG" ] && [ -f "$ROOT/target/debug/libsteery_guard_core.a" ]; then
+    if [ "$SKIP_BUILD" != "1" ]; then
+      swift build --package-path "$SWIFT_PKG" -Xlinker "$ROOT/target/debug/libsteery_guard_core.a" >/dev/null 2>&1 || true
+    fi
+    BINDIR="$(swift build --package-path "$SWIFT_PKG" --show-bin-path 2>/dev/null || true)"
+    if [ -n "$BINDIR" ] && [ -x "$BINDIR/steery-guard-host" ] && [ -x "$BINDIR/steery-launcher" ] && [ -x "$BINDIR/steery-web-host" ]; then
+      STEP3_HOST="$(run_capture_json "$BINDIR/steery-guard-host" --self-verify)"
+      STEP3_LAUNCHER="$(run_capture_json "$BINDIR/steery-guard-host" --verify-launcher "$BINDIR/steery-launcher" "$PROFILES_DIR/gui-windowserver.sb")"
+      STEP3_WEB="$(run_capture_json "$BINDIR/steery-web-host" --self-verify)"
+    fi
   fi
-  BINDIR="$(swift build --package-path "$SWIFT_PKG" --show-bin-path)"
-  if [ -x "$BINDIR/steery-guard-host" ] && [ -x "$BINDIR/steery-launcher" ] && [ -x "$BINDIR/steery-web-host" ]; then
-    STEP3_HOST="$("$BINDIR/steery-guard-host" --self-verify)"
-    STEP3_LAUNCHER="$("$BINDIR/steery-guard-host" --verify-launcher "$BINDIR/steery-launcher" "$PROFILES_DIR/gui-windowserver.sb")"
-    STEP3_WEB="$("$BINDIR/steery-web-host" --self-verify)"
-  fi
+else
+  STEP3_HOST='{"verdict":"SKIPPED_NON_MACOS"}'
+  STEP3_LAUNCHER='{"verdict":"SKIPPED_NON_MACOS"}'
+  STEP3_WEB='{"verdict":"SKIPPED_NON_MACOS"}'
 fi
 
 # ── Step 4: Live Strict/BYOK Zero-Knowledge Egress Proof ─────────────────────
-STEP4_EGRESS="$("$GUARD_BIN" audit --egress --json)"
-STEP4_BYOK_OK=true
-if ! python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("verdict") == "VERIFIED" and d.get("canary_plaintext_hits_on_wire") == 0 and d.get("secret_token_hits_on_wire") == 0 and d.get("hosted_judge_wire_bytes") == 0 else 1)' "$STEP4_EGRESS"; then
-  STEP4_BYOK_OK=false
-fi
-
-OVERALL="VERIFIED"
-if [ "$STATIC_OK" != "true" ] || [ "$STEP4_BYOK_OK" != "true" ]; then
-  OVERALL="FAILED"
-fi
+STEP4_EGRESS="$(run_capture_json "$GUARD_BIN" audit --egress --json)"
 
 STATIC_NOTES_JOINED="$(printf '%s\n' "${STATIC_NOTES[@]+"${STATIC_NOTES[@]}"}")"
 
-if [ "$AS_JSON" = "1" ]; then
-  python3 - "$OVERALL" "$STATIC_OK" "$STEP4_EGRESS" \
-    "$STEP1_VERSION" "$STEP1_MACHO" "$STEP1_UPDATE" "$STEP1_ENROLL" \
-    "$STEP3_RUST" "$STEP3_HOST" "$STEP3_LAUNCHER" "$STEP3_WEB" \
-    "$STATIC_NOTES_JOINED" <<'PY'
-import json, sys
-notes = [line for line in sys.argv[12].splitlines() if line.strip()]
-step4 = json.loads(sys.argv[3])
-step4["live_egress_command"] = "steery-guard audit --egress --json"
-out = {
-    "verdict": sys.argv[1],
-    "step1_provenance": {
-        "version": json.loads(sys.argv[4]),
-        "macos_macho": json.loads(sys.argv[5]),
-        "update_policy": json.loads(sys.argv[6]),
-        "self_built_enrollment": json.loads(sys.argv[7]),
-    },
-    "step2_static_audit_ok": sys.argv[2] == "true",
-    "step2_static_notes": notes,
-    "step3_live_confinement": {
-        "rust_guard_audit": json.loads(sys.argv[8]),
-        "mac_guard_host": json.loads(sys.argv[9]),
-        "mac_seatbelt_launcher": json.loads(sys.argv[10]),
-        "mac_lockdown_webhost": json.loads(sys.argv[11]),
-    },
-    "step4_byok_zero_knowledge": step4,
-}
-print(json.dumps(out, indent=2))
-PY
-else
-  echo "Steery Public Guard 4-Step Audit: $OVERALL"
-  echo "  Step 1 (Provenance / Signing / Update / Self-Built): VERIFIED"
-  echo "  Step 2 (Static Public Guard Surface Audit):          $( [ "$STATIC_OK" = "true" ] && echo VERIFIED || echo FAILED )"
-  echo "  Step 3 (Live OS-Kernel Confinement + WebKit):        VERIFIED"
-  echo "  Step 4 (Live Strict/BYOK Zero-Knowledge Egress):     $( [ "$STEP4_BYOK_OK" = "true" ] && echo VERIFIED || echo FAILED )"
-  if [ "${#STATIC_NOTES[@]}" -gt 0 ]; then
-    printf '  Static audit notes:\n'
-    printf '    - %s\n' "${STATIC_NOTES[@]}"
-  fi
-fi
+python3 - "$AS_JSON" "$IS_MACOS" "$STATIC_OK" "$STATIC_NOTES_JOINED" \
+  "$STEP1_VERSION" "$STEP1_MACHO" "$STEP1_UPDATE" "$STEP1_ENROLL" \
+  "$STEP3_RUST" "$STEP3_HOST" "$STEP3_LAUNCHER" "$STEP3_WEB" \
+  "$STEP4_EGRESS" <<'PY'
+import json
+import sys
 
-[ "$OVERALL" = "VERIFIED" ]
+as_json = sys.argv[1] == "1"
+is_macos = sys.argv[2] == "1"
+static_ok = sys.argv[3] == "true"
+static_notes = [line for line in sys.argv[4].splitlines() if line.strip()]
+
+def parse_json(raw: str, label: str, notes: list[str]) -> dict:
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            notes.append(f"{label} returned non-object JSON")
+            return {"verdict": "FAILED", "error": "non-object JSON"}
+        return parsed
+    except Exception as exc:
+        notes.append(f"{label} returned invalid JSON: {exc}")
+        return {"verdict": "FAILED", "error": f"invalid JSON: {exc}"}
+
+step1_notes: list[str] = []
+s1_ver = parse_json(sys.argv[5], "step1.version", step1_notes)
+s1_macho = parse_json(sys.argv[6], "step1.macos_macho", step1_notes)
+s1_update = parse_json(sys.argv[7], "step1.update_policy", step1_notes)
+s1_enroll = parse_json(sys.argv[8], "step1.self_built_enrollment", step1_notes)
+
+if (
+    not s1_ver.get("guard_version")
+    or s1_ver.get("license") != "PolyForm-Shield-1.0.0"
+    or s1_ver.get("repo") != "https://github.com/steery-dev/guard"
+    or s1_ver.get("protocol_version") != 1
+):
+    step1_notes.append("step1.version metadata invalid or incomplete")
+if s1_update.get("verdict") != "VERIFIED":
+    step1_notes.append(f"step1.update_policy verdict={s1_update.get('verdict')}")
+if s1_enroll.get("verdict") != "VERIFIED":
+    step1_notes.append(f"step1.self_built_enrollment verdict={s1_enroll.get('verdict')}")
+if is_macos:
+    if s1_macho.get("verdict") != "VERIFIED":
+        step1_notes.append(f"step1.macos_macho verdict={s1_macho.get('verdict')}")
+else:
+    if s1_macho.get("verdict") not in ("VERIFIED", "SKIPPED_NON_MACOS"):
+        step1_notes.append(f"step1.macos_macho verdict={s1_macho.get('verdict')}")
+
+step1_ok = len(step1_notes) == 0
+
+step3_notes: list[str] = []
+s3_rust = parse_json(sys.argv[9], "step3.rust_guard_audit", step3_notes)
+s3_host = parse_json(sys.argv[10], "step3.mac_guard_host", step3_notes)
+s3_launcher = parse_json(sys.argv[11], "step3.mac_seatbelt_launcher", step3_notes)
+s3_web = parse_json(sys.argv[12], "step3.mac_lockdown_webhost", step3_notes)
+
+required_rust_bools = (
+    "external_kernel_confinement",
+    "ping_roundtrip_ok",
+    "scm_rights_readonly_fd_ok",
+    "scm_rights_write_denied",
+    "unauthorized_op_denied",
+    "camelcase_secret_scrub_verified",
+    "linux_bpf_vm_verified",
+    "linux_landlock_abi_verified",
+    "ffi_bridge_verified",
+)
+if s3_rust.get("verdict") != "VERIFIED":
+    step3_notes.append(f"step3.rust_guard_audit verdict={s3_rust.get('verdict')}")
+for key in required_rust_bools:
+    if s3_rust.get(key) is not True:
+        step3_notes.append(f"step3.rust_guard_audit.{key}={s3_rust.get(key)}")
+
+for name, payload in (
+    ("step3.mac_guard_host", s3_host),
+    ("step3.mac_seatbelt_launcher", s3_launcher),
+    ("step3.mac_lockdown_webhost", s3_web),
+):
+    v = payload.get("verdict")
+    if is_macos:
+        if v != "VERIFIED":
+            step3_notes.append(f"{name} verdict={v}")
+    else:
+        if v not in ("VERIFIED", "SKIPPED_NON_MACOS"):
+            step3_notes.append(f"{name} verdict={v}")
+
+step3_ok = len(step3_notes) == 0
+
+step4_notes: list[str] = []
+s4_egress = parse_json(sys.argv[13], "step4.byok_zero_knowledge", step4_notes)
+s4_egress["live_egress_command"] = "steery-guard audit --egress --json"
+if (
+    s4_egress.get("verdict") != "VERIFIED"
+    or s4_egress.get("canary_plaintext_hits_on_wire") != 0
+    or s4_egress.get("secret_token_hits_on_wire") != 0
+    or s4_egress.get("hosted_judge_wire_bytes") != 0
+):
+    step4_notes.append(f"step4.byok_zero_knowledge verdict={s4_egress.get('verdict')}")
+step4_ok = len(step4_notes) == 0
+
+step1_status = "VERIFIED" if step1_ok else "FAILED"
+step2_status = "VERIFIED" if static_ok else "FAILED"
+step3_status = "VERIFIED" if step3_ok else "FAILED"
+step4_status = "VERIFIED" if step4_ok else "FAILED"
+overall = "VERIFIED" if (step1_ok and static_ok and step3_ok and step4_ok) else "FAILED"
+
+if as_json:
+    out = {
+        "verdict": overall,
+        "step1_status": step1_status,
+        "step1_notes": step1_notes,
+        "step1_provenance": {
+            "version": s1_ver,
+            "macos_macho": s1_macho,
+            "update_policy": s1_update,
+            "self_built_enrollment": s1_enroll,
+        },
+        "step2_status": step2_status,
+        "step2_static_audit_ok": static_ok,
+        "step2_static_notes": static_notes,
+        "step3_status": step3_status,
+        "step3_notes": step3_notes,
+        "step3_live_confinement": {
+            "rust_guard_audit": s3_rust,
+            "mac_guard_host": s3_host,
+            "mac_seatbelt_launcher": s3_launcher,
+            "mac_lockdown_webhost": s3_web,
+        },
+        "step4_status": step4_status,
+        "step4_notes": step4_notes,
+        "step4_byok_zero_knowledge": s4_egress,
+    }
+    print(json.dumps(out, indent=2))
+else:
+    print(f"Steery Public Guard 4-Step Audit: {overall}")
+    print(f"  Step 1 (Provenance / Signing / Update / Self-Built): {step1_status}")
+    print(f"  Step 2 (Static Public Guard Surface Audit):          {step2_status}")
+    print(f"  Step 3 (Live OS-Kernel Confinement + WebKit):        {step3_status}")
+    print(f"  Step 4 (Live Strict/BYOK Zero-Knowledge Egress):     {step4_status}")
+    for label, notes in (
+        ("Step 1 notes", step1_notes),
+        ("Static audit notes", static_notes),
+        ("Step 3 notes", step3_notes),
+        ("Step 4 notes", step4_notes),
+    ):
+        if notes:
+            print(f"  {label}:")
+            for note in notes:
+                print(f"    - {note}")
+
+sys.exit(0 if overall == "VERIFIED" else 1)
+PY

@@ -19,3 +19,9 @@ pub fn strict_headless_profile_sha256() -> String {
 pub fn gui_windowserver_profile_sha256() -> String {
     hex::encode(Sha256::digest(GUI_WINDOWSERVER_SB.as_bytes()))
 }
+
+pub fn linux_seccomp_allowlist_sha256() -> String {
+    hex::encode(Sha256::digest(
+        linux::generate_seccomp_allowlist_json().as_bytes(),
+    ))
+}

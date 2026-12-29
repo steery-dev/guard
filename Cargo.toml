@@ -12,8 +12,8 @@ version = "1.0.0"
 edition = "2024"
 
 [workspace.dependencies]
-steery-guard-ipc = { path = "crates/steery-guard-ipc" }
 steery-guard-core = { path = "crates/steery-guard-core" }
+steery-guard-ipc = { path = "crates/steery-guard-ipc" }
 steery-guard-sandbox = { path = "crates/steery-guard-sandbox" }
 
 aes-gcm = "0.10"

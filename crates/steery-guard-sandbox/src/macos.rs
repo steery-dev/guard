@@ -7,7 +7,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 
@@ -18,7 +18,9 @@ use steery_guard_ipc::{
 };
 use thiserror::Error;
 
-use crate::transport::{TransportError, create_socketpair, recv_envelope, send_envelope};
+use crate::transport::{
+    TransportError, close_fds_from, create_socketpair, recv_envelope, send_envelope,
+};
 use crate::{STRICT_HEADLESS_SB, strict_headless_profile_sha256};
 
 unsafe extern "C" {
@@ -62,6 +64,16 @@ impl LockedChildMac {
     }
 }
 
+fn reap_mac_child(pid: libc::pid_t) {
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut status: c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+    }
+}
+
 /// Spawns `launcher_bin` with `--internal-lock-headless <engine_bin> <home_dir>`, receives
 /// `sys.launcher_ready` sent BEFORE `execve`, and verifies confinement externally via `sandbox_check`.
 pub fn spawn_locked_headless(
@@ -73,16 +85,63 @@ pub fn spawn_locked_headless(
     let g_raw = guard_fd.as_raw_fd();
     let c_raw = child_fd.as_raw_fd();
 
+    // Duplicate child IPC FD to >= 4 with FD_CLOEXEC so adddup2(..., 3) never collides with 0..=3
+    // and unconditionally clears CLOEXEC on FD 3 under POSIX_SPAWN_CLOEXEC_DEFAULT.
+    let tmp_ipc_raw = unsafe { libc::fcntl(c_raw, libc::F_DUPFD_CLOEXEC, 4) };
+    if tmp_ipc_raw < 0 {
+        return Err(MacSandboxError::Io(io::Error::last_os_error()));
+    }
+    let tmp_ipc = unsafe { OwnedFd::from_raw_fd(tmp_ipc_raw) };
+
+    let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+    let rc_attr = unsafe { libc::posix_spawnattr_init(&mut attr) };
+    if rc_attr != 0 {
+        return Err(MacSandboxError::Io(io::Error::from_raw_os_error(rc_attr)));
+    }
+    let rc_flags = unsafe {
+        libc::posix_spawnattr_setflags(
+            &mut attr,
+            libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short,
+        )
+    };
+    if rc_flags != 0 {
+        unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+        return Err(MacSandboxError::Io(io::Error::from_raw_os_error(rc_flags)));
+    }
+
     let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
-    unsafe {
-        libc::posix_spawn_file_actions_init(&mut actions);
-        if c_raw != 3 {
-            libc::posix_spawn_file_actions_adddup2(&mut actions, c_raw, 3);
-            libc::posix_spawn_file_actions_addclose(&mut actions, c_raw);
+    let rc_actions = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
+    if rc_actions != 0 {
+        unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+        return Err(MacSandboxError::Io(io::Error::from_raw_os_error(
+            rc_actions,
+        )));
+    }
+    let action_rc = unsafe {
+        let mut r = libc::posix_spawn_file_actions_addopen(
+            &mut actions,
+            0,
+            c"/dev/null".as_ptr(),
+            libc::O_RDWR,
+            0,
+        );
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 1);
         }
-        if g_raw != 3 {
-            libc::posix_spawn_file_actions_addclose(&mut actions, g_raw);
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 2);
         }
+        if r == 0 {
+            r = libc::posix_spawn_file_actions_adddup2(&mut actions, tmp_ipc.as_raw_fd(), 3);
+        }
+        r
+    };
+    if action_rc != 0 {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+        }
+        return Err(MacSandboxError::Io(io::Error::from_raw_os_error(action_rc)));
     }
 
     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/nobody".to_string());
@@ -123,18 +182,28 @@ pub fn spawn_locked_headless(
             &mut pid,
             arg_cstrs[0].as_ptr(),
             &actions,
-            std::ptr::null(),
+            &attr,
             argv.as_ptr(),
             envp.as_ptr(),
         )
     };
-    unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+    unsafe {
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attr);
+    }
+    drop(tmp_ipc);
     drop(child_fd);
     if rc != 0 {
         return Err(MacSandboxError::Io(io::Error::from_raw_os_error(rc)));
     }
 
-    let (hello, _) = recv_envelope(g_raw)?;
+    let (hello, _) = match recv_envelope(g_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            reap_mac_child(pid);
+            return Err(MacSandboxError::Transport(e));
+        }
+    };
     let expected_hash = strict_headless_profile_sha256();
     match hello.payload {
         EnvelopePayload::Message(GuardMessage::SysLauncherReady(r))
@@ -142,12 +211,20 @@ pub fn spawn_locked_headless(
                 && r.sandbox_mode == SandboxMode::MacosSeatbeltHeadless
                 && r.profile_sha256 == expected_hash
                 && r.launcher_probes_passed => {}
-        _ => return Err(MacSandboxError::BadHandshake),
+        _ => {
+            reap_mac_child(pid);
+            return Err(MacSandboxError::BadHandshake);
+        }
     }
 
     // External kernel verification (never trust child self-reporting!).
-    let confinement = verify_peer_confinement(pid as u32)
-        .map_err(|e| MacSandboxError::ExternalCheck(e.to_string()))?;
+    let confinement = match verify_peer_confinement(pid as u32) {
+        Ok(c) => c,
+        Err(e) => {
+            reap_mac_child(pid);
+            return Err(MacSandboxError::ExternalCheck(e.to_string()));
+        }
+    };
 
     Ok(LockedChildMac {
         pid: pid as u32,
@@ -164,15 +241,23 @@ pub fn lock_headless_and_exec(
     real_home: &str,
     engine_args: &[String],
 ) -> Result<std::convert::Infallible, MacSandboxError> {
-    let bin_dir = engine_bin
+    // macOS Seatbelt matches canonical paths (`/private/var/...`, resolved symlinks).
+    let engine_canon = engine_bin
+        .canonicalize()
+        .unwrap_or_else(|_| engine_bin.to_path_buf());
+    let bin_dir = engine_canon
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/".to_string());
-    let engine_str = engine_bin.to_string_lossy().into_owned();
+    let engine_str = engine_canon.to_string_lossy().into_owned();
+    let home_canon = Path::new(real_home)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| real_home.to_string());
 
     let prof_c = CString::new(STRICT_HEADLESS_SB).expect("profile cstr");
     let k_home = CString::new("HOME_DIR").unwrap();
-    let v_home = CString::new(real_home).expect("home");
+    let v_home = CString::new(home_canon.as_str()).expect("home");
     let k_dir = CString::new("BIN_DIR").unwrap();
     let v_dir = CString::new(bin_dir).expect("bin_dir");
     let k_bin = CString::new("CHILD_BIN").unwrap();
@@ -188,6 +273,21 @@ pub fn lock_headless_and_exec(
         std::ptr::null(),
     ];
 
+    // Redirect stdin/stdout/stderr to /dev/null and close every FD > 3 BEFORE installing
+    // Seatbelt so /dev/fd enumeration can see and close every inherited descriptor without cap.
+    let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if devnull >= 0 {
+        unsafe {
+            libc::dup2(devnull, 0);
+            libc::dup2(devnull, 1);
+            libc::dup2(devnull, 2);
+            if devnull > 3 {
+                libc::close(devnull);
+            }
+        }
+    }
+    close_fds_from(4, None);
+
     let mut err_buf: *mut c_char = std::ptr::null_mut();
     let rc =
         unsafe { sandbox_init_with_parameters(prof_c.as_ptr(), 0, params.as_ptr(), &mut err_buf) };
@@ -202,22 +302,6 @@ pub fn lock_headless_and_exec(
             s
         };
         return Err(MacSandboxError::SandboxInit(msg));
-    }
-
-    // Redirect stdin/stdout/stderr to /dev/null and close any FDs > 3.
-    let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
-    if devnull >= 0 {
-        unsafe {
-            libc::dup2(devnull, 0);
-            libc::dup2(devnull, 1);
-            libc::dup2(devnull, 2);
-            if devnull > 3 {
-                libc::close(devnull);
-            }
-        }
-    }
-    for fd in 4..256 {
-        unsafe { libc::close(fd) };
     }
 
     // Run 4 fail-closed probes inside the locked process BEFORE entering closed code.

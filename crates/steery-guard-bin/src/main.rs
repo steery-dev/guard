@@ -43,13 +43,19 @@ use steery_guard_ipc::{
     NetBlobFetch, NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
 };
 use steery_guard_sandbox::linux::{
-    AT_EMPTY_PATH, ENGINE_BIN_FD, ENOSYS_U32, EPERM_U32, LANDLOCK_ACCESS_FS_IOCTL_DEV,
-    LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_NET_BIND_TCP,
-    LANDLOCK_ACCESS_NET_CONNECT_TCP, LandlockPathBeneathAttr, LinuxArch, SECCOMP_RET_ALLOW,
-    SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SeccompData, build_seccomp_allowlist_bpf,
+    AT_EMPTY_PATH, CLONE_CHILD_CLEARTID, CLONE_DETACHED, CLONE_FILES, CLONE_FS,
+    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD,
+    CLONE_THREAD_REQUIRED_FLAGS, CLONE_VM, ENGINE_BIN_FD, ENOSYS_U32, EPERM_U32, IPC_FD,
+    LANDLOCK_ACCESS_FS_IOCTL_DEV, LANDLOCK_ACCESS_FS_REFER, LANDLOCK_ACCESS_FS_TRUNCATE,
+    LANDLOCK_ACCESS_NET_BIND_TCP, LANDLOCK_ACCESS_NET_CONNECT_TCP, LandlockPathBeneathAttr,
+    LinuxArch, MSG_CMSG_CLOEXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
+    SeccompData, WRITE_OPEN_FLAG_BITS, WRITE_OPEN_FLAGS, build_seccomp_allowlist_bpf,
     eval_seccomp_bpf, generate_seccomp_allowlist_json, landlock_ruleset_attr_for_abi,
 };
-use steery_guard_sandbox::transport::{peer_pid, recv_envelope, send_envelope};
+use steery_guard_sandbox::transport::{
+    create_socketpair, make_readonly_mem_fd, peer_pid, recv_envelope, send_envelope,
+    verify_and_open_readonly_fd,
+};
 use uuid::Uuid;
 
 use crate::router::GuardRouter;
@@ -204,6 +210,9 @@ struct LiveAuditReport {
     ping_roundtrip_ok: bool,
     scm_rights_readonly_fd_ok: bool,
     scm_rights_write_denied: bool,
+    ro_fd_symlink_and_inode_rejected: bool,
+    scm_rights_surplus_fds_closed: bool,
+    high_fd_not_leaked_to_locked_child: bool,
     unauthorized_op_denied: bool,
     camelcase_secret_scrub_verified: bool,
     linux_bpf_vm_verified: bool,
@@ -351,21 +360,107 @@ fn verify_linux_bpf_and_landlock() -> (bool, bool, usize, usize) {
                 args: [0, 0, 0x80000, 0, 0, 0],
             },
         ) == Ok(SECCOMP_RET_ALLOW);
-        for write_flag in [0x1u64, 0x2, 0x40, 0x200, 0x40_0000] {
+        bpf_ok &= WRITE_OPEN_FLAG_BITS
+            .iter()
+            .copied()
+            .fold(0u32, |a, b| a | b)
+            == WRITE_OPEN_FLAGS;
+        for &write_flag in WRITE_OPEN_FLAG_BITS {
             bpf_ok &= eval_seccomp_bpf(
                 &prog,
                 &SeccompData {
                     nr: arch.nr_openat(),
                     arch: good,
-                    args: [0, 0, write_flag, 0, 0, 0],
+                    args: [0, 0, u64::from(write_flag), 0, 0, 0],
                 },
             ) == Ok(SECCOMP_RET_ERRNO | EPERM_U32);
         }
-        let blocked: &[u32] = match arch {
-            LinuxArch::X86_64 => &[41, 42, 49, 59, 101, 425],
-            LinuxArch::Aarch64 => &[198, 203, 200, 221, 117, 425],
-        };
-        for &nr in blocked {
+
+        // Verify conditional `clone` rule: strictly thread creation (glibc/musl pthread_create),
+        // blocking fork(SIGCHLD), vfork, CLONE_THREAD alone, namespaces, ptrace, and high-bit smuggling.
+        let glibc_thread_flags = CLONE_VM
+            | CLONE_FS
+            | CLONE_FILES
+            | CLONE_SIGHAND
+            | CLONE_THREAD
+            | CLONE_SYSVSEM
+            | CLONE_SETTLS
+            | CLONE_PARENT_SETTID
+            | CLONE_CHILD_CLEARTID;
+        let musl_thread_flags = glibc_thread_flags | CLONE_DETACHED;
+        for good_clone in [
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS),
+            u64::from(glibc_thread_flags),
+            u64::from(musl_thread_flags),
+        ] {
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr: arch.nr_clone(),
+                    arch: good,
+                    args: [good_clone, 0, 0, 0, 0, 0],
+                },
+            ) == Ok(SECCOMP_RET_ALLOW);
+        }
+        for bad_clone in [
+            0u64,                                                 // bare clone(0)
+            17u64,                                                // fork() SIGCHLD
+            u64::from(CLONE_VM | 0x4000 | 17),                    // vfork()
+            u64::from(CLONE_THREAD),                              // missing CLONE_VM|CLONE_SIGHAND
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS | 0x0000_2000), // CLONE_PTRACE
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS | 0x0002_0000), // CLONE_NEWNS
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS | 0x0800_0000), // CLONE_NEWIPC
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS | 0x1000_0000), // CLONE_NEWUSER
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS | 0x2000_0000), // CLONE_NEWPID
+            u64::from(CLONE_THREAD_REQUIRED_FLAGS | 0x4000_0000), // CLONE_NEWNET
+            (1u64 << 32) | u64::from(glibc_thread_flags),         // high-32-bit smuggling
+        ] {
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr: arch.nr_clone(),
+                    arch: good,
+                    args: [bad_clone, 0, 0, 0, 0, 0],
+                },
+            ) == Ok(SECCOMP_RET_ERRNO | EPERM_U32);
+        }
+
+        // Verify conditional `recvmsg` rule: strictly IPC_FD (3) with 0 or MSG_CMSG_CLOEXEC.
+        for good_flags in [0u64, u64::from(MSG_CMSG_CLOEXEC)] {
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr: arch.nr_recvmsg(),
+                    arch: good,
+                    args: [u64::from(IPC_FD), 0, good_flags, 0, 0, 0],
+                },
+            ) == Ok(SECCOMP_RET_ALLOW);
+        }
+        for bad_recvmsg in [
+            [0u64, 0, 0, 0, 0, 0],
+            [4u64, 0, 0, 0, 0, 0],
+            [(1u64 << 32) | u64::from(IPC_FD), 0, 0, 0, 0, 0],
+            [u64::from(IPC_FD), 0, 1, 0, 0, 0], // MSG_OOB
+            [u64::from(IPC_FD), 0, 2, 0, 0, 0], // MSG_PEEK
+            [u64::from(IPC_FD), 0, 1u64 << 32, 0, 0, 0],
+        ] {
+            bpf_ok &= eval_seccomp_bpf(
+                &prog,
+                &SeccompData {
+                    nr: arch.nr_recvmsg(),
+                    arch: good,
+                    args: bad_recvmsg,
+                },
+            ) == Ok(SECCOMP_RET_ERRNO | EPERM_U32);
+        }
+
+        // Neither clone nor recvmsg may ever sit in unconditional_allowlist_entries.
+        bpf_ok &= arch
+            .unconditional_allowlist_entries()
+            .iter()
+            .all(|&(nr, _)| nr != arch.nr_clone() && nr != arch.nr_recvmsg());
+
+        for &(nr, _) in arch.explicitly_blocked_examples() {
             bpf_ok &= eval_seccomp_bpf(
                 &prog,
                 &SeccompData {
@@ -449,14 +544,27 @@ fn main() {
             eprintln!("steery-guard lock failed: {e}");
             std::process::exit(78);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
-            eprintln!("--internal-lock-headless is macOS-only");
+            let rest = raw_args.get(3..).unwrap_or(&[]).to_vec();
+            let Err(e) = steery_guard_sandbox::linux::lock_and_exec_linux(
+                ENGINE_BIN_FD as i32,
+                true,
+                true,
+                &rest,
+            );
+            eprintln!("steery-guard linux lock failed: {e}");
+            std::process::exit(78);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            eprintln!("--internal-lock-headless is supported only on macOS and Linux");
             std::process::exit(2);
         }
     }
     if raw_args.get(1).map(String::as_str) == Some("--internal-engine-stub") {
-        run_locked_engine_stub();
+        let check_closed_fd = raw_args.get(2).and_then(|s| s.parse::<i32>().ok());
+        run_locked_engine_stub(check_closed_fd);
         return;
     }
 
@@ -1100,8 +1208,299 @@ fn run_update_self_verify(as_json: bool) {
     }
 }
 
+/// Proves `verify_and_open_readonly_fd` rejects symlinks and swapped inodes fail-closed,
+/// and `make_readonly_mem_fd` returns an immutable read-only FD with exact bytes.
+fn verify_ro_fd_symlink_and_inode_rejection() -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("steery-guard-audit-ro-{}", Uuid::now_v7()));
+    if std::fs::create_dir(&dir).is_err() {
+        return false;
+    }
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+    let res = (|| -> bool {
+        let real_path = dir.join("real");
+        let other_path = dir.join("other");
+        let link_path = dir.join("link");
+
+        let Ok(real_c) = CString::new(real_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let Ok(other_c) = CString::new(other_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let Ok(link_c) = CString::new(link_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+
+        let rw_raw = unsafe {
+            libc::open(
+                real_c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if rw_raw < 0 {
+            return false;
+        }
+        let rw_fd = unsafe { OwnedFd::from_raw_fd(rw_raw) };
+
+        let other_raw = unsafe {
+            libc::open(
+                other_c.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if other_raw < 0 {
+            return false;
+        }
+        let _other_fd = unsafe { OwnedFd::from_raw_fd(other_raw) };
+
+        if symlink(&other_path, &link_path).is_err() {
+            return false;
+        }
+
+        // 1. Symlink target must be rejected fail-closed (O_NOFOLLOW).
+        let symlink_rejected = verify_and_open_readonly_fd(rw_fd.as_raw_fd(), &link_c).is_err();
+        // 2. Different regular file (inode swap) must be rejected fail-closed.
+        let inode_mismatch_rejected =
+            verify_and_open_readonly_fd(rw_fd.as_raw_fd(), &other_c).is_err();
+        // 3. Matching regular file must succeed.
+        let matching_ok = verify_and_open_readonly_fd(rw_fd.as_raw_fd(), &real_c).is_ok();
+
+        // 4. End-to-end make_readonly_mem_fd returns exact bytes and denies write.
+        let mem_ok = match make_readonly_mem_fd(b"steery-guard-ro-verify") {
+            Ok(ro) => {
+                let mut f = std::fs::File::from(ro);
+                let mut s = String::new();
+                f.read_to_string(&mut s).is_ok()
+                    && s == "steery-guard-ro-verify"
+                    && f.write_all(b"x").is_err()
+            }
+            Err(_) => false,
+        };
+
+        symlink_rejected && inode_mismatch_rejected && matching_ok && mem_ok
+    })();
+
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+fn count_open_fds() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    let dir_path = "/dev/fd";
+    #[cfg(target_os = "linux")]
+    let dir_path = "/proc/self/fd";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return None;
+
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(dir_path).ok()?.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .is_some()
+        {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn send_chunk_with_fds(sock: std::os::fd::RawFd, chunk: &[u8], fds: &[std::os::fd::RawFd]) -> bool {
+    let mut iov = libc::iovec {
+        iov_base: chunk.as_ptr() as *mut libc::c_void,
+        iov_len: chunk.len(),
+    };
+    let payload_len = std::mem::size_of_val(fds);
+    let cmsg_space = unsafe { libc::CMSG_SPACE(payload_len as u32) } as usize;
+    let mut ctrl = vec![0u8; cmsg_space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return false;
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            payload_len,
+        );
+    }
+    unsafe { libc::sendmsg(sock, &msg, 0) == chunk.len() as isize }
+}
+
+/// Proves `recv_envelope` drains all `SCM_RIGHTS` cmsgs across multi-FD bursts and split header
+/// reads, closing every surplus FD so open FD count never grows.
+fn verify_scm_rights_surplus_fds_closed() -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let Ok((sender, receiver)) = create_socketpair() else {
+        return false;
+    };
+    let open_null = || -> Option<OwnedFd> {
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            None
+        } else {
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    };
+    let (Some(f1), Some(f2), Some(f3)) = (open_null(), open_null(), open_null()) else {
+        return false;
+    };
+
+    let env = IpcEnvelope {
+        v: PROTOCOL_VERSION,
+        id: 99,
+        kind: FrameKind::Req,
+        deadline_ms: None,
+        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 7 })),
+    };
+    let Ok(wire) = steery_guard_ipc::encode_frame(&env) else {
+        return false;
+    };
+    if wire.len() <= 4 {
+        return false;
+    }
+
+    let Some(fds_before) = count_open_fds() else {
+        return false;
+    };
+
+    // Case A: 3 FDs packed into a single SCM_RIGHTS cmsg on the 4-byte header.
+    if !send_chunk_with_fds(
+        sender.as_raw_fd(),
+        &wire[..4],
+        &[f1.as_raw_fd(), f2.as_raw_fd(), f3.as_raw_fd()],
+    ) {
+        return false;
+    }
+    let body_written = unsafe {
+        libc::write(
+            sender.as_raw_fd(),
+            wire[4..].as_ptr().cast(),
+            wire.len() - 4,
+        )
+    };
+    if body_written != (wire.len() - 4) as isize {
+        return false;
+    }
+    let Ok((got_env_a, got_fd_a)) = recv_envelope(receiver.as_raw_fd()) else {
+        return false;
+    };
+    let cloexec_a = got_fd_a
+        .as_ref()
+        .map(|fd| {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            flags >= 0 && (flags & libc::FD_CLOEXEC) != 0
+        })
+        .unwrap_or(false);
+    drop(got_fd_a);
+    let Some(fds_after_a) = count_open_fds() else {
+        return false;
+    };
+
+    // Case B: Split header (1 byte + FD1, then 3 bytes + FD2) across two recvmsg iterations.
+    if !send_chunk_with_fds(sender.as_raw_fd(), &wire[..1], &[f1.as_raw_fd()]) {
+        return false;
+    }
+    if !send_chunk_with_fds(sender.as_raw_fd(), &wire[1..4], &[f2.as_raw_fd()]) {
+        return false;
+    }
+    let body_written_b = unsafe {
+        libc::write(
+            sender.as_raw_fd(),
+            wire[4..].as_ptr().cast(),
+            wire.len() - 4,
+        )
+    };
+    if body_written_b != (wire.len() - 4) as isize {
+        return false;
+    }
+    let Ok((got_env_b, got_fd_b)) = recv_envelope(receiver.as_raw_fd()) else {
+        return false;
+    };
+    let has_fd_b = got_fd_b.is_some();
+    drop(got_fd_b);
+    let Some(fds_after_b) = count_open_fds() else {
+        return false;
+    };
+
+    got_env_a.id == 99
+        && cloexec_a
+        && fds_after_a == fds_before
+        && got_env_b.id == 99
+        && has_fd_b
+        && fds_after_b == fds_before
+}
+
+/// Opens a non-CLOEXEC canary FD >= 300 in Guard to prove launcher FD cleanup does not cap at 255.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_high_non_cloexec_canary_fd() -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur < 512 {
+        let target = if rl.rlim_max == libc::RLIM_INFINITY {
+            512
+        } else {
+            512.min(rl.rlim_max)
+        };
+        if target >= 320 {
+            rl.rlim_cur = target;
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+        }
+    }
+
+    let raw = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if raw < 0 {
+        return None;
+    }
+    let high = unsafe { libc::fcntl(raw, libc::F_DUPFD, 300) };
+    unsafe { libc::close(raw) };
+    if high < 300 {
+        if high >= 0 {
+            unsafe { libc::close(high) };
+        }
+        return None;
+    }
+    // Confirm FD_CLOEXEC is genuinely clear so leakage would happen without full FD cleanup.
+    let flags = unsafe { libc::fcntl(high, libc::F_GETFD) };
+    if flags < 0 || (flags & libc::FD_CLOEXEC) != 0 {
+        unsafe { libc::close(high) };
+        return None;
+    }
+    Some(unsafe { OwnedFd::from_raw_fd(high) })
+}
+
 /// Minimal locked-engine stub running INSIDE the kernel Locked Box on FD 3.
-fn run_locked_engine_stub() {
+fn run_locked_engine_stub(check_closed_fd: Option<i32>) {
+    let high_fd_closed = match check_closed_fd {
+        Some(cfd) if cfd >= 256 => {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::fstat(cfd, &mut st) };
+            rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        }
+        _ => false,
+    };
+
     let ping = IpcEnvelope {
         v: PROTOCOL_VERSION,
         id: 10,
@@ -1153,7 +1552,10 @@ fn run_locked_engine_stub() {
         EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::PolicyDenied
     );
 
-    let mask = (u64::from(ro_ok)) | (u64::from(write_denied) << 1) | (u64::from(denied_ok) << 2);
+    let mask = (u64::from(ro_ok))
+        | (u64::from(write_denied) << 1)
+        | (u64::from(denied_ok) << 2)
+        | (u64::from(high_fd_closed) << 3);
     let summary = IpcEnvelope {
         v: PROTOCOL_VERSION,
         id: 13,
@@ -1162,6 +1564,53 @@ fn run_locked_engine_stub() {
         payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: mask })),
     };
     send_envelope(3, &summary, None).expect("send summary");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_live_audit_ipc(
+    fd: std::os::fd::RawFd,
+    self_exe: &std::path::Path,
+) -> Result<(bool, bool, bool, bool, bool), String> {
+    let mut router = GuardRouter::new(
+        GuardMode::StrictByok,
+        "http://127.0.0.1:0/mcp".into(),
+        self_exe.to_string_lossy().into_owned(),
+    );
+    let mut ping_ok = false;
+    let mut mask = 0u64;
+
+    for _ in 0..4 {
+        let (req, _) = recv_envelope(fd).map_err(|e| format!("recv from locked child: {e}"))?;
+        if req.id == 13
+            && let EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce })) = req.payload
+        {
+            mask = nonce;
+            break;
+        }
+        if req.id == 10 {
+            ping_ok = true;
+        }
+        let (res, attach_fd) = router.handle(TargetRole::RustEngine, req, now_unix());
+        send_envelope(fd, &res, attach_fd.as_ref().map(|f| f.as_raw_fd()))
+            .map_err(|e| format!("send to locked child: {e}"))?;
+    }
+
+    let ro_ok = (mask & 1) != 0;
+    let write_denied = (mask & 2) != 0;
+    let unauth_denied = (mask & 4) != 0;
+    let high_fd_closed = (mask & 8) != 0;
+    Ok((ping_ok, ro_ok, write_denied, unauth_denied, high_fd_closed))
+}
+
+fn emit_live_audit_report(report: &LiveAuditReport, as_json: bool) {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(report).unwrap());
+    } else {
+        println!("{report:?}");
+    }
+    if report.verdict != "VERIFIED" {
+        std::process::exit(1);
+    }
 }
 
 fn run_audit(live: bool, as_json: bool) {
@@ -1181,52 +1630,73 @@ fn run_audit(live: bool, as_json: bool) {
         return;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let ro_fd_rejected_ok = verify_ro_fd_symlink_and_inode_rejection();
+        let surplus_fds_closed_ok = verify_scm_rights_surplus_fds_closed();
+        let canary_high_fd = open_high_non_cloexec_canary_fd();
+        let canary_arg = canary_high_fd
+            .as_ref()
+            .map(|f| f.as_raw_fd().to_string())
+            .unwrap_or_default();
+        let stub_args: Vec<&str> = if canary_arg.is_empty() {
+            vec!["--internal-engine-stub"]
+        } else {
+            vec!["--internal-engine-stub", canary_arg.as_str()]
+        };
+
         let self_exe = std::env::current_exe().expect("current_exe");
-        let child = steery_guard_sandbox::macos::spawn_locked_headless(
-            &self_exe,
-            &self_exe,
-            &["--internal-engine-stub"],
-        )
-        .expect("spawn_locked_headless");
+        #[cfg(target_os = "macos")]
+        let spawn_res =
+            steery_guard_sandbox::macos::spawn_locked_headless(&self_exe, &self_exe, &stub_args)
+                .map_err(|e| e.to_string());
+        #[cfg(target_os = "linux")]
+        let spawn_res =
+            steery_guard_sandbox::linux::spawn_locked_headless(&self_exe, &self_exe, &stub_args);
+        drop(canary_high_fd);
 
-        let mut router = GuardRouter::new(
-            GuardMode::StrictByok,
-            "http://127.0.0.1:0/mcp".into(),
-            self_exe.to_string_lossy().into_owned(),
-        );
-        let fd = child.ipc_fd.as_raw_fd();
-        let mut ping_ok = false;
-        let mut mask = 0u64;
+        let (external_ok, detail, ping_ok, ro_ok, write_denied, unauth_denied, high_fd_closed) =
+            match spawn_res {
+                Ok(child) => {
+                    let fd = child.ipc_fd.as_raw_fd();
+                    let ipc_res = run_live_audit_ipc(fd, &self_exe);
+                    let external_ok = child.confinement.network_blocked_by_kernel;
+                    let mut detail = child.confinement.detail.clone();
+                    let _status = child.wait();
+                    match ipc_res {
+                        Ok((ping_ok, ro_ok, write_denied, unauth_denied, high_fd_closed)) => (
+                            external_ok,
+                            detail,
+                            ping_ok,
+                            ro_ok,
+                            write_denied,
+                            unauth_denied,
+                            high_fd_closed,
+                        ),
+                        Err(err) => {
+                            detail = format!("{detail}; ipc error: {err}");
+                            (external_ok, detail, false, false, false, false, false)
+                        }
+                    }
+                }
+                Err(err) => (
+                    false,
+                    format!("live kernel confinement unavailable or failed: {err}"),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+            };
 
-        for _ in 0..4 {
-            let (req, _) = recv_envelope(fd).expect("recv from locked child");
-            if req.id == 13
-                && let EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce })) =
-                    req.payload
-            {
-                mask = nonce;
-                break;
-            }
-            if req.id == 10 {
-                ping_ok = true;
-            }
-            let (res, attach_fd) = router.handle(TargetRole::RustEngine, req, now_unix());
-            send_envelope(fd, &res, attach_fd.as_ref().map(|f| f.as_raw_fd()))
-                .expect("send to locked child");
-        }
-        let external_ok = child.confinement.network_blocked_by_kernel;
-        let detail = child.confinement.detail.clone();
-        let _status = child.wait();
-
-        let ro_ok = (mask & 1) != 0;
-        let write_denied = (mask & 2) != 0;
-        let unauth_denied = (mask & 4) != 0;
         let all_ok = external_ok
             && ping_ok
             && ro_ok
             && write_denied
+            && ro_fd_rejected_ok
+            && surplus_fds_closed_ok
+            && high_fd_closed
             && unauth_denied
             && scrub_ok
             && bpf_ok
@@ -1234,12 +1704,15 @@ fn run_audit(live: bool, as_json: bool) {
             && ffi_ok;
 
         let report = LiveAuditReport {
-            platform: "macos",
+            platform: std::env::consts::OS,
             external_kernel_confinement: external_ok,
             confinement_detail: detail,
             ping_roundtrip_ok: ping_ok,
             scm_rights_readonly_fd_ok: ro_ok,
             scm_rights_write_denied: write_denied,
+            ro_fd_symlink_and_inode_rejected: ro_fd_rejected_ok,
+            scm_rights_surplus_fds_closed: surplus_fds_closed_ok,
+            high_fd_not_leaked_to_locked_child: high_fd_closed,
             unauthorized_op_denied: unauth_denied,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
@@ -1249,25 +1722,20 @@ fn run_audit(live: bool, as_json: bool) {
             linux_aarch64_bpf_insns: arm_insns,
             verdict: if all_ok { "VERIFIED" } else { "FAILED" },
         };
-        if as_json {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        } else {
-            println!("{report:?}");
-        }
-        if !all_ok {
-            std::process::exit(1);
-        }
+        emit_live_audit_report(&report, as_json);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let all_ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok;
         let report = LiveAuditReport {
             platform: std::env::consts::OS,
             external_kernel_confinement: false,
-            confinement_detail: "live stub audit runs on macOS/Linux host".into(),
+            confinement_detail: "live kernel confinement audit unsupported on this platform".into(),
             ping_roundtrip_ok: false,
             scm_rights_readonly_fd_ok: false,
             scm_rights_write_denied: false,
+            ro_fd_symlink_and_inode_rejected: false,
+            scm_rights_surplus_fds_closed: false,
+            high_fd_not_leaked_to_locked_child: false,
             unauthorized_op_denied: false,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
@@ -1275,12 +1743,9 @@ fn run_audit(live: bool, as_json: bool) {
             ffi_bridge_verified: ffi_ok,
             linux_x86_64_bpf_insns: x86_insns,
             linux_aarch64_bpf_insns: arm_insns,
-            verdict: if all_ok { "STATIC_VERIFIED" } else { "FAILED" },
+            verdict: "FAILED",
         };
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        if !all_ok {
-            std::process::exit(1);
-        }
+        emit_live_audit_report(&report, as_json);
     }
 }
 

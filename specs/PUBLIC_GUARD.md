@@ -381,9 +381,13 @@ Executed inside a fresh single-threaded public stub (`steery-linux-stub`) spawne
 4. **Layer 3 — Strict Allowlist `seccomp-bpf`**:
    - **Wrong architecture check**: `SECCOMP_RET_KILL_PROCESS` if `seccomp_data.arch != NATIVE_AUDIT_ARCH` (closes x32/compat-32 bypass!).
    - **Graceful glibc fallbacks**: Return **`ENOSYS`** (not `EPERM`!) for `clone3` and `openat2` so glibc cleanly falls back to allowed `clone(CLONE_THREAD)` / read-only `openat`.
-   - **Required thread/signal syscalls**: `read`, `write`, `epoll_*`, `futex`, `mmap`/`mprotect`/`munmap`, `brk`, `clock_gettime`, `getrandom`, `clone` (`CLONE_THREAD` only), `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `set_robust_list`, `rseq`, `sched_getaffinity`, `tgkill`, `exit`/`exit_group`, read-only `openat`/`fstat`/`close`.
-   - **One-shot `execveat`**: Allowed **ONLY** when `arg0 == 5 (ENGINE_BIN_FD) && arg4 == AT_EMPTY_PATH`. Because FD 5 has **`O_CLOEXEC`**, the kernel atomically closes FD 5 during `execveat`, making any second `execveat` permanently impossible while preserving full native ELF debugging (`gdb`, `perf`, symbolized backtraces)!
-   - **Blocked (`EPERM` / `KILL`)**: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept*`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `execve`, `fork`, `vfork`, `ptrace`, `process_vm_*`, `io_uring_setup`, `bpf`, `mount`, `shmget`, `shmat`, `memfd_create`, write-flagged `openat`.
+   - **Required thread/signal syscalls**: `read`, `write`, `epoll_*`, `futex`, `mmap`/`mprotect`/`munmap`, `brk`, `clock_gettime`, `getrandom`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `set_robust_list`, `rseq`, `sched_getaffinity`, `tgkill`, `exit`/`exit_group`, `fstat`, `close`.
+   - **Conditional argument-filtered syscalls**:
+     - `clone`: Allowed **ONLY** with `arg0_hi == 0`, required thread bits `CLONE_VM | CLONE_SIGHAND | CLONE_THREAD`, and zero disallowed bits (`!CLONE_THREAD_ALLOWED_FLAGS`), blocking `fork(SIGCHLD)`, `vfork`, `CLONE_PTRACE`, and all `CLONE_NEW*` namespace flags.
+     - `recvmsg`: Allowed **ONLY** on `arg0 == 3 (IPC_FD)` (`arg0_hi == 0`) with `arg2` in `0 | MSG_CMSG_CLOEXEC` for receiving `SCM_RIGHTS` read-only FDs from Public Guard; rejected with `EPERM` on every other FD or flag.
+     - `openat`: Allowed **ONLY** without `O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | __O_TMPFILE`.
+     - One-shot `execveat`: Allowed **ONLY** when `arg0 == 5 (ENGINE_BIN_FD) && arg4 == AT_EMPTY_PATH`. Because FD 5 has **`O_CLOEXEC`**, the kernel atomically closes FD 5 during `execveat`, making any second `execveat` permanently impossible while preserving full native ELF debugging (`gdb`, `perf`, symbolized backtraces)!
+   - **Blocked (`EPERM` / `KILL`)**: `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept*`, `sendto`, `recvfrom`, `sendmsg`, non-IPC `recvmsg`, `execve`, `fork`, `vfork`, non-thread `clone`, `ptrace`, `process_vm_*`, `io_uring_setup`, `bpf`, `mount`, `shmget`, `shmat`, `memfd_create`, write-flagged `openat`.
 5. **Self-Test & External Verification**: Stub runs local confinement probes, sends `sys.launcher_ready`, and invokes `execveat(5, "", ..., AT_EMPTY_PATH)`. Guard externally verifies `/proc/<pid>/status` (`Seccomp: 2`) and `/proc/<pid>/ns/net` before serving any IPC op.
 
 ### 6.3 Honest Mac App Store & iPhone (`iOS`) Boundaries (Outside v1 Proof)

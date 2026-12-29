@@ -87,7 +87,6 @@ public final class GuardDaemonHost {
     public let pasteHotkey: GuardPasteHotkeyController
     public let features: GuardMacFeatureRouter
 
-    private static let bindUmaskLock = NSLock()
     private var listenFD: Int32 = -1
     private var uiMonitorSource: DispatchSourceProcess?
 
@@ -125,7 +124,8 @@ public final class GuardDaemonHost {
     }
 
     /// Binds `~/.config/steery/run/guard.sock` inside a verified owner-only `0700` directory
-    /// with atomic `umask(0o177)` socket creation so the socket inode is `0600` from the instant of `bind()`.
+    /// via a staged sibling path (`chmod 0600` -> `listen` -> atomic `rename`) so the published
+    /// socket inode is `0600` from creation without mutating process-global `umask`.
     public func bindSocket() throws -> Int32 {
         let dir = (socketPath as NSString).deletingLastPathComponent
         let expectedUID = Darwin.geteuid()
@@ -177,9 +177,10 @@ public final class GuardDaemonHost {
         }
         _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
 
+        let tempPath = "\(dir)/.g\(String(format: "%08x", UInt32.random(in: 0...UInt32.max)))"
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8)
+        let pathBytes = Array(tempPath.utf8)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
         guard pathBytes.count <= maxLen else {
             Darwin.close(fd)
@@ -192,38 +193,64 @@ public final class GuardDaemonHost {
             }
         }
 
-        Self.bindUmaskLock.lock()
-        let prevUmask = Darwin.umask(0o177)
         let bindRC = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        let bindErr = errno
-        _ = Darwin.umask(prevUmask)
-        Self.bindUmaskLock.unlock()
-
         if bindRC != 0 {
+            let bindErr = errno
             Darwin.close(fd)
-            throw GuardTransportError.posix(bindErr, "bind guard.sock failed")
+            throw GuardTransportError.posix(bindErr, "bind staged guard.sock failed")
+        }
+
+        if tempPath.withCString({ Darwin.chmod($0, 0o600) }) != 0 {
+            let err = errno
+            Darwin.close(fd)
+            _ = tempPath.withCString { Darwin.unlink($0) }
+            throw GuardTransportError.posix(err, "chmod 0600 staged guard.sock failed")
+        }
+
+        var stagedStat = stat()
+        guard tempPath.withCString({ Darwin.lstat($0, &stagedStat) }) == 0,
+              (stagedStat.st_mode & S_IFMT) == S_IFSOCK,
+              stagedStat.st_uid == expectedUID,
+              (stagedStat.st_mode & 0o777) == 0o600 else {
+            Darwin.close(fd)
+            _ = tempPath.withCString { Darwin.unlink($0) }
+            throw GuardTransportError.invalidEnvelope("staged guard.sock failed 0600 owner verification")
+        }
+
+        if Darwin.listen(fd, 8) != 0 {
+            let err = errno
+            Darwin.close(fd)
+            _ = tempPath.withCString { Darwin.unlink($0) }
+            throw GuardTransportError.posix(err, "listen guard.sock failed")
+        }
+
+        let renameRC = tempPath.withCString { src in
+            socketPath.withCString { dst in
+                Darwin.rename(src, dst)
+            }
+        }
+        if renameRC != 0 {
+            let err = errno
+            Darwin.close(fd)
+            _ = tempPath.withCString { Darwin.unlink($0) }
+            throw GuardTransportError.posix(err, "atomic rename guard.sock failed")
         }
 
         var sockStat = stat()
         guard socketPath.withCString({ Darwin.lstat($0, &sockStat) }) == 0,
               (sockStat.st_mode & S_IFMT) == S_IFSOCK,
               sockStat.st_uid == expectedUID,
-              (sockStat.st_mode & 0o777) == 0o600 else {
+              (sockStat.st_mode & 0o777) == 0o600,
+              sockStat.st_ino == stagedStat.st_ino else {
             Darwin.close(fd)
             _ = socketPath.withCString { Darwin.unlink($0) }
             throw GuardTransportError.invalidEnvelope("bound guard.sock failed 0600 owner verification")
         }
 
-        if Darwin.listen(fd, 8) != 0 {
-            let err = errno
-            Darwin.close(fd)
-            _ = socketPath.withCString { Darwin.unlink($0) }
-            throw GuardTransportError.posix(err, "listen guard.sock failed")
-        }
         self.listenFD = fd
         return fd
     }

@@ -126,12 +126,44 @@ if [ -f "$AIRLOCK_SWIFT" ]; then
   fi
 fi
 
-# 2d2. GuardDaemonHost enforces atomic umask(0o177) socket bind + LOCAL_PEERCRED UID, and GuardIpcTransport uses O_NOFOLLOW
+# 2d2. GuardDaemonHost and Rust steery-guard-bin::run_serve enforce staged atomic 0600 bind (no process-global umask),
+#      S_IFSOCK/0700 checks, peer UID verification, fail-closed verify_peer_confinement, concurrent peer handling
+#      with read/write timeouts, frameInfo validation, and prior navigation continuation cancellation;
+#      GuardIpcTransport uses O_NOFOLLOW + st_ino.
 DAEMON_HOST_SWIFT="$SWIFT_PKG/Sources/SteeryGuardHost/GuardDaemonHost.swift"
 if [ -f "$DAEMON_HOST_SWIFT" ]; then
-  if ! grep -Fq "umask(0o177)" "$DAEMON_HOST_SWIFT" || ! grep -Fq "peerEffectiveUID" "$DAEMON_HOST_SWIFT"; then
+  if grep -Fq "umask(" "$DAEMON_HOST_SWIFT" \
+    || ! grep -Fq "Darwin.rename" "$DAEMON_HOST_SWIFT" \
+    || ! grep -Fq "S_IFSOCK" "$DAEMON_HOST_SWIFT" \
+    || ! grep -Fq "peerEffectiveUID" "$DAEMON_HOST_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("GuardDaemonHost missing umask(0o177) atomic bind or peerEffectiveUID check")
+    STATIC_NOTES+=("GuardDaemonHost must avoid process-global umask() and enforce staged atomic rename, S_IFSOCK, and peerEffectiveUID")
+  fi
+fi
+GUARD_BIN_MAIN="$ROOT/crates/steery-guard-bin/src/main.rs"
+if [ -f "$GUARD_BIN_MAIN" ]; then
+  if ! grep -Fq "bind_guard_socket_atomic" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "S_IFSOCK" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "validate_peer_uid" "$GUARD_BIN_MAIN" \
+    || grep -E 'let _ =.*verify_peer_confinement' "$GUARD_BIN_MAIN" >/dev/null \
+    || ! grep -Fq "network_blocked_by_kernel" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "set_read_timeout" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "set_write_timeout" "$GUARD_BIN_MAIN"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, fail-closed verify_peer_confinement, or peer IO timeouts")
+  fi
+fi
+if [ -f "$AIRLOCK_SWIFT" ]; then
+  if ! grep -Fq "frameInfo.isMainFrame" "$AIRLOCK_SWIFT" || ! grep -Fq "frameInfo.request.url" "$AIRLOCK_SWIFT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("LockdownWebAirlock userContentController missing frameInfo.isMainFrame or frameInfo.request.url validation")
+  fi
+fi
+SURFACE_SWIFT="$SWIFT_PKG/Sources/SteeryWebHost/UnifiedPictureTileSurface.swift"
+if [ -f "$SURFACE_SWIFT" ]; then
+  if ! grep -Fq "CancellationError()" "$SURFACE_SWIFT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("UnifiedPictureTileSurface missing prior navigation continuation cancellation on re-render")
   fi
 fi
 IPC_TRANSPORT_SWIFT="$SWIFT_PKG/Sources/SteeryGuardBridge/GuardIpcTransport.swift"

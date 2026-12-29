@@ -2401,33 +2401,274 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     }
 }
 
+#[cfg(target_os = "macos")]
+fn peer_uid(fd: std::os::fd::RawFd) -> std::io::Result<libc::uid_t> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(euid)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(fd: std::os::fd::RawFd) -> std::io::Result<libc::uid_t> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+fn validate_peer_uid(fd: std::os::fd::RawFd) -> Result<libc::uid_t, String> {
+    let uid = peer_uid(fd).map_err(|e| format!("peer UID lookup failed: {e}"))?;
+    let expected_uid = unsafe { libc::getuid() };
+    let expected_euid = unsafe { libc::geteuid() };
+    if uid != expected_uid || uid != expected_euid {
+        return Err(format!(
+            "peer UID {uid} does not match guard UID {expected_uid}/{expected_euid}"
+        ));
+    }
+    Ok(uid)
+}
+
+fn bind_guard_socket_atomic(socket_path: &std::path::Path) -> Result<UnixListener, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "guard socket path must have a parent directory".to_owned())?;
+    let expected_uid = unsafe { libc::geteuid() };
+
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if (meta.mode() & libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+                return Err(format!(
+                    "guard run directory {} is not a real directory",
+                    parent.display()
+                ));
+            }
+            if meta.uid() != expected_uid {
+                return Err(format!(
+                    "guard run directory {} is not owned by current user",
+                    parent.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("create guard run directory {}: {e}", parent.display()))?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "lstat guard run directory {}: {err}",
+                parent.display()
+            ));
+        }
+    }
+
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {}: {e}", parent.display()))?;
+    let dir_meta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("verify guard run directory {}: {e}", parent.display()))?;
+    if (dir_meta.mode() & libc::S_IFMT as u32) != libc::S_IFDIR as u32
+        || dir_meta.uid() != expected_uid
+        || (dir_meta.mode() & 0o077) != 0
+    {
+        return Err(format!(
+            "guard run directory {} failed 0700 owner verification",
+            parent.display()
+        ));
+    }
+
+    if let Ok(existing) = std::fs::symlink_metadata(socket_path) {
+        if (existing.mode() & libc::S_IFMT as u32) != libc::S_IFSOCK as u32
+            || existing.uid() != expected_uid
+        {
+            return Err(format!(
+                "refusing to unlink non-socket or foreign path at {}",
+                socket_path.display()
+            ));
+        }
+        std::fs::remove_file(socket_path)
+            .map_err(|e| format!("unlink stale guard socket {}: {e}", socket_path.display()))?;
+    }
+
+    // Bind and listen on a sibling staging path inside the verified 0700 directory, chmod 0600,
+    // then atomically rename into place so `socket_path` is 0600 from creation without mutating
+    // process-global umask.
+    let nonce = u32::from_be_bytes(
+        Uuid::now_v7().as_bytes()[12..16]
+            .try_into()
+            .unwrap_or([0; 4]),
+    );
+    let temp_path = parent.join(format!(".g{nonce:08x}"));
+    let listener = UnixListener::bind(&temp_path)
+        .map_err(|e| format!("bind staged guard socket {}: {e}", temp_path.display()))?;
+    if let Err(err) = (|| -> Result<(), String> {
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 staged guard socket: {e}"))?;
+        let tmp_meta = std::fs::symlink_metadata(&temp_path)
+            .map_err(|e| format!("lstat staged guard socket: {e}"))?;
+        if (tmp_meta.mode() & libc::S_IFMT as u32) != libc::S_IFSOCK as u32
+            || tmp_meta.uid() != expected_uid
+            || (tmp_meta.mode() & 0o777) != 0o600
+        {
+            return Err("staged guard socket failed 0600 owner verification".to_owned());
+        }
+        std::fs::rename(&temp_path, socket_path)
+            .map_err(|e| format!("atomic rename guard socket: {e}"))?;
+        let sock_meta = std::fs::symlink_metadata(socket_path)
+            .map_err(|e| format!("lstat bound guard socket: {e}"))?;
+        if (sock_meta.mode() & libc::S_IFMT as u32) != libc::S_IFSOCK as u32
+            || sock_meta.uid() != expected_uid
+            || (sock_meta.mode() & 0o777) != 0o600
+            || sock_meta.ino() != tmp_meta.ino()
+        {
+            let _ = std::fs::remove_file(socket_path);
+            return Err("bound guard socket failed 0600 owner/inode verification".to_owned());
+        }
+        Ok(())
+    })() {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    Ok(listener)
+}
+
+const MAX_CONCURRENT_PEERS: usize = 64;
+const PEER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct PeerSlotGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl PeerSlotGuard {
+    fn try_acquire(active: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        let mut cur = active.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_PEERS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(std::sync::Arc::clone(active))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for PeerSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn handle_peer_stream(
+    stream: std::os::unix::net::UnixStream,
+    router: &std::sync::Mutex<GuardRouter>,
+    io_timeout: std::time::Duration,
+) {
+    if let Err(err) = stream.set_read_timeout(Some(io_timeout)) {
+        eprintln!("steery-guard: rejecting peer without read timeout: {err}");
+        return;
+    }
+    if let Err(err) = stream.set_write_timeout(Some(io_timeout)) {
+        eprintln!("steery-guard: rejecting peer without write timeout: {err}");
+        return;
+    }
+    let fd = stream.as_raw_fd();
+    if let Err(err) = validate_peer_uid(fd) {
+        eprintln!("steery-guard: rejecting peer: {err}");
+        return;
+    }
+    let pid = match peer_pid(fd) {
+        Ok(pid) => pid,
+        Err(err) => {
+            eprintln!("steery-guard: rejecting peer without verified PID: {err}");
+            return;
+        }
+    };
+    match steery_guard_core::confinement::verify_peer_confinement(pid) {
+        Ok(report) if report.network_blocked_by_kernel => {}
+        Ok(report) => {
+            eprintln!(
+                "steery-guard: rejecting peer pid {pid} without kernel network confinement: {}",
+                report.detail
+            );
+            return;
+        }
+        Err(err) => {
+            eprintln!("steery-guard: rejecting unconfined peer pid {pid}: {err}");
+            return;
+        }
+    }
+    while let Ok((req, _)) = recv_envelope(fd) {
+        let (res, attach_fd) = {
+            let mut guard = router.lock().unwrap_or_else(|e| e.into_inner());
+            guard.handle(TargetRole::MacUi, req, now_unix())
+        };
+        if send_envelope(fd, &res, attach_fd.as_ref().map(|f| f.as_raw_fd())).is_err() {
+            break;
+        }
+    }
+}
+
 fn run_serve(socket_path: PathBuf, strict_byok: bool) {
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path).expect("bind guard socket");
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-        .expect("chmod 0600 guard socket");
+    let listener = bind_guard_socket_atomic(&socket_path).expect("bind hardened guard socket");
     let mode = if strict_byok {
         GuardMode::StrictByok
     } else {
         GuardMode::Default
     };
-    let mut router = GuardRouter::new(
+    let router = std::sync::Arc::new(std::sync::Mutex::new(GuardRouter::new(
         mode,
         "http://127.0.0.1:0/mcp".into(),
         std::env::current_exe()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
-    );
-    if let Ok((stream, _)) = listener.accept() {
-        let fd = stream.as_raw_fd();
-        let pid = peer_pid(fd).expect("verify LOCAL_PEERPID/SO_PEERCRED");
-        let _ = steery_guard_core::confinement::verify_peer_confinement(pid);
-        while let Ok((req, _)) = recv_envelope(fd) {
-            let (res, attach_fd) = router.handle(TargetRole::MacUi, req, now_unix());
-            if send_envelope(fd, &res, attach_fd.as_ref().map(|f| f.as_raw_fd())).is_err() {
-                break;
-            }
+    )));
+    let active_peers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    while let Ok((stream, _)) = listener.accept() {
+        let Some(slot) = PeerSlotGuard::try_acquire(&active_peers) else {
+            eprintln!(
+                "steery-guard: rejecting peer: concurrent peer limit ({MAX_CONCURRENT_PEERS}) reached"
+            );
+            continue;
+        };
+        let router = std::sync::Arc::clone(&router);
+        if let Err(err) = std::thread::Builder::new()
+            .name("steery-guard-peer".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle_peer_stream(stream, &router, PEER_IO_TIMEOUT);
+            })
+        {
+            eprintln!("steery-guard: failed to spawn peer thread: {err}");
         }
     }
 }

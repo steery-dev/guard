@@ -123,6 +123,12 @@ public final class UnifiedPictureTileSurface: NSObject {
                 cont.resume(throwing: error)
             }
         }
+        if let previous = offscreenViews.removeValue(forKey: validatedID) {
+            previous.webView.stopLoading()
+            if let prior = pendingNavigations.removeValue(forKey: ObjectIdentifier(previous.webView)) {
+                prior.resume(throwing: CancellationError())
+            }
+        }
         offscreenViews[validatedID] = (webView, scheme, delegate)
 
         try await loadAndWait(webView: webView, url: url)
@@ -252,8 +258,12 @@ public final class UnifiedPictureTileSurface: NSObject {
     }
 
     private func loadAndWait(webView: WKWebView, url: URL) async throws {
+        let key = ObjectIdentifier(webView)
+        if let prior = pendingNavigations.removeValue(forKey: key) {
+            prior.resume(throwing: CancellationError())
+        }
         try await withCheckedThrowingContinuation { cont in
-            pendingNavigations[ObjectIdentifier(webView)] = cont
+            pendingNavigations[key] = cont
             webView.load(URLRequest(url: url))
         }
     }

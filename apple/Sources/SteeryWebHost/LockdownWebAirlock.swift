@@ -161,17 +161,50 @@ public final class GuardBridgeMessageValidator: NSObject, WKScriptMessageHandler
         }
     }
 
+    /// Fail-closed frame origin check for `WKScriptMessage` deliveries: requires the main frame,
+    /// clean `steery-guard-web://<surfaceID>/...` authority, matching `expectedSurfaceID` (when set),
+    /// and a message `surface_id` matching the sender frame host.
+    public static func isAllowedMessageOrigin(
+        isMainFrame: Bool,
+        frameURL: URL?,
+        expectedSurfaceID: String?,
+        messageSurfaceID: String
+    ) -> Bool {
+        guard isMainFrame,
+              let url = frameURL,
+              let scheme = url.scheme?.lowercased(),
+              scheme == GuardWebSchemeHandler.scheme,
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              let rawHost = url.host,
+              let frameHost = try? LockdownWebAirlock.validateSurfaceID(rawHost) else {
+            return false
+        }
+        if let expectedSurfaceID, frameHost != expectedSurfaceID.lowercased() {
+            return false
+        }
+        return messageSurfaceID.lowercased() == frameHost
+    }
+
     public func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        if let parsed = try? Self.parseClosedMessage(message.body) {
-            if let expectedSurfaceID,
-               Self.surfaceID(of: parsed).lowercased() != expectedSurfaceID {
-                return
-            }
-            onEvent(parsed)
+        guard message.frameInfo.isMainFrame,
+              let parsed = try? Self.parseClosedMessage(message.body) else {
+            return
         }
+        let msgSurfaceID = Self.surfaceID(of: parsed)
+        guard Self.isAllowedMessageOrigin(
+            isMainFrame: message.frameInfo.isMainFrame,
+            frameURL: message.frameInfo.request.url,
+            expectedSurfaceID: expectedSurfaceID,
+            messageSurfaceID: msgSurfaceID
+        ) else {
+            return
+        }
+        onEvent(parsed)
     }
 }
 

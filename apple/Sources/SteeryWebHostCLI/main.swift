@@ -138,12 +138,33 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 badRejected = true
             }
+            let originEnforced = GuardBridgeMessageValidator.isAllowedMessageOrigin(
+                isMainFrame: true,
+                frameURL: URL(string: "steery-guard-web://verify-chart-1/index.html"),
+                expectedSurfaceID: "verify-chart-1",
+                messageSurfaceID: "verify-chart-1"
+            ) && !GuardBridgeMessageValidator.isAllowedMessageOrigin(
+                isMainFrame: false,
+                frameURL: URL(string: "steery-guard-web://verify-chart-1/index.html"),
+                expectedSurfaceID: "verify-chart-1",
+                messageSurfaceID: "verify-chart-1"
+            ) && !GuardBridgeMessageValidator.isAllowedMessageOrigin(
+                isMainFrame: true,
+                frameURL: URL(string: "https://evil.example/index.html"),
+                expectedSurfaceID: "verify-chart-1",
+                messageSurfaceID: "verify-chart-1"
+            ) && !GuardBridgeMessageValidator.isAllowedMessageOrigin(
+                isMainFrame: true,
+                frameURL: URL(string: "steery-guard-web://other-surface/index.html"),
+                expectedSurfaceID: "verify-chart-1",
+                messageSurfaceID: "verify-chart-1"
+            )
 
             let hits = airlock.blackhole.hitCount
             let rtcOK = rtcType == "undefined"
             let allOK = rtcOK && hits == 0 && pngMagic && writeDenied && hover.label == "Revenue Q4"
                 && hoverNonFiniteRejected && invalidSurfaceIDsRejected
-                && nonAirlockSchemesBlocked && standaloneWindowHasDelegates && badRejected
+                && nonAirlockSchemesBlocked && standaloneWindowHasDelegates && badRejected && originEnforced
 
             let report = WebHostSelfVerifyReport(
                 contentRulesCompiled: true,

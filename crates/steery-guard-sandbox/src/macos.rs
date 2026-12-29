@@ -164,15 +164,23 @@ pub fn lock_headless_and_exec(
     real_home: &str,
     engine_args: &[String],
 ) -> Result<std::convert::Infallible, MacSandboxError> {
-    let bin_dir = engine_bin
+    // macOS Seatbelt matches canonical paths (`/private/var/...`, resolved symlinks).
+    let engine_canon = engine_bin
+        .canonicalize()
+        .unwrap_or_else(|_| engine_bin.to_path_buf());
+    let bin_dir = engine_canon
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/".to_string());
-    let engine_str = engine_bin.to_string_lossy().into_owned();
+    let engine_str = engine_canon.to_string_lossy().into_owned();
+    let home_canon = Path::new(real_home)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| real_home.to_string());
 
     let prof_c = CString::new(STRICT_HEADLESS_SB).expect("profile cstr");
     let k_home = CString::new("HOME_DIR").unwrap();
-    let v_home = CString::new(real_home).expect("home");
+    let v_home = CString::new(home_canon.as_str()).expect("home");
     let k_dir = CString::new("BIN_DIR").unwrap();
     let v_dir = CString::new(bin_dir).expect("bin_dir");
     let k_bin = CString::new("CHILD_BIN").unwrap();

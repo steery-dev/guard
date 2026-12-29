@@ -82,16 +82,35 @@ build_once() {
   if [ "$WITH_MAC" = "1" ] && [ "$(uname -s)" = "Darwin" ] && [ -n "$SWIFT_PKG" ]; then
     local swift_cfg="$PROFILE"
     local scratch="$target_dir/swift-build"
+    local scratch_real
+    mkdir -p "$scratch"
+    scratch_real="$(cd "$scratch" && pwd -P)"
     swift build \
       --package-path "$SWIFT_PKG" \
       --scratch-path "$scratch" \
       -c "$swift_cfg" \
+      -Xswiftc -gnone \
+      -Xswiftc -file-prefix-map -Xswiftc "${ROOT}=/steery-guard" \
+      -Xswiftc -file-prefix-map -Xswiftc "${target_dir}=/target" \
+      -Xcc "-ffile-prefix-map=${ROOT}=/steery-guard" \
+      -Xcc "-ffile-prefix-map=${target_dir}=/target" \
       -Xlinker "$dest_dir/libsteery_guard_core.a" \
-      -Xlinker -reproducible
+      -Xlinker -reproducible \
+      -Xlinker -S \
+      -Xlinker -no_uuid
     local bin_dir
     bin_dir="$(swift build --package-path "$SWIFT_PKG" --scratch-path "$scratch" -c "$swift_cfg" --show-bin-path)"
     for b in steery-guard-host steery-web-host steery-launcher; do
       cp "$bin_dir/$b" "$dest_dir/$b"
+      # Remove SwiftPM's build-directory LC_RPATH and re-apply ad-hoc signature for bit-identical Mach-O payloads.
+      while IFS= read -r rp; do
+        case "$rp" in
+          "$scratch"*|"$scratch_real"*|"/private$scratch"*)
+            install_name_tool -delete_rpath "$rp" "$dest_dir/$b" 2>/dev/null || true
+            ;;
+        esac
+      done < <(otool -l "$dest_dir/$b" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+      codesign --force --sign - "$dest_dir/$b" >/dev/null 2>&1
     done
   fi
 }
@@ -122,13 +141,29 @@ if [ "$VERIFY_DETERMINISM" = "1" ]; then
   build_once "$TMP_WORK/t2" "$TMP_WORK/out2"
   mkdir -p "$OUT_DIR"
   cp -R "$TMP_WORK/out1/." "$OUT_DIR/"
-  h1="$(hash_file "$TMP_WORK/out1/steery-guard")"
-  h2="$(hash_file "$TMP_WORK/out2/steery-guard")"
-  if [ "$h1" != "$h2" ]; then
-    echo "DETERMINISM FAILURE: build1=$h1 != build2=$h2" >&2
-    exit 1
+
+  EXPECTED_OUTPUTS=(steery-guard libsteery_guard_core.a)
+  if [ "$WITH_MAC" = "1" ] && [ "$(uname -s)" = "Darwin" ] && [ -n "$SWIFT_PKG" ]; then
+    EXPECTED_OUTPUTS+=(steery-guard-host steery-web-host steery-launcher)
   fi
-  echo "REPRODUCIBLE_BUILD_VERIFIED sha256=$h1"
+
+  PRIMARY_HASH=""
+  for item in "${EXPECTED_OUTPUTS[@]}"; do
+    if [ ! -f "$TMP_WORK/out1/$item" ] || [ ! -f "$TMP_WORK/out2/$item" ]; then
+      echo "DETERMINISM FAILURE: missing expected output '$item' in build1 or build2" >&2
+      exit 1
+    fi
+    h1="$(hash_file "$TMP_WORK/out1/$item")"
+    h2="$(hash_file "$TMP_WORK/out2/$item")"
+    if [ "$h1" != "$h2" ]; then
+      echo "DETERMINISM FAILURE for $item: build1=$h1 != build2=$h2" >&2
+      exit 1
+    fi
+    if [ "$item" = "steery-guard" ]; then
+      PRIMARY_HASH="$h1"
+    fi
+  done
+  echo "REPRODUCIBLE_BUILD_VERIFIED count=${#EXPECTED_OUTPUTS[@]} sha256=$PRIMARY_HASH"
 else
   build_once "$ROOT/target/guard-repro-work" "$OUT_DIR"
 fi

@@ -205,7 +205,12 @@ fn recv_exact_maybe_fd(sock: RawFd, buf: &mut [u8]) -> Result<Option<OwnedFd>, T
         msg.msg_control = ctrl.as_mut_ptr().cast();
         msg.msg_controllen = cmsg_space as _;
 
-        let n = unsafe { libc::recvmsg(sock, &mut msg, 0) };
+        #[cfg(target_os = "linux")]
+        let recv_flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let recv_flags = 0;
+
+        let n = unsafe { libc::recvmsg(sock, &mut msg, recv_flags) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {

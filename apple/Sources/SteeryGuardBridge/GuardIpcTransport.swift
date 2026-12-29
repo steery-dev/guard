@@ -71,10 +71,12 @@ public enum GuardIpcTransport {
             var buf = [CChar](repeating: 0, count: needed)
             let written = Darwin.confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count)
             if written > 1 {
-                let raw = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
-                if !trimmed.isEmpty {
-                    return trimmed
+                let raw = buf.withUnsafeBufferPointer { ptr in
+                    ptr.baseAddress.map { String(cString: $0) } ?? ""
+                }
+                let normalized = URL(fileURLWithPath: raw).standardizedFileURL.path
+                if !normalized.isEmpty && normalized != "/" {
+                    return normalized
                 }
             }
         }
@@ -101,10 +103,9 @@ public enum GuardIpcTransport {
         guard dirOK else {
             throw GuardTransportError.posix(errno, "mkdtemp for RO memory FD failed")
         }
-        let dirPath = String(
-            decoding: dirTemplate.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) },
-            as: UTF8.self
-        )
+        let dirPath = dirTemplate.withUnsafeBufferPointer { ptr in
+            ptr.baseAddress.map { String(cString: $0) } ?? ""
+        }
         defer {
             _ = dirPath.withCString { Darwin.rmdir($0) }
         }

@@ -301,7 +301,9 @@ struct SteeryGuardHostMain {
             fputs("launcher verify failed: mkdtemp error \(errno)\n", stderr)
             exit(1)
         }
-        let sockDir = String(decoding: dirTmpl.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let sockDir = dirTmpl.withUnsafeBufferPointer { ptr in
+            ptr.baseAddress.map { String(cString: $0) } ?? ""
+        }
         let sockPath = "\(sockDir)/guard.sock"
         let host = GuardDaemonHost(mode: .strictByok, socketPath: sockPath)
         defer {

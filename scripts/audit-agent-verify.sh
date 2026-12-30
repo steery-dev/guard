@@ -197,11 +197,24 @@ GUARD_BIN_ROUTER="$ROOT/crates/steery-guard-bin/src/router.rs"
 if [ -f "$GUARD_BIN_ROUTER" ]; then
   if ! grep -F '"--verify"' "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F '"--strict"' "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "anchor apple generic" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "subject.OU" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "O_NOFOLLOW_ANY" "$GUARD_BIN_ROUTER" >/dev/null \
+    || grep -F "TeamIdentifier=" "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F "env_clear()" "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F "reap_child" "$GUARD_BIN_ROUTER" >/dev/null \
     || grep -F 'let launcher = "xdg-open"' "$GUARD_BIN_ROUTER" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-bin router.rs missing strict codesign verification, env_clear/reap_child, or absolute xdg-open path")
+    STATIC_NOTES+=("steery-guard-bin router.rs missing Apple root + subject.OU codesign requirement, O_NOFOLLOW_ANY, env_clear/reap_child, or absolute xdg-open path")
+  fi
+fi
+VERIFY_MACHO_SH="$ROOT/scripts/verify-macos-macho.sh"
+if [ -f "$VERIFY_MACHO_SH" ]; then
+  if ! grep -F "anchor apple generic" "$VERIFY_MACHO_SH" >/dev/null \
+    || ! grep -F "subject.OU" "$VERIFY_MACHO_SH" >/dev/null \
+    || ! grep -F '^[A-Z0-9]{10}$' "$VERIFY_MACHO_SH" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("verify-macos-macho.sh missing strict [A-Z0-9]{10} Team ID validation or Apple root + leaf subject.OU codesign requirement")
   fi
 fi
 GUARD_CORE_EGRESS="$ROOT/crates/steery-guard-core/src/egress.rs"

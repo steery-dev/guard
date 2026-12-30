@@ -157,22 +157,22 @@ if [ -f "$GUARD_BIN_MAIN" ]; then
 fi
 GUARD_BIN_ROUTER="$ROOT/crates/steery-guard-bin/src/router.rs"
 if [ -f "$GUARD_BIN_ROUTER" ]; then
-  if ! grep -Fq '"--verify"' "$GUARD_BIN_ROUTER" \
-    || ! grep -Fq '"--strict"' "$GUARD_BIN_ROUTER" \
-    || ! grep -Fq "env_clear()" "$GUARD_BIN_ROUTER" \
-    || ! grep -Fq "reap_child" "$GUARD_BIN_ROUTER" \
-    || grep -Fq 'let launcher = "xdg-open"' "$GUARD_BIN_ROUTER"; then
+  if ! grep -F '"--verify"' "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F '"--strict"' "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "env_clear()" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "reap_child" "$GUARD_BIN_ROUTER" >/dev/null \
+    || grep -F 'let launcher = "xdg-open"' "$GUARD_BIN_ROUTER" >/dev/null; then
     STATIC_OK=false
     STATIC_NOTES+=("steery-guard-bin router.rs missing strict codesign verification, env_clear/reap_child, or absolute xdg-open path")
   fi
 fi
 GUARD_CORE_EGRESS="$ROOT/crates/steery-guard-core/src/egress.rs"
 if [ -f "$GUARD_CORE_EGRESS" ]; then
-  if ! grep -Fq "is_loopback_url" "$GUARD_CORE_EGRESS" \
-    || ! grep -Fq "env_clear()" "$GUARD_CORE_EGRESS" \
-    || ! grep -Fq '"-q"' "$GUARD_CORE_EGRESS" \
-    || grep -Fq "wait_with_output()" "$GUARD_CORE_EGRESS" \
-    || grep -Fq 'let curl_bin = "curl"' "$GUARD_CORE_EGRESS"; then
+  if ! grep -F "is_loopback_url" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "env_clear()" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F '"-q"' "$GUARD_CORE_EGRESS" >/dev/null \
+    || grep -F "wait_with_output()" "$GUARD_CORE_EGRESS" >/dev/null \
+    || grep -F 'let curl_bin = "curl"' "$GUARD_CORE_EGRESS" >/dev/null; then
     STATIC_OK=false
     STATIC_NOTES+=("steery-guard-core egress.rs missing loopback HTTP guard, curl -q/env_clear, streaming cap, or absolute curl path")
   fi

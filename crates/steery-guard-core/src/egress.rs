@@ -6,7 +6,8 @@
 //! so macOS and Linux enforce ONE single fail-closed egress boundary with zero raw plaintext
 //! HTTP paths in Swift.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -15,7 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use serde::Serialize;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use steery_guard_ipc::policy::{
     AudienceClass, CatalogOpId, PlainJudgeBudget, scrub_response_secrets,
 };
@@ -27,7 +32,8 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto::{CryptoError, RootKey, seal_unknown_fields_default};
+use crate::chain::{KeyLevel, VerifiedChain};
+use crate::crypto::{CryptoError, GuardEnvelope, RootKey, seal_unknown_fields_default};
 use crate::secrets::SecretHandleStore;
 
 pub const MAX_CATALOG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -47,13 +53,163 @@ pub struct PreparedEgress {
     pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Strict file descriptor attached to a `CardAnswerBody`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardAnswerFile {
+    pub id: String,
+    pub sha256: String,
+    pub media_type: String,
+    pub name: String,
+}
+
+/// Strict `Answer` payload embedded inside `SignedCardResponse`.
+/// Every entry in `values` and any `payload` MUST be WRK_e-sealed (`$steery_zk: 2`)
+/// BEFORE computing `answer_sha256` and signing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardAnswerBody {
+    pub values: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<CardAnswerFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardResponseStance {
+    Neutral,
+    Rejection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardResponseLevel {
+    Machine,
+    Member,
+}
+
+impl CardResponseLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Member => "member",
+        }
+    }
+}
+
+/// Canonical `card_response` body inside a `steery.trust.v1` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardResponseBody {
+    pub workspace: Uuid,
+    pub request: Uuid,
+    pub signer: Uuid,
+    pub content_sha256: String,
+    pub answer_sha256: String,
+    pub stance: CardResponseStance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_hash: Option<String>,
+}
+
+/// Single P-256 ECDSA DER signature attached to a `steery.trust.v1` envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardResponseSignature {
+    pub key: String,
+    pub signature: String,
+}
+
+/// Strict `steery.trust.v1` `Envelope<CardResponse>` verified by Guard before egress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardResponseEnvelope {
+    pub v: u32,
+    pub kind: String,
+    pub body: CardResponseBody,
+    pub level: CardResponseLevel,
+    pub chain_head: String,
+    pub at: String,
+    pub id: Uuid,
+    pub signatures: Vec<CardResponseSignature>,
+}
+
+impl CardResponseEnvelope {
+    /// Reconstructs the exact `steery.trust.v1` message signed by `key`.
+    pub fn signing_message(&self, key: &str) -> Result<String, String> {
+        let body_val = serde_json::to_value(&self.body).map_err(|e| e.to_string())?;
+        let body_sha256 = canonical_sha256(&body_val)?;
+        Ok(format!(
+            "steery.trust.v{}\n{}\n{body_sha256}\n{key}\n{}\n{}\n{}\n{}\n",
+            self.v,
+            self.kind,
+            self.level.as_str(),
+            self.chain_head,
+            self.at,
+            self.id
+        ))
+    }
+}
+
+/// Strict `SignedResponse` wire object (`AnswerCard.response`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCardResponse {
+    pub answer: CardAnswerBody,
+    pub envelope: CardResponseEnvelope,
+}
+
+/// Strict `AnswerCard` wire payload accepted by `prepare_card_answer_egress`.
+/// Enforces `in_thread: Option<bool>` and forbids unknown top-level keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardAnswerPayload {
+    pub id: Uuid,
+    pub response: SignedCardResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_thread: Option<bool>,
+}
+
+/// Stage-1 sealed card answer and canonical `steery.trust.v1` signing message produced strictly
+/// inside Guard BEFORE hardware Touch ID / Secure Enclave signing.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreparedCardAnswerForSigning {
+    pub answer: CardAnswerBody,
+    pub envelope: CardResponseEnvelope,
+    pub signing_message: String,
+    pub sealed_field_count: usize,
+}
+
+/// Parameters for Stage-1 pre-sign secret resolution and WRK_e sealing of a card answer.
+pub struct SealCardAnswerRequest {
+    pub workspace_id: Uuid,
+    pub card_id: Uuid,
+    pub signer_id: Uuid,
+    pub public_key: String,
+    pub level: CardResponseLevel,
+    pub chain_head: String,
+    pub at: String,
+    pub content_sha256: String,
+    pub stance: CardResponseStance,
+    pub action_hash: Option<String>,
+    pub values: serde_json::Map<String, serde_json::Value>,
+    pub payload: Option<serde_json::Value>,
+    pub secret_handles: Vec<Uuid>,
+}
+
 /// Stateful Public Guard egress boundary owning mode, hosted-judge budget, zeroizing secret
-/// handle store, active workspace/member root key, and upstream server transport configuration.
+/// handle store, active workspace/member root key, verified trust chain / hardware signer key,
+/// and upstream server transport configuration.
 pub struct GuardEgressGate {
     pub mode: GuardMode,
     pub judge_budget: PlainJudgeBudget,
     pub secrets: SecretHandleStore,
     pub active_root_key: Option<(RootKey, u64)>,
+    pub active_verified_chain: Option<VerifiedChain>,
+    pub trusted_signer_key: Option<VerifyingKey>,
     pub upstream_base_url: Option<String>,
     pub bearer_token: Option<Zeroizing<String>>,
 }
@@ -65,6 +221,8 @@ impl GuardEgressGate {
             judge_budget: PlainJudgeBudget::new(mode, PlainJudgeBudget::DEFAULT_MAX_BYTES_PER_HOUR),
             secrets: SecretHandleStore::default(),
             active_root_key: None,
+            active_verified_chain: None,
+            trusted_signer_key: None,
             upstream_base_url: None,
             bearer_token: None,
         }
@@ -77,6 +235,80 @@ impl GuardEgressGate {
 
     pub fn set_root_key(&mut self, root: RootKey, epoch: u64) {
         self.active_root_key = Some((root, epoch));
+    }
+
+    pub fn set_verified_chain(&mut self, chain: VerifiedChain) {
+        self.active_verified_chain = Some(chain);
+    }
+
+    pub fn clear_verified_chain(&mut self) {
+        self.active_verified_chain = None;
+    }
+
+    pub fn set_trusted_signer_key(&mut self, key: Option<VerifyingKey>) {
+        self.trusted_signer_key = key;
+    }
+
+    fn validate_signer_authorization(
+        &self,
+        workspace_id: Uuid,
+        verifying_key: &VerifyingKey,
+        level: CardResponseLevel,
+        chain_head: &str,
+    ) -> Result<(), String> {
+        if let Some(ref chain) = self.active_verified_chain {
+            if chain.workspace_id != workspace_id {
+                return Err("verified workspace trust_chain does not match workspace_id".into());
+            }
+            if chain_head.is_empty() || chain_head != chain.head_hash {
+                return Err(
+                    "card answer chain_head does not match verified workspace trust_chain head"
+                        .into(),
+                );
+            }
+            let Some(live) = chain
+                .live_keys
+                .values()
+                .find(|k| &k.verifying_key == verifying_key)
+            else {
+                return Err(
+                    "card answer signer key is not live on verified workspace trust_chain".into(),
+                );
+            };
+            if level == CardResponseLevel::Member && live.level != KeyLevel::Member {
+                return Err(
+                    "card answer signer key lacks member biometric level on workspace trust_chain"
+                        .into(),
+                );
+            }
+            if let Some(ref trusted) = self.trusted_signer_key
+                && trusted != verifying_key
+            {
+                return Err(
+                    "card answer signer key does not match configured Guard hardware signer key"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if let Some(ref trusted) = self.trusted_signer_key {
+            if trusted != verifying_key {
+                return Err(
+                    "card answer signer key does not match configured Guard hardware signer key"
+                        .into(),
+                );
+            }
+            if !chain_head.is_empty() {
+                return Err(
+                    "non-empty chain_head requires a verified workspace trust_chain".into(),
+                );
+            }
+            return Ok(());
+        }
+        Err(
+            "cards.answer requires a verified workspace trust_chain or trusted Guard hardware signer key"
+                .into(),
+        )
     }
 
     /// Evaluates role/BYOK/audience/plain-field/secret policy for `net.catalog_call`,
@@ -284,116 +516,418 @@ impl GuardEgressGate {
         })
     }
 
+    /// Stage 1 of hardware-signed `cards.answer`: resolves declared `secret_handles` strictly
+    /// inside Guard RAM, WRK_e-seals EVERY answer value (and optional `payload`) under the active
+    /// workspace root key, and builds the unsigned `steery.trust.v1` `Envelope<CardResponse>` plus
+    /// exact signing message BEFORE Touch ID / Secure Enclave signing.
+    pub fn seal_card_answer_for_signing(
+        &mut self,
+        id: u64,
+        mut req: SealCardAnswerRequest,
+        root: Option<(&RootKey, u64)>,
+        extra_secrets: Option<&HashMap<String, Zeroizing<String>>>,
+        now_unix: u64,
+    ) -> Result<PreparedCardAnswerForSigning, IpcEnvelope> {
+        let op = "trust.request_card_answer";
+        let Some((root_key, epoch)) = root else {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "sealing card answer requires active workspace root key",
+            ));
+        };
+        let vk = parse_uncompressed_sec1_p256(&req.public_key)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+        self.validate_signer_authorization(req.workspace_id, &vk, req.level, &req.chain_head)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+
+        if !is_hex_sha256(&req.content_sha256) {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::SchemaViolation,
+                "content_sha256 must be 64 lowercase hex characters",
+            ));
+        }
+        if let Some(ref ah) = req.action_hash
+            && !is_hex_sha256(ah)
+        {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::SchemaViolation,
+                "action_hash must be 64 lowercase hex characters",
+            ));
+        }
+        validate_rfc3339_single_line(&req.at)
+            .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+
+        self.secrets.prune_expired(now_unix);
+        let declared: HashSet<String> = req
+            .secret_handles
+            .iter()
+            .map(|h| h.to_string().to_ascii_lowercase())
+            .collect();
+        for v in req.values.values() {
+            validate_declared_secret_handle_markers(v, &declared)
+                .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+        }
+        if let Some(ref p) = req.payload {
+            validate_declared_secret_handle_markers(p, &declared)
+                .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+        }
+
+        let mut resolved_secrets: HashMap<String, Zeroizing<String>> = HashMap::new();
+        for handle in &req.secret_handles {
+            let key = handle.to_string().to_ascii_lowercase();
+            let secret_val = if let Some(val) = self.secrets.peek(*handle, now_unix) {
+                val
+            } else if let Some(extra) = extra_secrets
+                && let Some(val) = extra.get(&key)
+            {
+                val.clone()
+            } else {
+                return Err(err_env(
+                    id,
+                    op,
+                    ErrorCode::NotFound,
+                    "unknown or expired secret_handle",
+                ));
+            };
+            resolved_secrets.insert(key, secret_val);
+        }
+        if !resolved_secrets.is_empty() {
+            for v in req.values.values_mut() {
+                substitute_secret_handle_markers(v, &resolved_secrets);
+            }
+            if let Some(ref mut p) = req.payload {
+                substitute_secret_handle_markers(p, &resolved_secrets);
+            }
+        }
+        drop(resolved_secrets);
+
+        if req.values.values().any(value_contains_secret_handle_marker)
+            || req
+                .payload
+                .as_ref()
+                .is_some_and(value_contains_secret_handle_marker)
+        {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::SchemaViolation,
+                "unresolved $guard_secret_handle marker in card answer",
+            ));
+        }
+
+        let mut sealed_field_count = seal_unknown_fields_default(
+            &mut req.values,
+            &[],
+            root_key,
+            req.workspace_id,
+            epoch,
+            "cards.answer",
+        )
+        .map_err(|e| err_env(id, op, ErrorCode::Upstream, &e.to_string()))?;
+
+        let sealed_payload = match req.payload {
+            Some(p) => {
+                let raw = serde_json::to_vec(&p)
+                    .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e.to_string()))?;
+                let env = GuardEnvelope::seal(
+                    root_key,
+                    req.workspace_id,
+                    epoch,
+                    "guard_field:cards.answer:payload",
+                    &raw,
+                )
+                .map_err(|e| err_env(id, op, ErrorCode::Upstream, &e.to_string()))?;
+                sealed_field_count += 1;
+                Some(serde_json::json!({
+                    "$steery_zk": 2,
+                    "envelope": env,
+                }))
+            }
+            None => None,
+        };
+
+        let answer = CardAnswerBody {
+            values: req.values,
+            payload: sealed_payload,
+            files: Vec::new(),
+            payload_signature: None,
+        };
+        let answer_val = serde_json::to_value(&answer)
+            .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e.to_string()))?;
+        let answer_sha256 = canonical_sha256(&answer_val)
+            .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+
+        let envelope = CardResponseEnvelope {
+            v: 1,
+            kind: "card_response".into(),
+            body: CardResponseBody {
+                workspace: req.workspace_id,
+                request: req.card_id,
+                signer: req.signer_id,
+                content_sha256: req.content_sha256,
+                answer_sha256,
+                stance: req.stance,
+                action_hash: req.action_hash,
+            },
+            level: req.level,
+            chain_head: req.chain_head,
+            at: req.at,
+            id: Uuid::now_v7(),
+            signatures: Vec::new(),
+        };
+        let signing_message = envelope
+            .signing_message(&req.public_key)
+            .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+
+        Ok(PreparedCardAnswerForSigning {
+            answer,
+            envelope,
+            signing_message,
+            sealed_field_count,
+        })
+    }
+
     /// Validates and prepares a hardware-signed `cards.answer` payload (`AnswerCard`).
-    /// Never forwards unsigned `{id, values, button_id}` requests: requires a verified
-    /// `response` object containing an `answer` and non-empty hardware signature, resolves
-    /// any declared `secret_handles` strictly inside Guard RAM, and seals non-plain fields.
+    /// Enforces:
+    /// - strict `CardAnswerPayload` schema (`id`, `response`, `in_thread: Option<bool>`, no unknown keys),
+    /// - zero post-sign secret substitution or mutation (secrets MUST be resolved & WRK_e-sealed before signing),
+    /// - active workspace `RootKey` and verified AEAD `$steery_zk` v2 sealing on every `answer.values` / `answer.payload` field,
+    /// - exact `workspace_id`, `card_id`, `answer_sha256`, and `steery.trust.v1` P-256 ECDSA signature verification
+    ///   against the verified workspace `trust_chain` or configured Guard hardware signer key.
     pub fn prepare_card_answer_egress(
         &mut self,
         id: u64,
         workspace_id: Uuid,
         card_id: Uuid,
-        mut payload: serde_json::Map<String, serde_json::Value>,
+        payload: serde_json::Map<String, serde_json::Value>,
         secret_handles: &[Uuid],
         root: Option<(&RootKey, u64)>,
-        extra_secrets: Option<&mut HashMap<String, Zeroizing<String>>>,
-        now_unix: u64,
+        _extra_secrets: Option<&mut HashMap<String, Zeroizing<String>>>,
+        _now_unix: u64,
     ) -> Result<PreparedEgress, IpcEnvelope> {
         let op = "trust.request_card_answer";
-        let Some(resp_obj) = payload.get("response").and_then(|v| v.as_object()) else {
+
+        if !secret_handles.is_empty() || payload.values().any(value_contains_secret_handle_marker) {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "secret_handles must be resolved and WRK_e-sealed inside Guard before hardware signing",
+            ));
+        }
+
+        if !payload.contains_key("response") {
             return Err(err_env(
                 id,
                 op,
                 ErrorCode::PolicyDenied,
                 "cards.answer requires a hardware-signed response envelope",
             ));
-        };
-        let has_sig = resp_obj
-            .get("signature")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-            || resp_obj
-                .get("signatures")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| !arr.is_empty());
-        if !has_sig || !resp_obj.contains_key("answer") {
+        }
+
+        for (k, v) in &payload {
+            match k.as_str() {
+                "id" | "response" => {}
+                "in_thread" => {
+                    if !v.is_boolean() {
+                        return Err(err_env(
+                            id,
+                            op,
+                            ErrorCode::SchemaViolation,
+                            "cards.answer in_thread must be a boolean",
+                        ));
+                    }
+                }
+                other => {
+                    return Err(err_env(
+                        id,
+                        op,
+                        ErrorCode::SchemaViolation,
+                        &format!("unexpected field `{other}` in AnswerCard payload"),
+                    ));
+                }
+            }
+        }
+
+        let parsed: CardAnswerPayload = serde_json::from_value(serde_json::Value::Object(payload))
+            .map_err(|e| {
+                err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    &format!("invalid hardware-signed AnswerCard response envelope: {e}"),
+                )
+            })?;
+
+        if parsed.id != card_id {
             return Err(err_env(
                 id,
                 op,
                 ErrorCode::PolicyDenied,
-                "cards.answer requires a signed response with answer and hardware signature",
+                "AnswerCard id does not match card_id",
             ));
         }
 
-        payload.insert("id".into(), serde_json::Value::String(card_id.to_string()));
+        let Some((root_key, epoch)) = root else {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer requires active workspace root key to verify WRK_e sealing",
+            ));
+        };
 
-        self.secrets.prune_expired(now_unix);
-        let has_markers = payload.values().any(value_contains_secret_handle_marker);
         let mut sealed_field_count = 0usize;
-
-        if !secret_handles.is_empty() || has_markers {
-            let Some((root_key, epoch)) = root else {
-                return Err(err_env(
-                    id,
-                    op,
-                    ErrorCode::PolicyDenied,
-                    "sealing card answer secrets requires active workspace root key",
-                ));
-            };
-            let mut resolved_secrets: HashMap<String, Zeroizing<String>> = HashMap::new();
-            let mut extra_ref = extra_secrets;
-            for handle in secret_handles {
-                let key = handle.to_string().to_ascii_lowercase();
-                let secret_val = if let Some(val) = self.secrets.take(*handle, now_unix) {
-                    val
-                } else if let Some(extra) = extra_ref.as_deref_mut()
-                    && let Some(val) = extra.remove(&key)
-                {
-                    val
-                } else {
-                    return Err(err_env(
+        for (k, v) in &parsed.response.answer.values {
+            let expected_kind = format!("guard_field:cards.answer:{k}");
+            validate_sealed_zk_field(v, root_key, workspace_id, epoch, &expected_kind).map_err(
+                |e| {
+                    err_env(
                         id,
                         op,
-                        ErrorCode::NotFound,
-                        "unknown or expired secret_handle",
-                    ));
-                };
-                resolved_secrets.insert(key, secret_val);
-            }
-            if !resolved_secrets.is_empty() {
-                for (k, v) in payload.iter_mut() {
-                    if !matches!(k.as_str(), "id" | "in_thread") {
-                        substitute_secret_handle_markers(v, &resolved_secrets);
-                    }
-                }
-            }
-            drop(resolved_secrets);
-
-            if payload.values().any(value_contains_secret_handle_marker) {
-                return Err(err_env(
-                    id,
-                    op,
-                    ErrorCode::SchemaViolation,
-                    "unresolved $guard_secret_handle marker in card answer",
-                ));
-            }
-
-            sealed_field_count = seal_unknown_fields_default(
-                &mut payload,
-                &["id", "in_thread"],
+                        ErrorCode::PolicyDenied,
+                        &format!(
+                            "card answer field `{k}` must be WRK_e-sealed before signing: {e}"
+                        ),
+                    )
+                },
+            )?;
+            sealed_field_count += 1;
+        }
+        if let Some(ref p) = parsed.response.answer.payload {
+            validate_sealed_zk_field(
+                p,
                 root_key,
                 workspace_id,
                 epoch,
-                "cards.answer",
+                "guard_field:cards.answer:payload",
             )
             .map_err(|e| {
-                let code = match e {
-                    CryptoError::PlainFieldViolation(_) => ErrorCode::SchemaViolation,
-                    _ => ErrorCode::Upstream,
-                };
-                err_env(id, op, code, &e.to_string())
+                err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    &format!("card answer payload must be WRK_e-sealed before signing: {e}"),
+                )
             })?;
+            sealed_field_count += 1;
         }
+        for file in &parsed.response.answer.files {
+            validate_card_answer_file(file)
+                .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+        }
+
+        let env = &parsed.response.envelope;
+        if env.v != 1 || env.kind != "card_response" {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer envelope must be steery.trust.v1 card_response",
+            ));
+        }
+        if env.body.workspace != workspace_id || env.body.request != card_id {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer signed envelope workspace/request mismatch",
+            ));
+        }
+        if !is_hex_sha256(&env.body.content_sha256) {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer signed envelope content_sha256 is invalid",
+            ));
+        }
+        if let Some(ref ah) = env.body.action_hash
+            && !is_hex_sha256(ah)
+        {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer signed envelope action_hash is invalid",
+            ));
+        }
+        validate_rfc3339_single_line(&env.at)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+
+        let answer_val = serde_json::to_value(&parsed.response.answer)
+            .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e.to_string()))?;
+        let computed_answer_sha256 = canonical_sha256(&answer_val)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+        if env.body.answer_sha256 != computed_answer_sha256 {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer envelope answer_sha256 does not match sealed answer",
+            ));
+        }
+
+        if env.signatures.len() != 1 {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer requires exactly one hardware P-256 signature",
+            ));
+        }
+        let sig = &env.signatures[0];
+        let vk = parse_uncompressed_sec1_p256(&sig.key)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+        self.validate_signer_authorization(workspace_id, &vk, env.level, &env.chain_head)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+
+        let msg = env
+            .signing_message(&sig.key)
+            .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
+        let der = URL_SAFE_NO_PAD
+            .decode(sig.signature.as_bytes())
+            .map_err(|_| {
+                err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    "cards.answer signature is not valid base64url unpadded DER",
+                )
+            })?;
+        let parsed_sig = Signature::from_der(&der).map_err(|_| {
+            err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer signature is not valid ECDSA P-256 DER",
+            )
+        })?;
+        vk.verify(msg.as_bytes(), &parsed_sig).map_err(|_| {
+            err_env(
+                id,
+                op,
+                ErrorCode::PolicyDenied,
+                "cards.answer P-256 ECDSA signature verification failed",
+            )
+        })?;
+
+        let serde_json::Value::Object(arguments) = serde_json::to_value(&parsed)
+            .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e.to_string()))?
+        else {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::SchemaViolation,
+                "failed to serialize AnswerCard payload",
+            ));
+        };
 
         Ok(PreparedEgress {
             op: "cards.answer".into(),
@@ -401,7 +935,7 @@ impl GuardEgressGate {
             audience: "workspace_sealed",
             workspace_id: Some(workspace_id),
             sealed_field_count,
-            arguments: payload,
+            arguments,
         })
     }
 
@@ -590,6 +1124,265 @@ pub fn value_contains_secret_handle_marker(val: &serde_json::Value) -> bool {
         serde_json::Value::Array(items) => items.iter().any(value_contains_secret_handle_marker),
         _ => false,
     }
+}
+
+fn validate_declared_secret_handle_markers(
+    val: &serde_json::Value,
+    declared: &HashSet<String>,
+) -> Result<(), String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(raw) = map.get("$guard_secret_handle") {
+                if map.len() != 1 {
+                    return Err("$guard_secret_handle object must not contain sibling keys".into());
+                }
+                let Some(s) = raw.as_str() else {
+                    return Err("$guard_secret_handle must be a UUID string".into());
+                };
+                let parsed = Uuid::parse_str(s)
+                    .map_err(|_| "malformed UUID in $guard_secret_handle".to_string())?;
+                let lower = parsed.to_string().to_ascii_lowercase();
+                if !declared.contains(&lower) {
+                    return Err(format!(
+                        "undeclared $guard_secret_handle `{lower}` not present in secret_handles"
+                    ));
+                }
+                return Ok(());
+            }
+            for child in map.values() {
+                validate_declared_secret_handle_markers(child, declared)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_declared_secret_handle_markers(item, declared)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Parses an uncompressed 65-byte SEC1 P-256 public key encoded as unpadded base64url.
+pub fn parse_uncompressed_sec1_p256(encoded: &str) -> Result<VerifyingKey, String> {
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| "public key is not valid unpadded base64url".to_string())?;
+    if decoded.len() != 65 || decoded[0] != 0x04 {
+        return Err("public key must be an uncompressed 65-byte SEC1 P-256 point".to_string());
+    }
+    VerifyingKey::from_sec1_bytes(&decoded)
+        .map_err(|_| "public key is not a valid P-256 curve point".to_string())
+}
+
+fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_rfc3339_single_line(at: &str) -> Result<(), String> {
+    if at.is_empty()
+        || at.len() > 64
+        || !at.is_ascii()
+        || at.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
+        return Err("timestamp must be a single-line ASCII RFC 3339 instant".into());
+    }
+    let bytes = at.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err("timestamp is not RFC 3339".into());
+    }
+    let all_digits = |r: std::ops::Range<usize>| bytes[r].iter().all(u8::is_ascii_digit);
+    if !all_digits(0..4)
+        || !all_digits(5..7)
+        || !all_digits(8..10)
+        || !all_digits(11..13)
+        || !all_digits(14..16)
+        || !all_digits(17..19)
+    {
+        return Err("timestamp date/time components must be numeric".into());
+    }
+    let mut idx = 19;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return Err("timestamp fractional seconds missing digits".into());
+        }
+    }
+    let tz = &bytes[idx..];
+    let tz_ok = tz == b"Z"
+        || tz == b"z"
+        || (tz.len() == 6
+            && matches!(tz[0], b'+' | b'-')
+            && tz[1].is_ascii_digit()
+            && tz[2].is_ascii_digit()
+            && tz[3] == b':'
+            && tz[4].is_ascii_digit()
+            && tz[5].is_ascii_digit());
+    if !tz_ok {
+        return Err("timestamp missing valid RFC 3339 timezone offset".into());
+    }
+    Ok(())
+}
+
+fn validate_card_answer_file(file: &CardAnswerFile) -> Result<(), String> {
+    if !is_hex_sha256(&file.sha256) || file.id.strip_prefix("sha256-") != Some(file.sha256.as_str())
+    {
+        return Err("card answer file id/sha256 mismatch".into());
+    }
+    if file.media_type.is_empty() || file.media_type.len() > 128 {
+        return Err("card answer file media_type invalid".into());
+    }
+    if file.name.is_empty()
+        || file.name.len() > 128
+        || file.name == "."
+        || file.name == ".."
+        || file.name.contains(['/', '\\', '\0'])
+    {
+        return Err("card answer file name invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_sealed_zk_field(
+    value: &serde_json::Value,
+    root_key: &RootKey,
+    workspace_id: Uuid,
+    epoch: u64,
+    expected_kind: &str,
+) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("expected WRK_e $steery_zk v2 object".into());
+    };
+    if obj.len() != 2 || obj.get("$steery_zk").and_then(|v| v.as_u64()) != Some(2) {
+        return Err("expected exact {$steery_zk: 2, envelope} wrapper".into());
+    }
+    let Some(env_val) = obj.get("envelope") else {
+        return Err("missing GuardEnvelope inside $steery_zk wrapper".into());
+    };
+    let env: GuardEnvelope = serde_json::from_value(env_val.clone())
+        .map_err(|e| format!("invalid GuardEnvelope: {e}"))?;
+    if env.v != 2
+        || env.workspace_id != workspace_id
+        || env.epoch != epoch
+        || env.kind != expected_kind
+    {
+        return Err("GuardEnvelope metadata mismatch (workspace/epoch/kind)".into());
+    }
+    let plaintext = Zeroizing::new(
+        env.open(root_key, expected_kind)
+            .map_err(|_| "AEAD verification failed for sealed field".to_string())?,
+    );
+    let decrypted: serde_json::Value = serde_json::from_slice(&plaintext)
+        .map_err(|_| "sealed field does not contain valid JSON".to_string())?;
+    if value_contains_secret_handle_marker(&decrypted) {
+        return Err("unresolved $guard_secret_handle inside sealed field".into());
+    }
+    Ok(())
+}
+
+/// Deterministic canonical JSON (RFC 8785 UTF-16 key order, minimal string escapes, exact numbers).
+pub fn canonical_json_string(value: &serde_json::Value) -> Result<String, String> {
+    let mut out = String::new();
+    write_canonical_json(&mut out, value)?;
+    Ok(out)
+}
+
+/// Lowercase hex SHA-256 of `canonical_json_string(value)`.
+pub fn canonical_sha256(value: &serde_json::Value) -> Result<String, String> {
+    Ok(hex::encode(Sha256::digest(
+        canonical_json_string(value)?.as_bytes(),
+    )))
+}
+
+fn write_canonical_json(out: &mut String, value: &serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(true) => out.push_str("true"),
+        serde_json::Value::Bool(false) => out.push_str("false"),
+        serde_json::Value::Number(n) => {
+            const MAX_SAFE_INT: u64 = 1u64 << 53;
+            if let Some(u) = n.as_u64() {
+                if u > MAX_SAFE_INT {
+                    return Err("integer exceeds IEEE 754 safe integer range".into());
+                }
+                let _ = write!(out, "{u}");
+            } else if let Some(i) = n.as_i64() {
+                if i.unsigned_abs() > MAX_SAFE_INT {
+                    return Err("integer exceeds IEEE 754 safe integer range".into());
+                }
+                let _ = write!(out, "{i}");
+            } else {
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| "non-representable JSON number".to_string())?;
+                if !f.is_finite() {
+                    return Err("non-finite JSON number".into());
+                }
+                if f == 0.0 {
+                    out.push('0');
+                } else {
+                    let _ = write!(out, "{f}");
+                }
+            }
+        }
+        serde_json::Value::String(s) => write_canonical_string(out, s),
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(out, item)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(members) => {
+            let mut keys: Vec<&String> = members.keys().collect();
+            keys.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_string(out, key);
+                out.push(':');
+                write_canonical_json(out, &members[key])?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn write_canonical_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{9}' => out.push_str("\\t"),
+            '\u{a}' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\u{d}' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 pub fn substitute_secret_handle_markers(

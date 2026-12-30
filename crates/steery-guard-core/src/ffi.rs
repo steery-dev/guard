@@ -20,7 +20,10 @@ use zeroize::Zeroizing;
 use crate::chain::{ChainEntry, VerifiedChain};
 use crate::confinement::verify_peer_confinement;
 use crate::crypto::RootKey;
-use crate::egress::{GuardEgressGate, err_env};
+use crate::egress::{
+    CardResponseLevel, CardResponseStance, GuardEgressGate, SealCardAnswerRequest, err_env,
+    parse_uncompressed_sec1_p256,
+};
 use crate::update::{
     GuardUpdatePolicy, SignedGuardManifest, TrustedRootKeySet, current_target_triple,
     verify_guard_update,
@@ -388,7 +391,211 @@ pub unsafe extern "C" fn steery_guard_egress_execute_catalog_json(
     }))
 }
 
+/// Sets or clears the configured Guard hardware signer P-256 public key (65-byte uncompressed
+/// SEC1, base64url unpadded) on a `GuardEgressHandle`.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; `public_key_b64` must be
+/// NUL-terminated UTF-8 or null (clears key).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_set_trusted_signer_key(
+    handle: *mut GuardEgressHandle,
+    public_key_b64: *const c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<serde_json::Value, String> {
+        let h = unsafe { handle.as_ref() }.ok_or_else(|| "egress handle is null".to_string())?;
+        let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+        match cstr_opt(public_key_b64)? {
+            None => {
+                gate.set_trusted_signer_key(None);
+                Ok(json!({ "ok": true, "cleared": true }))
+            }
+            Some(b64) if b64.trim().is_empty() => {
+                gate.set_trusted_signer_key(None);
+                Ok(json!({ "ok": true, "cleared": true }))
+            }
+            Some(b64) => {
+                let vk = parse_uncompressed_sec1_p256(b64.trim())?;
+                gate.set_trusted_signer_key(Some(vk));
+                Ok(json!({ "ok": true }))
+            }
+        }
+    })();
+    into_c_string(match res {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    })
+}
+
+/// Verifies a workspace `trust_chain` and binds the resulting `VerifiedChain` onto a
+/// `GuardEgressHandle` so `cards.answer` signatures verify directly against live chain keys.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; non-null strings must be
+/// NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_set_verified_chain_json(
+    handle: *mut GuardEgressHandle,
+    entries_json: *const c_char,
+    expected_workspace_id: *const c_char,
+    pinned_genesis: *const c_char,
+    pinned_head: *const c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<serde_json::Value, String> {
+        let h = unsafe { handle.as_ref() }.ok_or_else(|| "egress handle is null".to_string())?;
+        let raw = cstr_req(entries_json, "entries_json")?;
+        let ws_raw = cstr_req(expected_workspace_id, "expected_workspace_id")?;
+        let expected_ws =
+            Uuid::parse_str(&ws_raw).map_err(|e| format!("invalid workspace UUID: {e}"))?;
+        let genesis = cstr_opt(pinned_genesis)?;
+        let head = cstr_opt(pinned_head)?;
+        let entries: Vec<ChainEntry> =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid entries JSON: {e}"))?;
+        let verified =
+            VerifiedChain::verify(&entries, expected_ws, genesis.as_deref(), head.as_deref())
+                .map_err(|e| e.to_string())?;
+        let summary = json!({
+            "ok": true,
+            "workspace_id": verified.workspace_id,
+            "genesis_hash": verified.genesis_hash,
+            "head_hash": verified.head_hash,
+            "allow_self_built_devices": verified.allow_self_built_devices,
+            "live_key_count": verified.live_keys.len(),
+        });
+        let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+        gate.set_verified_chain(verified);
+        Ok(summary)
+    })();
+    into_c_string(match res {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    })
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FfiSealCardAnswerRequest {
+    workspace_id: Uuid,
+    card_id: Uuid,
+    signer_id: Uuid,
+    public_key: String,
+    level: CardResponseLevel,
+    #[serde(default)]
+    chain_head: String,
+    at: String,
+    content_sha256: String,
+    stance: CardResponseStance,
+    #[serde(default)]
+    action_hash: Option<String>,
+    values: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    payload: Option<serde_json::Value>,
+    #[serde(default)]
+    secret_handles: Vec<Uuid>,
+}
+
+/// Stage-1 pre-sign card answer preparation: resolves `secret_handles` in Guard RAM, WRK_e-seals
+/// every answer field under the active workspace root key, and returns the sealed `answer`,
+/// unsigned `steery.trust.v1` `envelope`, and exact `signing_message` for hardware signing.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; non-null strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_seal_card_answer_json(
+    handle: *mut GuardEgressHandle,
+    req_id: u64,
+    request_json: *const c_char,
+    resolved_secrets_json: *const c_char,
+) -> *mut c_char {
+    let env = (|| -> steery_guard_ipc::IpcEnvelope {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return err_env(
+                req_id,
+                "trust.request_card_answer",
+                ErrorCode::Upstream,
+                "egress handle is null",
+            );
+        };
+        let req_raw = match cstr_req(request_json, "request_json") {
+            Ok(s) => s,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &e,
+                );
+            }
+        };
+        let parsed: FfiSealCardAnswerRequest = match serde_json::from_str(&req_raw) {
+            Ok(c) => c,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &format!("invalid seal card answer request: {e}"),
+                );
+            }
+        };
+        let extra = match parse_resolved_secrets_map(resolved_secrets_json) {
+            Ok(m) => m,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &e,
+                );
+            }
+        };
+        let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+        let root_opt = gate
+            .active_root_key
+            .as_ref()
+            .map(|(k, ep)| (k.clone(), *ep));
+        match gate.seal_card_answer_for_signing(
+            req_id,
+            SealCardAnswerRequest {
+                workspace_id: parsed.workspace_id,
+                card_id: parsed.card_id,
+                signer_id: parsed.signer_id,
+                public_key: parsed.public_key,
+                level: parsed.level,
+                chain_head: parsed.chain_head,
+                at: parsed.at,
+                content_sha256: parsed.content_sha256,
+                stance: parsed.stance,
+                action_hash: parsed.action_hash,
+                values: parsed.values,
+                payload: parsed.payload,
+                secret_handles: parsed.secret_handles,
+            },
+            root_opt.as_ref().map(|(k, ep)| (k, *ep)),
+            extra.as_ref(),
+            now_unix_secs(),
+        ) {
+            Ok(prepared) => crate::egress::ok_res(
+                req_id,
+                "trust.request_card_answer",
+                json!({
+                    "ok": true,
+                    "answer": prepared.answer,
+                    "envelope": prepared.envelope,
+                    "signing_message": prepared.signing_message,
+                    "sealed_field_count": prepared.sealed_field_count,
+                }),
+            ),
+            Err(env) => env,
+        }
+    })();
+    into_c_string(serde_json::to_string(&env).unwrap_or_else(|_| {
+        "{\"v\":1,\"id\":0,\"kind\":\"err\",\"op\":\"trust.request_card_answer\",\"body\":{\"code\":\"UPSTREAM\",\"message\":\"serialize failed\",\"retryable\":false}}".into()
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FfiCardAnswerRequest {
     workspace_id: Uuid,
     card_id: Uuid,

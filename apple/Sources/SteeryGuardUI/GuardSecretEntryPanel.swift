@@ -46,6 +46,17 @@ public final class GuardSecretVault: @unchecked Sendable {
         return entry.value
     }
 
+    public func peek(handle: UUID) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[handle] else { return nil }
+        if Date() > entry.expiresAt {
+            entries.removeValue(forKey: handle)
+            return nil
+        }
+        return entry.value
+    }
+
     public func pruneExpired() {
         let now = Date()
         lock.lock()

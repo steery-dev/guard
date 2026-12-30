@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 public struct OverlappingWindowHit: Sendable, Equatable {
@@ -16,13 +17,18 @@ public struct OverlappingWindowHit: Sendable, Equatable {
 /// from click-through level-1000 overlay windows drawn by a compromised `SteeryUI` or unknown process.
 @MainActor
 public final class WindowOverlapWatchdog {
-    private static let allowedSystemOwners: Set<String> = [
-        "CoreServicesUIAgent",
-        "SecurityAgent",
-        "LocalAuthenticationUIAgent",
-        "AuthenticationServicesAgent",
-        "Window Server",
-        "Dock",
+    /// Immutable SIP/Cryptex-protected macOS system executables permitted to draw above Guard panels.
+    /// Verified strictly via kernel `Darwin.proc_pidpath(ownerPID, ...)` rather than spoofable
+    /// `kCGWindowOwnerName` strings.
+    nonisolated public static let allowedSystemExecutablePaths: Set<String> = [
+        "/System/Library/CoreServices/CoreServicesUIAgent.app/Contents/MacOS/CoreServicesUIAgent",
+        "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent",
+        "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreautha.bundle/Contents/MacOS/coreautha",
+        "/System/Volumes/Preboot/Cryptexes/App/usr/libexec/AuthenticationServicesAgent",
+        "/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent",
+        "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
+        "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+        "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter",
     ]
 
     private var timer: Timer?
@@ -41,6 +47,31 @@ public final class WindowOverlapWatchdog {
         )
     }
 
+    /// Resolves the canonical executable path for `pid` via kernel `Darwin.proc_pidpath`.
+    /// Fails closed (`nil`) on invalid PIDs (`<= 0`), lookup errors, or boundary truncation.
+    nonisolated public static func executablePath(for pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = Darwin.proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        guard len > 0, Int(len) < pathBuf.count else { return nil }
+        let path = pathBuf.withUnsafeBufferPointer { ptr in
+            ptr.baseAddress.map { String(cString: $0) } ?? ""
+        }
+        guard path.utf8.count == Int(len) else { return nil }
+        return path
+    }
+
+    /// Returns `true` only when `pid > 0` resolves via `Darwin.proc_pidpath` to one of the exact
+    /// SIP/Cryptex-protected system daemons in `allowedSystemExecutablePaths`.
+    /// Spoofed `kCGWindowOwnerName` strings, non-positive PIDs, and lookup errors fail closed.
+    nonisolated public static func isVerifiedSystemOwner(
+        pid: pid_t,
+        resolvePath: (pid_t) -> String? = executablePath(for:)
+    ) -> Bool {
+        guard pid > 0, let path = resolvePath(pid) else { return false }
+        return allowedSystemExecutablePaths.contains(path)
+    }
+
     /// Inspects all on-screen windows strictly above `window` via `CGWindowListCopyWindowInfo`.
     /// Returns the first non-Guard, non-Apple-auth window intersecting `window`'s frame, if any.
     public func detectOverlap(above window: NSWindow) -> OverlappingWindowHit? {
@@ -56,9 +87,7 @@ public final class WindowOverlapWatchdog {
         for entry in rawList {
             let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
             if ownerPID == selfPID { continue }
-
-            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? "unknown"
-            if Self.allowedSystemOwners.contains(ownerName) { continue }
+            if Self.isVerifiedSystemOwner(pid: ownerPID) { continue }
 
             let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             if alpha <= 0.01 { continue }
@@ -70,6 +99,7 @@ public final class WindowOverlapWatchdog {
 
             let overlap = targetCG.intersection(cgBounds)
             if !overlap.isNull && overlap.width > 1.0 && overlap.height > 1.0 {
+                let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? "unknown"
                 let num = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
                 let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
                 return OverlappingWindowHit(

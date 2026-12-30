@@ -148,6 +148,18 @@ if [ -f "$URL_CONSENT_SWIFT" ]; then
   fi
 fi
 
+# 2d1c. WindowOverlapWatchdog verifies all system owners strictly via Darwin.proc_pidpath (no string-only allowedSystemOwners)
+WATCHDOG_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/WindowOverlapWatchdog.swift"
+if [ -f "$WATCHDOG_SWIFT" ]; then
+  if grep -Fq "allowedSystemOwners" "$WATCHDOG_SWIFT" \
+    || ! grep -Fq "Darwin.proc_pidpath" "$WATCHDOG_SWIFT" \
+    || ! grep -Fq "allowedSystemExecutablePaths" "$WATCHDOG_SWIFT" \
+    || ! grep -Fq "isVerifiedSystemOwner" "$WATCHDOG_SWIFT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("WindowOverlapWatchdog must reject string-only allowedSystemOwners and verify system owners via Darwin.proc_pidpath against allowedSystemExecutablePaths")
+  fi
+fi
+
 # 2d2. GuardDaemonHost, GuardIpcTransport, and Rust steery-guard-bin::run_serve enforce staged atomic 0600 bind
 #      (no process-global umask), S_IFSOCK/0700 checks, peer UID verification, fail-closed verify_peer_confinement,
 #      frameInfo validation, prior navigation continuation cancellation, and O_NOFOLLOW + st_ino RO FD staging.

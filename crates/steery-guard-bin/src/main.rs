@@ -1490,6 +1490,12 @@ struct EgressAuditReport {
     unsigned_card_answer_rejected: bool,
     blob_id_dot_rejected: bool,
     http_100_continue_skipped: bool,
+    binary_pin_tamper_rejected: bool,
+    harness_env_isolated: bool,
+    cleartext_non_loopback_http_rejected: bool,
+    curl_config_backslash_escaped: bool,
+    http_response_stream_cap_enforced: bool,
+    per_op_plain_fields_tightened: bool,
     egress_log_path: Option<String>,
     verdict: &'static str,
 }
@@ -2127,6 +2133,107 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         )
     };
 
+    let binary_pin_tamper_rejected = verify_binary_pin_hardening();
+    let harness_env_isolated = !router::harness_allowlisted_env().iter().any(|(k, _)| {
+        k.starts_with("STEERY_")
+            || k.contains("TOKEN")
+            || k.contains("SECRET")
+            || k.starts_with("DYLD_")
+            || k.starts_with("LD_")
+    });
+    let cleartext_non_loopback_http_rejected = steery_guard_core::egress::http_exchange(
+        "http://example.com",
+        "POST",
+        "/v1/ops/cards.list",
+        Some(b"{}"),
+        Some(&workspace_id.to_string()),
+        Some(&secret_token),
+        4096,
+    )
+    .is_err();
+    let curl_config_backslash_escaped = match steery_guard_core::egress::build_curl_config(
+        "https://steery.dev/v1/ops/cards.list",
+        "POST",
+        Some("ws\\trail"),
+        Some("tok\\\"injected"),
+        None,
+    ) {
+        Ok(cfg) => {
+            cfg.contains("header = \"Steery-Workspace: ws\\\\trail\"\n")
+                && cfg.contains("header = \"Authorization: Bearer tok\\\\\\\"injected\"\n")
+                && steery_guard_core::egress::build_curl_config(
+                    "https://steery.dev/v1/ops/cards.list",
+                    "POST",
+                    Some("ws\r\nEvil: 1"),
+                    None,
+                    None,
+                )
+                .is_err()
+        }
+        Err(_) => false,
+    };
+    let http_response_stream_cap_enforced = {
+        let oversized_body = b"HTTP/1.1 200 OK\r\n\r\n0123456789ABCDEF0123456789";
+        let mut cursor_body = std::io::Cursor::new(&oversized_body[..]);
+        let body_capped = read_http_response(&mut cursor_body, 16).is_err();
+
+        let mut huge_hdr = Vec::from(&b"HTTP/1.1 200 OK\r\nX-Pad: "[..]);
+        huge_hdr.resize(70 * 1024, b'A');
+        huge_hdr.extend_from_slice(b"\r\n\r\n{}");
+        let mut cursor_hdr = std::io::Cursor::new(&huge_hdr[..]);
+        let hdr_capped = read_http_response(&mut cursor_hdr, 4096).is_err();
+
+        body_capped && hdr_capped
+    };
+    let per_op_plain_fields_tightened = {
+        let forbidden_everywhere = ["host", "hosts", "server", "held_channels"];
+        let six_ops = [
+            CatalogOpId::BundlesPut,
+            CatalogOpId::WorkspaceChannelsPut,
+            CatalogOpId::TrustAccountsPut,
+            CatalogOpId::WorkspaceSourcesPut,
+            CatalogOpId::AccessStageSecret,
+            CatalogOpId::TrustSecretVarsPut,
+        ];
+        let no_broad_fields = six_ops.iter().all(|op| {
+            let pf = op.policy().allowed_plain_fields;
+            forbidden_everywhere.iter().all(|f| !pf.contains(f))
+        });
+        let trust_accounts_empty = CatalogOpId::TrustAccountsPut
+            .policy()
+            .allowed_plain_fields
+            .is_empty();
+        let sources_no_label_name = {
+            let pf = CatalogOpId::WorkspaceSourcesPut
+                .policy()
+                .allowed_plain_fields;
+            !pf.contains(&"label") && !pf.contains(&"name")
+        };
+        let bundles_no_name = !CatalogOpId::BundlesPut
+            .policy()
+            .allowed_plain_fields
+            .contains(&"name");
+        let channels_no_name = !CatalogOpId::WorkspaceChannelsPut
+            .policy()
+            .allowed_plain_fields
+            .contains(&"name");
+        let access_no_label = !CatalogOpId::AccessStageSecret
+            .policy()
+            .allowed_plain_fields
+            .contains(&"label");
+        let secrets_no_label = !CatalogOpId::TrustSecretVarsPut
+            .policy()
+            .allowed_plain_fields
+            .contains(&"label");
+        no_broad_fields
+            && trust_accounts_empty
+            && sources_no_label_name
+            && bundles_no_name
+            && channels_no_name
+            && access_no_label
+            && secrets_no_label
+    };
+
     // Optional JSONL egress log export when --egress-log or STEERY_GUARD_EGRESS_LOG is set.
     let logged_path = if let Some(path) = egress_log {
         let mut lines = String::new();
@@ -2166,7 +2273,13 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         && legacy_secrets_put_rejected
         && unsigned_card_answer_rejected
         && blob_id_dot_rejected
-        && http_100_continue_skipped;
+        && http_100_continue_skipped
+        && binary_pin_tamper_rejected
+        && harness_env_isolated
+        && cleartext_non_loopback_http_rejected
+        && curl_config_backslash_escaped
+        && http_response_stream_cap_enforced
+        && per_op_plain_fields_tightened;
 
     let report = EgressAuditReport {
         mode: "strict_byok",
@@ -2195,6 +2308,12 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         unsigned_card_answer_rejected,
         blob_id_dot_rejected,
         http_100_continue_skipped,
+        binary_pin_tamper_rejected,
+        harness_env_isolated,
+        cleartext_non_loopback_http_rejected,
+        curl_config_backslash_escaped,
+        http_response_stream_cap_enforced,
+        per_op_plain_fields_tightened,
         egress_log_path: logged_path,
         verdict: if all_ok { "VERIFIED" } else { "FAILED" },
     };
@@ -2207,6 +2326,79 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     if !all_ok {
         std::process::exit(1);
     }
+}
+
+fn verify_binary_pin_hardening() -> bool {
+    use steery_guard_core::confinement::BinaryPin;
+
+    let reject_not_set = router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+        path: PathBuf::from("/bin/echo"),
+        team_id: "not set".into(),
+    })
+    .is_err();
+
+    #[cfg(target_os = "macos")]
+    let platform_ok = {
+        let tmp = std::env::temp_dir().join(format!("steery-guard-tamper-{}", Uuid::now_v7()));
+        let tampered_rejected = if let Ok(mut data) = std::fs::read("/bin/echo") {
+            if data.len() > 4096 {
+                data[4096] ^= 0xff;
+            }
+            let wrote = std::fs::write(&tmp, &data).is_ok();
+            let res = if wrote {
+                router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                    path: tmp.clone(),
+                    team_id: "APPLE00001".into(),
+                })
+                .is_err()
+            } else {
+                false
+            };
+            let _ = std::fs::remove_file(&tmp);
+            res
+        } else {
+            false
+        };
+        let sha_tmp = std::env::temp_dir().join(format!("steery-guard-sha-{}", Uuid::now_v7()));
+        let payload = b"steery-guard-pin-probe";
+        let sha_ok = if std::fs::write(&sha_tmp, payload).is_ok() {
+            let expected = hex::encode(Sha256::digest(payload));
+            let good = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                path: sha_tmp.clone(),
+                sha256_hex: expected,
+            })
+            .is_ok();
+            let bad = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                path: sha_tmp.clone(),
+                sha256_hex: "0".repeat(64),
+            })
+            .is_err();
+            let _ = std::fs::remove_file(&sha_tmp);
+            good && bad
+        } else {
+            false
+        };
+        tampered_rejected && sha_ok
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let platform_ok = {
+        let tmp = std::env::temp_dir().join(format!("steery-guard-nonmac-{}", Uuid::now_v7()));
+        let res = if std::fs::write(&tmp, b"probe").is_ok() {
+            let rejected = router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                path: tmp.clone(),
+                team_id: "TEAM123456".into(),
+            })
+            .is_err();
+            let _ = std::fs::remove_file(&tmp);
+            rejected
+        } else {
+            false
+        };
+        res
+    };
+
+    reject_not_set && platform_ok
 }
 
 #[cfg(target_os = "macos")]

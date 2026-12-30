@@ -4,10 +4,10 @@
 //! shared `steery_guard_core::egress` boundary, verified pinned harness spawning with child
 //! reaping, OS URL launching, and `SCM_RIGHTS` read-only FD delivery.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -243,8 +243,8 @@ impl GuardRouter {
                         );
                     }
                 };
-                let bin_path = match verify_binary_pin(&pin) {
-                    Ok(p) => p,
+                let verified = match verify_binary_pin(&pin) {
+                    Ok(v) => v,
                     Err(reason) => {
                         return (err_env(id, op, ErrorCode::PolicyDenied, &reason), None);
                     }
@@ -273,8 +273,13 @@ impl GuardRouter {
                             );
                         }
                     };
-                let mut cmd = Command::new(&bin_path);
-                cmd.current_dir(&folder_path)
+                if let Err(reason) = verified.verify_unchanged() {
+                    return (err_env(id, op, ErrorCode::PolicyDenied, &reason), None);
+                }
+                let mut cmd = Command::new(&verified.path);
+                cmd.env_clear()
+                    .envs(harness_allowlisted_env())
+                    .current_dir(&folder_path)
                     .env("STEERY_GUARD_WORKSPACE", req.workspace_id.to_string())
                     .env("STEERY_GUARD_AUTHOR", author.to_string())
                     .env(
@@ -555,53 +560,190 @@ fn apply_integration_safely(
     }
 }
 
-fn verify_binary_pin(pin: &BinaryPin) -> Result<PathBuf, String> {
+/// Minimal non-sensitive runtime environment allowlist passed to verified spawned harnesses
+/// after `env_clear()`, preventing inherited Guard secrets, tokens, proxies, or `DYLD_*`/`LD_*`
+/// variables from leaking to child processes.
+pub(crate) fn harness_allowlisted_env() -> Vec<(String, String)> {
+    const SAFE_KEYS: &[&str] = &[
+        "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM",
+    ];
+    let mut env = Vec::new();
+    for key in SAFE_KEYS {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            env.push(((*key).to_owned(), val));
+        }
+    }
+    let safe_path = std::env::var("PATH")
+        .ok()
+        .map(|raw| {
+            raw.split(':')
+                .filter(|seg| seg.starts_with('/') && !seg.is_empty())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
+    env.push(("PATH".to_owned(), safe_path));
+    env
+}
+
+/// Verified regular binary pinned by SHA-256 or macOS verified code signature, holding an open
+/// `O_NOFOLLOW` descriptor and `(st_dev, st_ino)` identity until immediately before `exec`.
+pub(crate) struct VerifiedBinary {
+    pub(crate) path: PathBuf,
+    _fd: File,
+    dev: u64,
+    ino: u64,
+}
+
+impl VerifiedBinary {
+    pub(crate) fn verify_unchanged(&self) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(&self.path)
+            .map_err(|e| format!("re-stat pinned harness failed: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("pinned harness changed to symlink or non-regular file".into());
+        }
+        if meta.dev() != self.dev || meta.ino() != self.ino {
+            return Err("pinned harness inode changed between verification and spawn".into());
+        }
+        Ok(())
+    }
+}
+
+fn open_verified_regular_file(path: &Path) -> Result<(File, u64, u64), String> {
+    if !path.is_absolute() {
+        return Err("pinned harness path must be absolute".into());
+    }
+    let lmeta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("pinned harness path unavailable: {e}"))?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err("pinned harness path must be a regular non-symlink file".into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("cannot open pinned harness: {e}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat pinned harness: {e}"))?;
+    if !fmeta.is_file() {
+        return Err("pinned harness is not a regular file".into());
+    }
+    if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+        return Err("pinned harness changed during open".into());
+    }
+    Ok((file, fmeta.dev(), fmeta.ino()))
+}
+
+pub(crate) fn verify_binary_pin(pin: &BinaryPin) -> Result<VerifiedBinary, String> {
     match pin {
         BinaryPin::PathAndSha256 { path, sha256_hex } => {
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("cannot read pinned harness: {e}"))?;
-            let actual = hex::encode(Sha256::digest(&bytes));
+            let (mut file, dev, ino) = open_verified_regular_file(path)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| format!("cannot read pinned harness: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(sha256_hex) {
                 return Err(format!(
                     "harness SHA-256 pin mismatch (expected {sha256_hex}, got {actual})"
                 ));
             }
-            Ok(path.clone())
+            let verified = VerifiedBinary {
+                path: path.clone(),
+                _fd: file,
+                dev,
+                ino,
+            };
+            verified.verify_unchanged()?;
+            Ok(verified)
         }
         BinaryPin::MacPathAndTeamId { path, team_id } => {
-            let meta = std::fs::metadata(path)
-                .map_err(|e| format!("pinned harness path unavailable: {e}"))?;
-            if !meta.is_file() {
-                return Err("pinned harness path is not a regular file".into());
+            let trimmed_team = team_id.trim();
+            if trimmed_team.is_empty() || trimmed_team.eq_ignore_ascii_case("not set") {
+                return Err("harness Apple Team ID must be a non-empty team identifier".into());
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = path;
+                Err(
+                    "MacPathAndTeamId binary pin is only supported on macOS; use PathAndSha256 on non-macOS"
+                        .into(),
+                )
             }
             #[cfg(target_os = "macos")]
             {
-                let out = Command::new("/usr/bin/codesign")
-                    .args(["-dv", "--verbose=4"])
+                let (file, dev, ino) = open_verified_regular_file(path)?;
+                let verify_out = Command::new("/usr/bin/codesign")
+                    .env_clear()
+                    .args(["--verify", "--strict", "--deep", "--"])
                     .arg(path)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("codesign verification failed: {e}"))?;
+                if !verify_out.status.success() {
+                    return Err("harness Apple code signature verification failed".into());
+                }
+                let display_out = Command::new("/usr/bin/codesign")
+                    .env_clear()
+                    .args(["--display", "--verbose=4", "--"])
+                    .arg(path)
+                    .stdin(Stdio::null())
                     .output()
                     .map_err(|e| format!("codesign inspection failed: {e}"))?;
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let expected = format!("TeamIdentifier={team_id}");
-                if !out.status.success() || !stderr.lines().any(|l| l.trim() == expected) {
+                let stderr = String::from_utf8_lossy(&display_out.stderr);
+                let expected = format!("TeamIdentifier={trimmed_team}");
+                if !display_out.status.success() || !stderr.lines().any(|l| l.trim() == expected) {
                     return Err(format!(
-                        "harness Apple Team ID mismatch (expected {team_id})"
+                        "harness Apple Team ID mismatch (expected {trimmed_team})"
                     ));
                 }
+                let verified = VerifiedBinary {
+                    path: path.clone(),
+                    _fd: file,
+                    dev,
+                    ino,
+                };
+                verified.verify_unchanged()?;
+                Ok(verified)
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = team_id;
-            Ok(path.clone())
         }
     }
 }
 
+fn resolve_trusted_system_bin(candidates: &[&'static str]) -> Result<&'static str, String> {
+    for &candidate in candidates {
+        if let Ok(meta) = std::fs::metadata(candidate)
+            && meta.is_file()
+            && (meta.mode() & 0o111) != 0
+            && (meta.mode() & 0o002) == 0
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "trusted system binary not found in fixed locations: {}",
+        candidates.join(", ")
+    ))
+}
+
 fn spawn_os_open_url(normalized_url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let launcher = "/usr/bin/open";
+    let candidates: &[&'static str] = &["/usr/bin/open"];
     #[cfg(not(target_os = "macos"))]
-    let launcher = "xdg-open";
+    let candidates: &[&'static str] = &["/usr/bin/xdg-open", "/bin/xdg-open"];
 
+    let launcher = resolve_trusted_system_bin(candidates)?;
     let child = Command::new(launcher)
         .arg(normalized_url)
         .stdin(Stdio::null())

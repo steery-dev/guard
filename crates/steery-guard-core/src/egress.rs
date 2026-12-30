@@ -32,7 +32,10 @@ use crate::secrets::SecretHandleStore;
 
 pub const MAX_CATALOG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_LINES: usize = 256;
 const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_CURL_STDERR_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PreparedEgress {
@@ -717,6 +720,92 @@ fn stage_https_body_in_private_dir(body: &[u8]) -> Result<PrivateStageDir, Strin
     Ok(guard)
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn validate_http_method(method: &str) -> Result<(), String> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(format!("invalid HTTP method `{method}`"));
+    }
+    Ok(())
+}
+
+fn validate_header_value(label: &str, value: &str) -> Result<(), String> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(format!("invalid control character in `{label}` header"));
+    }
+    Ok(())
+}
+
+fn escape_curl_config_string(value: &str) -> Result<String, String> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("invalid control character in curl config value".into());
+    }
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_trusted_system_bin(candidates: &[&'static str]) -> Result<&'static str, String> {
+    for &candidate in candidates {
+        if let Ok(meta) = std::fs::metadata(candidate)
+            && meta.is_file()
+            && (meta.mode() & 0o111) != 0
+            && (meta.mode() & 0o002) == 0
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "trusted system binary not found in fixed locations: {}",
+        candidates.join(", ")
+    ))
+}
+
+pub fn build_curl_config(
+    url_str: &str,
+    method: &str,
+    workspace_id: Option<&str>,
+    bearer: Option<&str>,
+    staged_body_path: Option<&Path>,
+) -> Result<String, String> {
+    validate_http_method(method)?;
+    let escaped_url = escape_curl_config_string(url_str)?;
+    let mut cfg = format!(
+        "url = \"{escaped_url}\"\nrequest = \"{method}\"\nproto = \"=https\"\ntlsv1.2\nmax-time = 15\nsilent\nshow-error\ninclude\nheader = \"Accept: application/json, */*\"\nheader = \"Expect:\"\n"
+    );
+    if let Some(ws) = workspace_id {
+        validate_header_value("Steery-Workspace", ws)?;
+        let escaped_ws = escape_curl_config_string(ws)?;
+        cfg.push_str(&format!("header = \"Steery-Workspace: {escaped_ws}\"\n"));
+    }
+    if let Some(tok) = bearer {
+        validate_header_value("Authorization", tok)?;
+        let escaped_tok = escape_curl_config_string(tok)?;
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {escaped_tok}\"\n"
+        ));
+    }
+    if let Some(path) = staged_body_path {
+        let escaped_path = escape_curl_config_string(&path.to_string_lossy())?;
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        cfg.push_str(&format!("data-binary = \"@{escaped_path}\"\n"));
+    }
+    Ok(cfg)
+}
+
 pub fn http_exchange(
     base_url: &str,
     method: &str,
@@ -726,6 +815,10 @@ pub fn http_exchange(
     bearer: Option<&str>,
     max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>, Option<String>), String> {
+    validate_http_method(method)?;
+    if path.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("invalid control character in HTTP path".into());
+    }
     let mut base = Url::parse(base_url).map_err(|e| format!("invalid upstream URL: {e}"))?;
     let scheme = base.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -746,27 +839,6 @@ pub fn http_exchange(
     };
     base.set_path(&full_path);
 
-    let host_header = match (scheme.as_str(), port) {
-        ("http", 80) | ("https", 443) => host.clone(),
-        _ => format!("{host}:{port}"),
-    };
-    let mut req_head = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json, */*\r\nConnection: close\r\n"
-    );
-    if let Some(ws) = workspace_id {
-        let clean_ws = ws.replace(['\r', '\n'], "");
-        req_head.push_str(&format!("Steery-Workspace: {clean_ws}\r\n"));
-    }
-    if let Some(tok) = bearer {
-        let clean_tok = tok.replace(['\r', '\n'], "");
-        req_head.push_str(&format!("Authorization: Bearer {clean_tok}\r\n"));
-    }
-    if let Some(b) = body {
-        req_head.push_str("Content-Type: application/json\r\n");
-        req_head.push_str(&format!("Content-Length: {}\r\n", b.len()));
-    }
-    req_head.push_str("\r\n");
-
     if scheme == "https" {
         return https_exchange_via_curl(
             base.as_str(),
@@ -778,8 +850,44 @@ pub fn http_exchange(
         );
     }
 
+    if !is_loopback_url(&base) {
+        return Err(format!(
+            "cleartext http:// upstream is only permitted for loopback addresses (got `{host}`)"
+        ));
+    }
+
+    let host_header = match (scheme.as_str(), port) {
+        ("http", 80) | ("https", 443) => host.clone(),
+        _ => format!("{host}:{port}"),
+    };
+    let mut req_head = format!(
+        "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json, */*\r\nConnection: close\r\n"
+    );
+    if let Some(ws) = workspace_id {
+        validate_header_value("Steery-Workspace", ws)?;
+        req_head.push_str(&format!("Steery-Workspace: {ws}\r\n"));
+    }
+    if let Some(tok) = bearer {
+        validate_header_value("Authorization", tok)?;
+        req_head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(b) = body {
+        req_head.push_str("Content-Type: application/json\r\n");
+        req_head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req_head.push_str("\r\n");
+
     let stream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("connect upstream {host}:{port} failed: {e}"))?;
+    let peer = stream
+        .peer_addr()
+        .map_err(|e| format!("inspect upstream peer address failed: {e}"))?;
+    if !peer.ip().is_loopback() {
+        return Err(format!(
+            "cleartext http:// upstream resolved to non-loopback address {}",
+            peer.ip()
+        ));
+    }
     let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
 
@@ -802,44 +910,28 @@ fn https_exchange_via_curl(
     bearer: Option<&str>,
     max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>, Option<String>), String> {
-    // Pass URL and sensitive Authorization header via stdin (`--config -`) so zero tokens
-    // appear in process argv. Uses OS TLS with TLS 1.2+ and strict https-only protocol.
-    let mut cfg = format!(
-        "url = \"{}\"\nrequest = \"{method}\"\nproto = \"=https\"\ntlsv1.2\nmax-time = 15\nsilent\nshow-error\ninclude\nheader = \"Accept: application/json, */*\"\nheader = \"Expect:\"\n",
-        url_str.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    if let Some(ws) = workspace_id {
-        let clean_ws = ws.replace(['\r', '\n', '"'], "");
-        cfg.push_str(&format!("header = \"Steery-Workspace: {clean_ws}\"\n"));
-    }
-    if let Some(tok) = bearer {
-        let clean_tok = tok.replace(['\r', '\n', '"'], "");
-        cfg.push_str(&format!("header = \"Authorization: Bearer {clean_tok}\"\n"));
-    }
-
-    let _staged_body = if let Some(b) = body {
-        let staged = stage_https_body_in_private_dir(b)?;
-        cfg.push_str("header = \"Content-Type: application/json\"\n");
-        cfg.push_str(&format!(
-            "data-binary = \"@{}\"\n",
-            staged
-                .file
-                .to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-        ));
-        Some(staged)
-    } else {
-        None
+    let staged_body = match body {
+        Some(b) => Some(stage_https_body_in_private_dir(b)?),
+        None => None,
     };
+    let cfg = build_curl_config(
+        url_str,
+        method,
+        workspace_id,
+        bearer,
+        staged_body.as_ref().map(|s| s.file.as_path()),
+    )?;
 
     #[cfg(target_os = "macos")]
-    let curl_bin = "/usr/bin/curl";
+    let curl_candidates: &[&'static str] = &["/usr/bin/curl"];
     #[cfg(not(target_os = "macos"))]
-    let curl_bin = "curl";
+    let curl_candidates: &[&'static str] = &["/usr/bin/curl", "/bin/curl"];
+    let curl_bin = resolve_trusted_system_bin(curl_candidates)?;
 
+    // `-q` disables ~/.curlrc and `env_clear()` blocks ambient proxy / CURL_HOME / LD_* env vars.
     let mut child = Command::new(curl_bin)
-        .args(["--config", "-"])
+        .env_clear()
+        .args(["-q", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -848,15 +940,98 @@ fn https_exchange_via_curl(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg.as_bytes());
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("curl wait failed: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("HTTPS request failed: {}", stderr.trim()));
+
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        if let Some(mut err_r) = stderr_pipe {
+            let _ = (&mut err_r)
+                .take(MAX_CURL_STDERR_BYTES as u64)
+                .read_to_end(&mut collected);
+            let mut drain = [0u8; 4096];
+            while let Ok(n) = err_r.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&collected).into_owned()
+    });
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "curl stdout pipe unavailable".to_string())?;
+    let max_wire_bytes = (max_response_bytes as u64)
+        .saturating_add(MAX_HTTP_HEADER_BYTES as u64)
+        .saturating_add(1);
+    let mut limited_stdout = stdout_pipe.take(max_wire_bytes);
+    let parse_res = read_http_response(&mut limited_stdout, max_response_bytes);
+    drop(limited_stdout);
+
+    match parse_res {
+        Ok(parsed) => {
+            let status = child.wait().map_err(|e| format!("curl wait failed: {e}"))?;
+            let stderr = stderr_handle.join().unwrap_or_default();
+            if !status.success() {
+                let mut msg = stderr.trim().to_string();
+                if let Some(tok) = bearer
+                    && !tok.is_empty()
+                {
+                    msg = msg.replace(tok, "[REDACTED]");
+                }
+                return Err(format!("HTTPS request failed: {msg}"));
+            }
+            Ok(parsed)
+        }
+        Err(parse_err) => {
+            let _ = child.kill();
+            let status = child.wait().ok();
+            let stderr = stderr_handle.join().unwrap_or_default();
+            if status.is_some_and(|s| !s.success()) && !stderr.trim().is_empty() {
+                let mut msg = stderr.trim().to_string();
+                if let Some(tok) = bearer
+                    && !tok.is_empty()
+                {
+                    msg = msg.replace(tok, "[REDACTED]");
+                }
+                return Err(format!("HTTPS request failed: {msg}"));
+            }
+            Err(parse_err)
+        }
     }
-    let mut cursor = std::io::Cursor::new(output.stdout);
-    read_http_response(&mut cursor, max_response_bytes)
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    remaining_budget: &mut usize,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|e| format!("read HTTP header failed: {e}"))?;
+        if avail.is_empty() {
+            break;
+        }
+        let nl_pos = avail.iter().position(|&b| b == b'\n');
+        let take = match nl_pos {
+            Some(pos) => pos + 1,
+            None => avail.len(),
+        };
+        if take > *remaining_budget {
+            return Err(format!(
+                "HTTP response headers exceed {MAX_HTTP_HEADER_BYTES}-byte cap"
+            ));
+        }
+        buf.extend_from_slice(&avail[..take]);
+        *remaining_budget -= take;
+        reader.consume(take);
+        if nl_pos.is_some() {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Parses an HTTP/1.x response, transparently skipping any interim `1xx` header blocks
@@ -866,6 +1041,7 @@ pub fn read_http_response<R: Read>(
     max_body_bytes: usize,
 ) -> Result<(u16, Vec<u8>, Option<String>), String> {
     let mut reader = BufReader::new(stream);
+    let mut header_budget = MAX_HTTP_HEADER_BYTES;
     let mut status: u16;
     let mut content_length: Option<usize>;
     let mut chunked: bool;
@@ -873,11 +1049,8 @@ pub fn read_http_response<R: Read>(
     let mut interim_seen = 0usize;
 
     loop {
-        let mut status_line = String::new();
-        let n = reader
-            .read_line(&mut status_line)
-            .map_err(|e| format!("read HTTP status failed: {e}"))?;
-        if n == 0 {
+        let status_line = read_bounded_line(&mut reader, &mut header_budget)?;
+        if status_line.is_empty() {
             return Err("unexpected EOF reading HTTP status line".into());
         }
         status = status_line
@@ -889,11 +1062,17 @@ pub fn read_http_response<R: Read>(
         content_length = None;
         chunked = false;
         content_type = None;
+        let mut header_lines = 0usize;
         loop {
-            let mut line = String::new();
-            let hn = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-            if hn == 0 || line == "\r\n" || line == "\n" {
+            let line = read_bounded_line(&mut reader, &mut header_budget)?;
+            if line.is_empty() || line == "\r\n" || line == "\n" {
                 break;
+            }
+            header_lines += 1;
+            if header_lines > MAX_HTTP_HEADER_LINES {
+                return Err(format!(
+                    "HTTP response exceeds {MAX_HTTP_HEADER_LINES} header lines"
+                ));
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();
@@ -922,9 +1101,9 @@ pub fn read_http_response<R: Read>(
 
     let body = if chunked {
         let mut out = Vec::new();
+        let mut chunk_line_budget = MAX_HTTP_HEADER_BYTES;
         loop {
-            let mut sz_line = String::new();
-            reader.read_line(&mut sz_line).map_err(|e| e.to_string())?;
+            let sz_line = read_bounded_line(&mut reader, &mut chunk_line_budget)?;
             let hex_part = sz_line.trim().split(';').next().unwrap_or("");
             let chunk_len = usize::from_str_radix(hex_part, 16)
                 .map_err(|_| format!("invalid HTTP chunk size `{hex_part}`"))?;

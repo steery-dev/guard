@@ -147,9 +147,34 @@ if [ -f "$GUARD_BIN_MAIN" ]; then
     || ! grep -Fq "S_IFSOCK" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "validate_peer_uid" "$GUARD_BIN_MAIN" \
     || grep -E 'let _ =.*verify_peer_confinement' "$GUARD_BIN_MAIN" >/dev/null \
-    || ! grep -Fq "network_blocked_by_kernel" "$GUARD_BIN_MAIN"; then
+    || ! grep -Fq "network_blocked_by_kernel" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "MAX_CONCURRENT_PEERS" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "set_read_timeout" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "set_write_timeout" "$GUARD_BIN_MAIN"; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, or fail-closed verify_peer_confinement")
+    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, fail-closed verify_peer_confinement, concurrent peer cap, or IO timeouts")
+  fi
+fi
+GUARD_BIN_ROUTER="$ROOT/crates/steery-guard-bin/src/router.rs"
+if [ -f "$GUARD_BIN_ROUTER" ]; then
+  if ! grep -Fq '"--verify"' "$GUARD_BIN_ROUTER" \
+    || ! grep -Fq '"--strict"' "$GUARD_BIN_ROUTER" \
+    || ! grep -Fq "env_clear()" "$GUARD_BIN_ROUTER" \
+    || ! grep -Fq "reap_child" "$GUARD_BIN_ROUTER" \
+    || grep -Fq 'let launcher = "xdg-open"' "$GUARD_BIN_ROUTER"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-bin router.rs missing strict codesign verification, env_clear/reap_child, or absolute xdg-open path")
+  fi
+fi
+GUARD_CORE_EGRESS="$ROOT/crates/steery-guard-core/src/egress.rs"
+if [ -f "$GUARD_CORE_EGRESS" ]; then
+  if ! grep -Fq "is_loopback_url" "$GUARD_CORE_EGRESS" \
+    || ! grep -Fq "env_clear()" "$GUARD_CORE_EGRESS" \
+    || ! grep -Fq '"-q"' "$GUARD_CORE_EGRESS" \
+    || grep -Fq "wait_with_output()" "$GUARD_CORE_EGRESS" \
+    || grep -Fq 'let curl_bin = "curl"' "$GUARD_CORE_EGRESS"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-core egress.rs missing loopback HTTP guard, curl -q/env_clear, streaming cap, or absolute curl path")
   fi
 fi
 if [ -f "$AIRLOCK_SWIFT" ]; then
@@ -331,6 +356,14 @@ step3_ok = len(step3_notes) == 0
 step4_notes: list[str] = []
 s4_egress = parse_json(sys.argv[13], "step4.byok_zero_knowledge", step4_notes)
 s4_egress["live_egress_command"] = "steery-guard audit --egress --json"
+required_egress_bools = (
+    "binary_pin_tamper_rejected",
+    "harness_env_isolated",
+    "cleartext_non_loopback_http_rejected",
+    "curl_config_backslash_escaped",
+    "http_response_stream_cap_enforced",
+    "per_op_plain_fields_tightened",
+)
 if (
     s4_egress.get("verdict") != "VERIFIED"
     or s4_egress.get("canary_plaintext_hits_on_wire") != 0
@@ -338,6 +371,9 @@ if (
     or s4_egress.get("hosted_judge_wire_bytes") != 0
 ):
     step4_notes.append(f"step4.byok_zero_knowledge verdict={s4_egress.get('verdict')}")
+for key in required_egress_bools:
+    if s4_egress.get(key) is not True:
+        step4_notes.append(f"step4.byok_zero_knowledge.{key}={s4_egress.get(key)}")
 step4_ok = len(step4_notes) == 0
 
 step1_status = "VERIFIED" if step1_ok else "FAILED"

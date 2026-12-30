@@ -119,10 +119,32 @@ AIRLOCK_SWIFT="$SWIFT_PKG/Sources/SteeryWebHost/LockdownWebAirlock.swift"
 if [ -f "$AIRLOCK_SWIFT" ]; then
   if ! grep -Fq "isLockdownModeEnabled = true" "$AIRLOCK_SWIFT" \
     || ! grep -Fq "allowFailover = false" "$AIRLOCK_SWIFT" \
+    || ! grep -Fq "invalidBlackholePort" "$AIRLOCK_SWIFT" \
     || ! grep -Fq "WKNavigationDelegate" "$AIRLOCK_SWIFT" \
     || ! grep -Fq "WKUIDelegate" "$AIRLOCK_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("LockdownWebAirlock missing isLockdownModeEnabled, allowFailover=false, WKNavigationDelegate, or WKUIDelegate")
+    STATIC_NOTES+=("LockdownWebAirlock missing isLockdownModeEnabled, allowFailover=false, fail-closed invalidBlackholePort, WKNavigationDelegate, or WKUIDelegate")
+  fi
+fi
+
+# 2d1. SteeryLauncher closes all FDs >= 4 (never capped at 255) and uses POSIX_SPAWN_CLOEXEC_DEFAULT + waitpid reap in self-probes
+LAUNCHER_SWIFT="$SWIFT_PKG/Sources/SteeryLauncher/main.swift"
+if [ -f "$LAUNCHER_SWIFT" ]; then
+  if grep -F "4..<256" "$LAUNCHER_SWIFT" >/dev/null \
+    || ! grep -F "closeFDs(from: 4)" "$LAUNCHER_SWIFT" >/dev/null \
+    || ! grep -F "POSIX_SPAWN_CLOEXEC_DEFAULT" "$LAUNCHER_SWIFT" >/dev/null \
+    || ! grep -F "waitpid(" "$LAUNCHER_SWIFT" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("SteeryLauncher must avoid 4..<256 FD cap and enforce closeFDs(from: 4), POSIX_SPAWN_CLOEXEC_DEFAULT, and waitpid reap")
+  fi
+fi
+
+# 2d1b. GuardURLConsentSheet requires explicit consent for closed-box or strict-mode steery:// URLs
+URL_CONSENT_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/GuardURLConsentSheet.swift"
+if [ -f "$URL_CONSENT_SWIFT" ]; then
+  if ! grep -F "constructedByClosedBox || strictMode" "$URL_CONSENT_SWIFT" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("GuardURLConsentSheet must check constructedByClosedBox || strictMode before allowing steery:// URLs")
   fi
 fi
 
@@ -136,6 +158,8 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
     || grep -F "verified-local-chain" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F 'answerPayload["response"] = preSigned' "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "safeUnlinkOwnedSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F "Darwin.unlink(socketPath)" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "peerEffectiveUID" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "sealCardAnswer" "$DAEMON_HOST_SWIFT" >/dev/null; then
@@ -204,9 +228,12 @@ else
     || ! grep -Fq "S_IFSOCK" "$IPC_TRANSPORT_SWIFT" \
     || ! grep -Fq "O_NOFOLLOW" "$IPC_TRANSPORT_SWIFT" \
     || ! grep -Fq "st_ino" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "maxDrainCmsgFDs" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "drainScmRightsControlBuffer" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "safeUnlinkOwnedSocket" "$IPC_TRANSPORT_SWIFT" \
     || ! grep -Fq "peerEffectiveUID" "$IPC_TRANSPORT_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("GuardIpcTransport must avoid process-global umask() and enforce staged atomic rename, S_IFSOCK, O_NOFOLLOW, fstat st_ino, and peerEffectiveUID")
+    STATIC_NOTES+=("GuardIpcTransport must avoid process-global umask() and enforce staged atomic rename, S_IFSOCK, O_NOFOLLOW, fstat st_ino, 32-FD SCM_RIGHTS draining, safeUnlinkOwnedSocket, and peerEffectiveUID")
   fi
 fi
 
@@ -354,6 +381,20 @@ for name, payload in (
     else:
         if v not in ("VERIFIED", "SKIPPED_NON_MACOS"):
             step3_notes.append(f"{name} verdict={v}")
+
+if is_macos:
+    for key in (
+        "closedBoxSteeryURLRequiresConsent",
+        "scmRightsDrainAndErrorCleanupOK",
+        "unboundStopPreservesForeignPathOK",
+    ):
+        if s3_host.get(key) is not True:
+            step3_notes.append(f"step3.mac_guard_host.{key}={s3_host.get(key)}")
+    if s3_launcher.get("highFDClosed") is not True:
+        step3_notes.append(f"step3.mac_seatbelt_launcher.highFDClosed={s3_launcher.get('highFDClosed')}")
+    for key in ("blackholeNilPortRejected", "unboundStopPreservesForeignPathOK"):
+        if s3_web.get(key) is not True:
+            step3_notes.append(f"step3.mac_lockdown_webhost.{key}={s3_web.get(key)}")
 
 step3_ok = len(step3_notes) == 0
 

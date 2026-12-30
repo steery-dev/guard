@@ -19,6 +19,8 @@ struct WebHostSelfVerifyReport: Codable {
     var blockedNavigationCount: Int
     var standaloneWindowHasDelegates: Bool
     var closedBridgeRejectsUnknown: Bool
+    var blackholeNilPortRejected: Bool
+    var unboundStopPreservesForeignPathOK: Bool
     var liveSocketIpcDispatchOK: Bool
     var verdict: String
 }
@@ -31,6 +33,7 @@ final class WebHostIpcServer {
     let socketPath: String
     private let surface: UnifiedPictureTileSurface
     private var listenFD: Int32 = -1
+    private var boundSocketIdentity: (dev: dev_t, ino: ino_t)?
     private var running = false
 
     init(socketPath: String, surface: UnifiedPictureTileSurface) {
@@ -41,6 +44,13 @@ final class WebHostIpcServer {
     func start() throws {
         let fd = try GuardIpcTransport.bindUnixSocket(path: socketPath, backlog: 16)
         self.listenFD = fd
+        var st = stat()
+        if socketPath.withCString({ Darwin.lstat($0, &st) }) == 0,
+           (st.st_mode & S_IFMT) == S_IFSOCK {
+            self.boundSocketIdentity = (dev: st.st_dev, ino: st.st_ino)
+        } else {
+            self.boundSocketIdentity = nil
+        }
         self.running = true
 
         let acceptThread = Thread { [weak self] in
@@ -57,8 +67,14 @@ final class WebHostIpcServer {
             _ = Darwin.shutdown(listenFD, SHUT_RDWR)
             Darwin.close(listenFD)
             listenFD = -1
+            let identity = boundSocketIdentity
+            boundSocketIdentity = nil
+            GuardIpcTransport.safeUnlinkOwnedSocket(
+                path: socketPath,
+                expectedDev: identity?.dev,
+                expectedIno: identity?.ino
+            )
         }
-        Darwin.unlink(socketPath)
     }
 
     private nonisolated func runAcceptLoop(listenFD: Int32) {
@@ -433,6 +449,17 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
                 messageSurfaceID: "verify-chart-1"
             )
 
+            // Verify nil/zero SOCKSv5 blackhole port fails closed instead of skipping proxy installation.
+            let blackholeNilPortRejected: Bool
+            do {
+                _ = try LockdownWebAirlock.makeBlackholeProxyConfiguration(port: 0)
+                blackholeNilPortRejected = false
+            } catch WebAirlockError.invalidBlackholePort(0) {
+                blackholeNilPortRejected = true
+            } catch {
+                blackholeNilPortRejected = false
+            }
+
             // Also verify live socket accept() + web.surface_render (SCM_RIGHTS RO FD) + web.surface_hover IPC dispatch.
             let baseTmp = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             var dirTmpl = Array("/\(baseTmp)/steery-webhost-verify-XXXXXX".utf8CString)
@@ -445,7 +472,17 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
                 : ""
             let verifySock = "\(verifySockDir)/webhost.sock"
             var ipcDispatchOK = false
+            var unboundStopPreservesForeignPathOK = false
             if !verifySockDir.isEmpty {
+                let regularFilePath = "\(verifySockDir)/not-a-socket.txt"
+                FileManager.default.createFile(atPath: regularFilePath, contents: Data("keep".utf8))
+                let unboundServer = WebHostIpcServer(socketPath: regularFilePath, surface: surface)
+                let bindRejected = (try? unboundServer.start()) == nil
+                unboundServer.stop()
+                unboundStopPreservesForeignPathOK = bindRejected
+                    && FileManager.default.fileExists(atPath: regularFilePath)
+                try? FileManager.default.removeItem(atPath: regularFilePath)
+
                 let server = WebHostIpcServer(socketPath: verifySock, surface: surface)
                 defer {
                     server.stop()
@@ -484,7 +521,8 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
             let allOK = rtcOK && hits == 0 && pngMagic && writeDenied && hover.label == "Revenue Q4"
                 && hoverNonFiniteRejected && invalidSurfaceIDsRejected
                 && nonAirlockSchemesBlocked && standaloneWindowHasDelegates
-                && badRejected && originEnforced && ipcDispatchOK
+                && badRejected && originEnforced && blackholeNilPortRejected
+                && unboundStopPreservesForeignPathOK && ipcDispatchOK
 
             let report = WebHostSelfVerifyReport(
                 contentRulesCompiled: true,
@@ -500,6 +538,8 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
                 blockedNavigationCount: blockedNavCount,
                 standaloneWindowHasDelegates: standaloneWindowHasDelegates,
                 closedBridgeRejectsUnknown: badRejected,
+                blackholeNilPortRejected: blackholeNilPortRejected,
+                unboundStopPreservesForeignPathOK: unboundStopPreservesForeignPathOK,
                 liveSocketIpcDispatchOK: ipcDispatchOK,
                 verdict: allOK ? "VERIFIED" : "FAILED"
             )

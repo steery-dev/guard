@@ -215,6 +215,7 @@ public final class GuardDaemonHost {
     private let egressClient: SteeryGuardEgressClient
     private let peerSlots = GuardPeerSlotCounter(limit: GuardDaemonHost.maxConcurrentPeers)
     private var listenFD: Int32 = -1
+    private var boundSocketIdentity: (dev: dev_t, ino: ino_t)?
     private var serving = false
     private var activePeers: [Int32: GuardPeerConnection] = [:]
     private var activePeerPIDs: [Int32: pid_t] = [:]
@@ -305,6 +306,13 @@ public final class GuardDaemonHost {
     public func bindSocket() throws -> Int32 {
         let fd = try GuardIpcTransport.bindUnixSocket(path: socketPath, backlog: 16)
         self.listenFD = fd
+        var st = stat()
+        if socketPath.withCString({ Darwin.lstat($0, &st) }) == 0,
+           (st.st_mode & S_IFMT) == S_IFSOCK {
+            self.boundSocketIdentity = (dev: st.st_dev, ino: st.st_ino)
+        } else {
+            self.boundSocketIdentity = nil
+        }
         return fd
     }
 
@@ -1316,8 +1324,14 @@ public final class GuardDaemonHost {
             _ = Darwin.shutdown(listenFD, SHUT_RDWR)
             Darwin.close(listenFD)
             listenFD = -1
+            let identity = boundSocketIdentity
+            boundSocketIdentity = nil
+            GuardIpcTransport.safeUnlinkOwnedSocket(
+                path: socketPath,
+                expectedDev: identity?.dev,
+                expectedIno: identity?.ino
+            )
         }
-        Darwin.unlink(socketPath)
     }
 }
 

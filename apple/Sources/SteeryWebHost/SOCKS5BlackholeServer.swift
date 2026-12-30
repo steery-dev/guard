@@ -60,8 +60,13 @@ public final class SOCKS5BlackholeServer: @unchecked Sendable {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
 
+        let boundPort = UInt16(bigEndian: bound.sin_port)
+        guard boundPort != 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+        }
         self.listenFD = fd
-        self.port = UInt16(bigEndian: bound.sin_port)
+        self.port = boundPort
         _ = Darwin.fcntl(fd, F_SETFL, O_NONBLOCK)
         _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
         startAccepting()

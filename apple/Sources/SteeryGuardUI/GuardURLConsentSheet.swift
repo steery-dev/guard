@@ -64,6 +64,9 @@ public final class GuardURLPolicyStore: @unchecked Sendable {
         }
 
         if scheme == "steery" {
+            if constructedByClosedBox || strictMode {
+                return .prompt(url, host: scheme)
+            }
             return .allow(url)
         }
         if scheme == "x-apple.systempreferences" || scheme == "slack" {

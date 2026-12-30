@@ -64,6 +64,9 @@ struct SteeryLauncherMain {
         // Clear FD_CLOEXEC on FD 3 so execve'd SteeryUI inherits it.
         _ = Darwin.fcntl(3, F_SETFD, 0)
 
+        // Close all inherited FDs >= 4 via `/dev/fd` (with RLIMIT_NOFILE fallback) BEFORE Seatbelt.
+        GuardIpcTransport.closeFDs(from: 4)
+
         // Apply Seatbelt `gui-windowserver.sb` BEFORE entering closed `SteeryUI`.
         applySeatbelt(
             profile: profileText,
@@ -72,7 +75,7 @@ struct SteeryLauncherMain {
             childBin: targetBin
         )
 
-        // Redirect stdin/stdout/stderr to `/dev/null` and close any stray FDs > 3.
+        // Redirect stdin/stdout/stderr to `/dev/null` and re-sweep any stray FDs >= 4.
         let devNull = Darwin.open("/dev/null", O_RDWR)
         if devNull >= 0 {
             Darwin.dup2(devNull, 0)
@@ -80,9 +83,7 @@ struct SteeryLauncherMain {
             Darwin.dup2(devNull, 2)
             if devNull > 3 { Darwin.close(devNull) }
         }
-        for fd: Int32 in 4..<256 {
-            Darwin.close(fd)
-        }
+        GuardIpcTransport.closeFDs(from: 4)
 
         // Run fail-closed self-probes BEFORE sending `sys.launcher_ready` & calling `execve`.
         guard runSelfProbes(realHome: realHome) else {
@@ -190,6 +191,7 @@ struct SteeryLauncherMain {
         let wf = Darwin.open("/tmp/steery-launcher-self-probe", O_CREAT | O_WRONLY, 0o600)
         if wf >= 0 {
             Darwin.close(wf)
+            _ = Darwin.unlink("/tmp/steery-launcher-self-probe")
             return false
         }
 
@@ -200,13 +202,26 @@ struct SteeryLauncherMain {
             return false
         }
 
-        // 4. Shell spawn (/bin/sh) must fail.
+        // 4. Shell spawn (/bin/sh) must fail; set POSIX_SPAWN_CLOEXEC_DEFAULT so FD 3
+        //    is never inherited if Seatbelt fails, and SIGKILL + waitpid reap on unexpected spawn.
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else { return false }
+        defer { posix_spawnattr_destroy(&attr) }
+        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0 else { return false }
+
         var pid: pid_t = 0
         let sh = strdup("/bin/sh")!
         var argv: [UnsafeMutablePointer<CChar>?] = [sh, nil]
-        let sp = posix_spawn(&pid, "/bin/sh", nil, nil, &argv, nil)
+        let sp = posix_spawn(&pid, "/bin/sh", nil, &attr, &argv, nil)
         free(sh)
-        if sp == 0 { return false }
+        if sp == 0 {
+            if pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+                var status: Int32 = 0
+                while Darwin.waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+            }
+            return false
+        }
 
         return true
     }

@@ -9,6 +9,7 @@ public enum WebAirlockError: Error, Sendable, Equatable {
     case contentRulesCompileFailed(String)
     case invalidBridgeMessage(String)
     case invalidSurfaceID(String)
+    case invalidBlackholePort(UInt16)
 }
 
 /// Custom `steery-guard-web://` URL scheme handler serving decrypted payloads strictly from
@@ -445,6 +446,17 @@ public final class LockdownWebAirlock {
         return LockdownWebAirlock(blackhole: blackhole, contentRuleList: ruleList)
     }
 
+    /// Builds the fail-closed non-failover loopback SOCKSv5 blackhole `ProxyConfiguration`.
+    /// Throws `WebAirlockError.invalidBlackholePort` when `rawPort` cannot form a valid `NWEndpoint.Port`.
+    public static func makeBlackholeProxyConfiguration(port rawPort: UInt16) throws -> ProxyConfiguration {
+        guard rawPort != 0, let port = NWEndpoint.Port(rawValue: rawPort) else {
+            throw WebAirlockError.invalidBlackholePort(rawPort)
+        }
+        var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: .ipv4(.loopback), port: port))
+        proxy.allowFailover = false
+        return proxy
+    }
+
     /// Creates a strictly airlocked `WKWebView` backed by all 5 layers plus a retained fail-closed
     /// `WKNavigationDelegate` and `WKUIDelegate` pinned strictly to `steery-guard-web://<surfaceID>/...`.
     public func makeAirlockedWebView(
@@ -458,11 +470,8 @@ public final class LockdownWebAirlock {
         let config = WKWebViewConfiguration()
         let dataStore = WKWebsiteDataStore.nonPersistent()
 
-        if let port = NWEndpoint.Port(rawValue: blackhole.port) {
-            var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: .ipv4(.loopback), port: port))
-            proxy.allowFailover = false
-            dataStore.proxyConfigurations = [proxy]
-        }
+        let proxy = try Self.makeBlackholeProxyConfiguration(port: blackhole.port)
+        dataStore.proxyConfigurations = [proxy]
         config.websiteDataStore = dataStore
         config.defaultWebpagePreferences.isLockdownModeEnabled = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false

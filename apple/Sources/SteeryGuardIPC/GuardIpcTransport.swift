@@ -26,6 +26,9 @@ public struct GuardIpcReply: Sendable {
 /// read-only FD handoff and kernel `LOCAL_PEERPID`/`LOCAL_PEERCRED` inspection
 /// (wire-identical to `crates/steery-guard-sandbox`).
 public enum GuardIpcTransport {
+    /// Maximum number of `SCM_RIGHTS` FDs drained per `recvmsg` call (mirrors Rust `transport.rs`).
+    private static let maxDrainCmsgFDs = 32
+
     /// Darwin `__DARWIN_ALIGN32` aligns `cmsghdr` boundaries to 4 bytes on arm64 & x86_64.
     private static func cmsgAlign(_ len: Int) -> Int {
         (len + 3) & ~3
@@ -37,6 +40,79 @@ public enum GuardIpcTransport {
 
     private static func cmsgLen(_ dataLen: Int) -> Int {
         cmsgAlign(MemoryLayout<cmsghdr>.size) + dataLen
+    }
+
+    /// Closes all open file descriptors `>= firstFD` except an optional `keepFD`.
+    /// Enumerates `/dev/fd` when accessible and falls back to `RLIMIT_NOFILE` / `_SC_OPEN_MAX` sweep
+    /// (mirrors Rust `steery-guard-sandbox::transport::close_fds_from`).
+    public static func closeFDs(from firstFD: Int32, keep keepFD: Int32? = nil) {
+        let lo = max(0, firstFD)
+        if closeFDsViaDevFD(from: lo, keep: keepFD) {
+            return
+        }
+        closeFDsViaRlimit(from: lo, keep: keepFD)
+    }
+
+    private static func closeFDsViaDevFD(from firstFD: Int32, keep keepFD: Int32?) -> Bool {
+        guard let dir = Darwin.opendir("/dev/fd") else {
+            return false
+        }
+        let dirFD = Darwin.dirfd(dir)
+        var toClose: [Int32] = []
+        while let ent = Darwin.readdir(dir) {
+            let parsed: Int32? = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cstr in
+                    Int32(String(cString: cstr))
+                }
+            }
+            if let fd = parsed, fd >= firstFD, fd != dirFD, fd != keepFD {
+                toClose.append(fd)
+            }
+        }
+        Darwin.closedir(dir)
+        for fd in toClose {
+            Darwin.close(fd)
+        }
+        return true
+    }
+
+    private static func closeFDsViaRlimit(from firstFD: Int32, keep keepFD: Int32?) {
+        let rlimInfinity: rlim_t = (rlim_t(1) << 63) - 1 // Darwin RLIM_INFINITY
+        var limit: Int64 = 4096
+        var rl = rlimit(rlim_cur: 0, rlim_max: 0)
+        if Darwin.getrlimit(RLIMIT_NOFILE, &rl) == 0,
+           rl.rlim_cur != rlimInfinity,
+           rl.rlim_cur > 0 {
+            limit = max(limit, Int64(min(rl.rlim_cur, UInt64(Int64.max))))
+        }
+        let sc = Darwin.sysconf(_SC_OPEN_MAX)
+        if sc > 0 {
+            limit = max(limit, Int64(sc))
+        }
+        let upper = Int32(min(max(limit, 4096), 1_048_576))
+        if firstFD < upper {
+            for fd in firstFD..<upper where fd != keepFD {
+                Darwin.close(fd)
+            }
+        }
+    }
+
+    /// Unlinks `path` ONLY if `lstat` verifies it is still a Unix domain socket (`S_IFSOCK`)
+    /// owned by the current effective UID (and matches `expectedDev`/`expectedIno` when given).
+    public static func safeUnlinkOwnedSocket(
+        path: String,
+        expectedDev: dev_t? = nil,
+        expectedIno: ino_t? = nil
+    ) {
+        var st = stat()
+        guard path.withCString({ Darwin.lstat($0, &st) }) == 0,
+              (st.st_mode & S_IFMT) == S_IFSOCK,
+              st.st_uid == Darwin.geteuid() else {
+            return
+        }
+        if let expectedDev, st.st_dev != expectedDev { return }
+        if let expectedIno, st.st_ino != expectedIno { return }
+        _ = path.withCString { Darwin.unlink($0) }
     }
 
     public static func createSocketPair() throws -> (Int32, Int32) {
@@ -213,6 +289,13 @@ public enum GuardIpcTransport {
             let err = errno
             Darwin.close(fd)
             throw GuardTransportError.posix(err, "connect \(path) failed")
+        }
+        do {
+            let peerUID = try peerEffectiveUID(of: fd)
+            try validatePeerUID(peerUID)
+        } catch {
+            Darwin.close(fd)
+            throw error
         }
         return fd
     }
@@ -435,15 +518,21 @@ public enum GuardIpcTransport {
 
     public static func recvEnvelope(fd: Int32) throws -> (GuardWireEnvelope, Int32?) {
         let (header, attachedFD) = try recvExactMaybeFD(sock: fd, byteCount: 4)
+        var keepAttachedFD = false
+        defer {
+            if !keepAttachedFD, let attachedFD {
+                Darwin.close(attachedFD)
+            }
+        }
         let len = header.withUnsafeBytes { ptr -> Int in
             Int(UInt32(bigEndian: ptr.load(as: UInt32.self)))
         }
         if len == 0 || len > guardMaxControlFrameBytes {
-            if let attachedFD { Darwin.close(attachedFD) }
             throw GuardTransportError.frameTooLarge(len)
         }
         let bodyData = try readExact(fd: fd, byteCount: len)
         let env = try JSONDecoder().decode(GuardWireEnvelope.self, from: bodyData)
+        keepAttachedFD = true
         return (env, attachedFD)
     }
 
@@ -546,11 +635,69 @@ public enum GuardIpcTransport {
         }
     }
 
+    /// Drains every `SCM_RIGHTS` `cmsghdr` and FD in a received `msg_control` buffer:
+    /// validates `cmsg_len` and buffer bounds, marks the first valid FD `FD_CLOEXEC`,
+    /// and immediately closes all surplus FDs so peers cannot leak FDs into Guard.
+    public static func drainScmRightsControlBuffer(
+        _ ctrlBuf: UnsafeRawBufferPointer,
+        controlLength: Int,
+        into gotFD: inout Int32?
+    ) {
+        guard let base = ctrlBuf.baseAddress else { return }
+        let ctrlLenReceived = min(max(0, controlLength), ctrlBuf.count)
+        let hdrSize = MemoryLayout<cmsghdr>.size
+        let hdrLen = cmsgLen(0)
+        let minOneFDLen = cmsgLen(MemoryLayout<Int32>.size)
+        var offset = 0
+        while offset + hdrSize <= ctrlLenReceived {
+            var hdr = cmsghdr()
+            memcpy(&hdr, base.advanced(by: offset), hdrSize)
+            let cmsgTotal = Int(hdr.cmsg_len)
+            if cmsgTotal < hdrSize {
+                break
+            }
+            if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
+                if cmsgTotal >= minOneFDLen {
+                    let dataOffset = offset + hdrLen
+                    let maxBytes = max(0, ctrlLenReceived - dataOffset)
+                    let dataBytes = min(cmsgTotal - hdrLen, maxBytes)
+                    let fdCount = dataBytes / MemoryLayout<Int32>.size
+                    for i in 0..<fdCount {
+                        var fdVal: Int32 = -1
+                        memcpy(
+                            &fdVal,
+                            base.advanced(by: dataOffset + i * MemoryLayout<Int32>.size),
+                            MemoryLayout<Int32>.size
+                        )
+                        if fdVal < 0 { continue }
+                        if gotFD == nil {
+                            _ = Darwin.fcntl(fdVal, F_SETFD, FD_CLOEXEC)
+                            gotFD = fdVal
+                        } else {
+                            Darwin.close(fdVal)
+                        }
+                    }
+                }
+            }
+            let step = cmsgAlign(cmsgTotal)
+            if step < hdrSize {
+                break
+            }
+            offset += step
+        }
+    }
+
     private static func recvExactMaybeFD(sock: Int32, byteCount: Int) throws -> (Data, Int32?) {
         var out = [UInt8](repeating: 0, count: byteCount)
         var received = 0
         var gotFD: Int32?
-        let ctrlLen = cmsgSpace(MemoryLayout<Int32>.size)
+        var keepGotFD = false
+        defer {
+            if !keepGotFD, let leakedFD = gotFD {
+                Darwin.close(leakedFD)
+            }
+        }
+        let ctrlLen = cmsgSpace(maxDrainCmsgFDs * MemoryLayout<Int32>.size)
         var ctrl = [UInt8](repeating: 0, count: ctrlLen)
 
         while received < byteCount {
@@ -574,22 +721,13 @@ public enum GuardIpcTransport {
                     }
                     if r == 0 { throw GuardTransportError.eof }
 
-                    if gotFD == nil && msg.msg_controllen >= socklen_t(MemoryLayout<cmsghdr>.size) {
-                        var hdr = cmsghdr()
-                        memcpy(&hdr, ctrlBuf.baseAddress!, MemoryLayout<cmsghdr>.size)
-                        if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
-                            var fdVal: Int32 = -1
-                            memcpy(
-                                &fdVal,
-                                ctrlBuf.baseAddress!.advanced(by: cmsgAlign(MemoryLayout<cmsghdr>.size)),
-                                MemoryLayout<Int32>.size
-                            )
-                            if fdVal >= 0 {
-                                _ = Darwin.fcntl(fdVal, F_SETFD, FD_CLOEXEC)
-                                gotFD = fdVal
-                            }
-                        }
-                    }
+                    // Always drain every SCM_RIGHTS cmsg across every loop iteration and close
+                    // surplus FDs (even after gotFD is set) to prevent FD exhaustion/leaks.
+                    drainScmRightsControlBuffer(
+                        UnsafeRawBufferPointer(ctrlBuf),
+                        controlLength: Int(msg.msg_controllen),
+                        into: &gotFD
+                    )
                     return r
                 }
             }
@@ -597,6 +735,7 @@ public enum GuardIpcTransport {
             received += n
         }
 
+        keepGotFD = true
         return (Data(out), gotFD)
     }
 }

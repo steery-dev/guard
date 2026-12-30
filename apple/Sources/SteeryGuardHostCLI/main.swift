@@ -14,13 +14,16 @@ struct HostSelfVerifyReport: Codable {
     var slackAndPrefsAllowed: Bool
     var shortenedGitHubAllowed: Bool
     var closedBoxURLRequiresConsent: Bool
+    var closedBoxSteeryURLRequiresConsent: Bool
     var secretVaultOpaqueHandleOK: Bool
     var quarantineXattrStamped: Bool
     var meetingAudioSurvivesMuteAndLevel: Bool
     var manualUpdateModelLinksOK: Bool
     var sanitizedLocalizedReasonOK: Bool
     var scmRightsReadOnlyFDOK: Bool
+    var scmRightsDrainAndErrorCleanupOK: Bool
     var socketAtomic0600And0700DirOK: Bool
+    var unboundStopPreservesForeignPathOK: Bool
     var peerCredUIDCheckOK: Bool
     var localeSnapshotCaptured: Bool
     var liveAcceptAndMultiplexIpcOK: Bool
@@ -37,6 +40,7 @@ struct LauncherVerifyReport: Codable {
     var externalSandboxCheckDenied: Bool
     var guardReadyDelivered: Bool
     var childHomeEmpty: Bool
+    var highFDClosed: Bool
     var childTZPreserved: String
     var childLocaleArgPreserved: String
     var childLanguagesArgPreserved: String
@@ -155,6 +159,25 @@ struct SteeryGuardHostMain {
         } else {
             closedBoxPrompted = false
         }
+        let steeryClosedBoxPrompted: Bool
+        if case .prompt = host.urlPolicy.evaluate("steery://open/evil", strictMode: false, constructedByClosedBox: true) {
+            steeryClosedBoxPrompted = true
+        } else {
+            steeryClosedBoxPrompted = false
+        }
+        let steeryStrictPrompted: Bool
+        if case .prompt = host.urlPolicy.evaluate("steery://open/evil", strictMode: true, constructedByClosedBox: false) {
+            steeryStrictPrompted = true
+        } else {
+            steeryStrictPrompted = false
+        }
+        let steeryRenderedDefaultAllowed: Bool
+        if case .allow = host.urlPolicy.evaluate("steery://open/ok", strictMode: false, constructedByClosedBox: false) {
+            steeryRenderedDefaultAllowed = true
+        } else {
+            steeryRenderedDefaultAllowed = false
+        }
+        let closedBoxSteeryConsentOK = steeryClosedBoxPrompted && steeryStrictPrompted && steeryRenderedDefaultAllowed
 
         // 3. Verify GuardSecretVault opaque handle roundtrip.
         let res = host.vault.store(secret: "sk-live-secret-999", kind: "api_key", allowedHosts: ["api.anthropic.com"])
@@ -211,8 +234,10 @@ struct SteeryGuardHostMain {
         let sanitizedOK = !bioReq.sanitizedLocalizedReason.contains("\u{202E}")
             && !bioReq.sanitizedLocalizedReason.contains("\u{0007}")
 
-        // 8. Verify Swift SCM_RIGHTS RO-FD handoff over AF_UNIX socketpair + LOCAL_PEERCRED UID check.
+        // 8. Verify Swift SCM_RIGHTS RO-FD handoff over AF_UNIX socketpair + LOCAL_PEERCRED UID check,
+        //    plus multi-FD/split-header draining, zero-FD cmsg rejection, and error FD cleanup.
         var scmOK = false
+        var scmDrainAndErrorCleanupOK = false
         var peerCredOK = false
         if let (sA, sB) = try? GuardIpcTransport.createSocketPair() {
             defer { Darwin.close(sA); Darwin.close(sB) }
@@ -237,10 +262,89 @@ struct SteeryGuardHostMain {
                     scmOK = gotEnv.id == 7 && writeBlocked && readBytes == Data("retina-png-tile-bytes".utf8)
                 }
             }
+
+            // 8a. Multi-FD cmsg + split-header FD draining, zero-FD cmsg rejection, and decode-error cleanup.
+            let zeroFDCmsgOK: Bool = {
+                let hdrAlign = (MemoryLayout<cmsghdr>.size + 3) & ~3
+                var buf = [UInt8](repeating: 0, count: hdrAlign + MemoryLayout<Int32>.size)
+                var hdr = cmsghdr(
+                    cmsg_len: socklen_t(hdrAlign),
+                    cmsg_level: SOL_SOCKET,
+                    cmsg_type: SCM_RIGHTS
+                )
+                _ = buf.withUnsafeMutableBytes { raw in
+                    memcpy(raw.baseAddress!, &hdr, MemoryLayout<cmsghdr>.size)
+                }
+                var parsedFD: Int32?
+                buf.withUnsafeBytes { raw in
+                    GuardIpcTransport.drainScmRightsControlBuffer(raw, controlLength: raw.count, into: &parsedFD)
+                }
+                return parsedFD == nil
+            }()
+
+            var multiAndSplitDrainOK = false
+            if let f1 = try? GuardIpcTransport.makeReadOnlyMemoryFD(Data("one".utf8)),
+               let f2 = try? GuardIpcTransport.makeReadOnlyMemoryFD(Data("two".utf8)),
+               let f3 = try? GuardIpcTransport.makeReadOnlyMemoryFD(Data("three".utf8)),
+               let frame = try? GuardIpcTransport.encodeFrame(
+                   GuardWireEnvelope(id: 9, kind: .res, op: .sysPing, body: ["k": .integer(1)])
+               ),
+               frame.count > 4 {
+                let sent1 = sendBytesWithFDs(sock: sA, bytes: Array(frame.prefix(2)), fds: [f1, f2])
+                let sent2 = sendBytesWithFDs(sock: sA, bytes: Array(frame[2..<4]), fds: [f3])
+                Darwin.close(f1)
+                Darwin.close(f2)
+                Darwin.close(f3)
+                let bodySent = frame.dropFirst(4).withUnsafeBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    return Darwin.write(sA, base, raw.count) == raw.count
+                }
+                if sent1 && sent2 && bodySent {
+                    let beforeFDs = countOpenFDs()
+                    if let (gotEnv, gotFD) = try? GuardIpcTransport.recvEnvelope(fd: sB), let rfd = gotFD {
+                        let cloexecSet = (Darwin.fcntl(rfd, F_GETFD) & FD_CLOEXEC) != 0
+                        let content = try? GuardIpcTransport.readAllAndClose(fd: rfd)
+                        let afterFDs = countOpenFDs()
+                        multiAndSplitDrainOK = gotEnv.id == 9
+                            && cloexecSet
+                            && content == Data("one".utf8)
+                            && beforeFDs > 0
+                            && afterFDs == beforeFDs
+                    }
+                }
+            }
+
+            var decodeErrorCleanupOK = false
+            if let errFD = try? GuardIpcTransport.makeReadOnlyMemoryFD(Data("err".utf8)) {
+                let badBody = Data("{notjson".utf8)
+                var bigLen = UInt32(badBody.count).bigEndian
+                let hdrBytes = withUnsafeBytes(of: &bigLen) { Array($0) }
+                let sentHdr = sendBytesWithFDs(sock: sA, bytes: hdrBytes, fds: [errFD])
+                Darwin.close(errFD)
+                let sentBody = badBody.withUnsafeBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    return Darwin.write(sA, base, raw.count) == raw.count
+                }
+                if sentHdr && sentBody {
+                    let beforeFDs = countOpenFDs()
+                    let threw: Bool
+                    do {
+                        _ = try GuardIpcTransport.recvEnvelope(fd: sB)
+                        threw = false
+                    } catch {
+                        threw = true
+                    }
+                    let afterFDs = countOpenFDs()
+                    decodeErrorCleanupOK = threw && beforeFDs > 0 && afterFDs == beforeFDs
+                }
+            }
+            scmDrainAndErrorCleanupOK = zeroFDCmsgOK && multiAndSplitDrainOK && decodeErrorCleanupOK
         }
 
-        // 8b. Verify atomic 0600 guard.sock creation inside 0700 dir and refusal of bare /tmp.
+        // 8b. Verify atomic 0600 guard.sock creation inside 0700 dir, refusal of bare /tmp,
+        //     and that GuardDaemonHost.stop() NEVER unlinks a non-socket path when bindSocket() failed.
         var socketHardeningOK = false
+        var unboundStopPreservesForeignPathOK = false
         let tempBase = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let sockDir = "/\(tempBase)/steery-guard-sock-verify-\(getpid())"
         let verifySockPath = "\(sockDir)/guard.sock"
@@ -262,6 +366,17 @@ struct SteeryGuardHostMain {
             let bareTmpHost = GuardDaemonHost(mode: .strictByok, socketPath: "/tmp/steery-guard-bad-\(getpid()).sock")
             let bareTmpRejected = (try? bareTmpHost.bindSocket()) == nil
             bareTmpHost.stop()
+
+            let foreignPath = "\(sockDir)/not-a-socket.txt"
+            FileManager.default.createFile(atPath: foreignPath, contents: Data("preserve-me".utf8))
+            let nonSockHost = GuardDaemonHost(mode: .strictByok, socketPath: foreignPath)
+            let nonSockBindRejected = (try? nonSockHost.bindSocket()) == nil
+            nonSockHost.stop()
+            unboundStopPreservesForeignPathOK = nonSockBindRejected
+                && FileManager.default.fileExists(atPath: foreignPath)
+                && (try? Data(contentsOf: URL(fileURLWithPath: foreignPath))) == Data("preserve-me".utf8)
+            try? FileManager.default.removeItem(atPath: foreignPath)
+
             socketHardeningOK = dirOK && sockOK && bareTmpRejected
         }
 
@@ -505,8 +620,9 @@ struct SteeryGuardHostMain {
             }
 
             let allOK = concealedBlocked && plainAllowed && deeplinkExtracted && slackAndPrefsOK
-                && shortGH && closedBoxPrompted && vaultOK && quarantineOK && audioOK
-                && updOK && sanitizedOK && scmOK && socketHardeningOK && peerCredOK
+                && shortGH && closedBoxPrompted && closedBoxSteeryConsentOK && vaultOK && quarantineOK
+                && audioOK && updOK && sanitizedOK && scmOK && scmDrainAndErrorCleanupOK
+                && socketHardeningOK && unboundStopPreservesForeignPathOK && peerCredOK
                 && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK
                 && cardAnswerBypassOK && terminalChainOK
 
@@ -517,13 +633,16 @@ struct SteeryGuardHostMain {
                 slackAndPrefsAllowed: slackAndPrefsOK,
                 shortenedGitHubAllowed: shortGH,
                 closedBoxURLRequiresConsent: closedBoxPrompted,
+                closedBoxSteeryURLRequiresConsent: closedBoxSteeryConsentOK,
                 secretVaultOpaqueHandleOK: vaultOK,
                 quarantineXattrStamped: quarantineOK,
                 meetingAudioSurvivesMuteAndLevel: audioOK,
                 manualUpdateModelLinksOK: updOK,
                 sanitizedLocalizedReasonOK: sanitizedOK,
                 scmRightsReadOnlyFDOK: scmOK,
+                scmRightsDrainAndErrorCleanupOK: scmDrainAndErrorCleanupOK,
                 socketAtomic0600And0700DirOK: socketHardeningOK,
+                unboundStopPreservesForeignPathOK: unboundStopPreservesForeignPathOK,
                 peerCredUIDCheckOK: peerCredOK,
                 localeSnapshotCaptured: locOK,
                 liveAcceptAndMultiplexIpcOK: liveAcceptOK,
@@ -556,6 +675,8 @@ struct SteeryGuardHostMain {
         let env = ProcessInfo.processInfo.environment
         let localeVal = args.firstIndex(of: "-AppleLocale").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? ""
         let langsVal = args.firstIndex(of: "-AppleLanguages").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } ?? ""
+        let probeFD: Int32 = 300
+        let highFDClosed = Darwin.fcntl(probeFD, F_GETFD) < 0 && errno == EBADF
         let ack = GuardWireEnvelope(
             id: 2,
             kind: .req,
@@ -565,6 +686,7 @@ struct SteeryGuardHostMain {
                 "tz": .string(env["TZ"] ?? ""),
                 "apple_locale": .string(localeVal),
                 "apple_languages": .string(langsVal),
+                "high_fd_closed": .bool(highFDClosed),
             ]
         )
         try? GuardIpcTransport.sendEnvelope(fd: fd, envelope: ack)
@@ -592,6 +714,20 @@ struct SteeryGuardHostMain {
                 "TZ": "Europe/Amsterdam",
                 "LANG": "en_US.UTF-8",
             ]
+            // Plant a non-CLOEXEC inherited FD >= 256 to prove SteeryLauncher closes all FDs >= 4.
+            let probeFD: Int32 = 300
+            let rawNull = Darwin.open("/dev/null", O_RDONLY)
+            var plantedHighFD = false
+            if rawNull >= 0 {
+                if Darwin.dup2(rawNull, probeFD) == probeFD {
+                    _ = Darwin.fcntl(probeFD, F_SETFD, 0)
+                    plantedHighFD = true
+                }
+                if rawNull != probeFD { Darwin.close(rawNull) }
+            }
+            defer {
+                if plantedHighFD { Darwin.close(probeFD) }
+            }
             let childPID = try GuardDisclaimedSpawner.spawnDisclaimed(
                 executablePath: launcherBin,
                 arguments: [
@@ -603,6 +739,10 @@ struct SteeryGuardHostMain {
                 ],
                 environment: env
             )
+            if plantedHighFD {
+                Darwin.close(probeFD)
+                plantedHighFD = false
+            }
             let clientFD = Darwin.accept(listenFD, nil, nil)
             guard clientFD >= 0 else { throw GuardTransportError.posix(errno, "accept failed") }
             defer { Darwin.close(clientFD) }
@@ -622,14 +762,16 @@ struct SteeryGuardHostMain {
             let childTZ = ack.body["tz"]?.stringValue ?? ""
             let childLoc = ack.body["apple_locale"]?.stringValue ?? ""
             let childLangs = ack.body["apple_languages"]?.stringValue ?? ""
-            let allOK = launcherOK && childHome == "/var/empty" && childTZ == "Europe/Amsterdam"
-                && !childLoc.isEmpty && !childLangs.isEmpty
+            let highFDClosed = ack.body["high_fd_closed"]?.boolValue == true
+            let allOK = launcherOK && childHome == "/var/empty" && highFDClosed
+                && childTZ == "Europe/Amsterdam" && !childLoc.isEmpty && !childLangs.isEmpty
 
             let report = LauncherVerifyReport(
                 launcherReadyReceived: launcherOK,
                 externalSandboxCheckDenied: true,
                 guardReadyDelivered: true,
                 childHomeEmpty: childHome == "/var/empty",
+                highFDClosed: highFDClosed,
                 childTZPreserved: childTZ,
                 childLocaleArgPreserved: childLoc,
                 childLanguagesArgPreserved: childLangs,
@@ -644,6 +786,65 @@ struct SteeryGuardHostMain {
         } catch {
             fputs("launcher verify failed: \(error)\n", stderr)
             exit(1)
+        }
+    }
+
+    private static func countOpenFDs() -> Int {
+        guard let dir = Darwin.opendir("/dev/fd") else { return -1 }
+        let dirFD = Darwin.dirfd(dir)
+        var count = 0
+        while let ent = Darwin.readdir(dir) {
+            let parsed: Int32? = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cstr in
+                    Int32(String(cString: cstr))
+                }
+            }
+            if let fd = parsed, fd != dirFD {
+                count += 1
+            }
+        }
+        Darwin.closedir(dir)
+        return count
+    }
+
+    private static func sendBytesWithFDs(sock: Int32, bytes: [UInt8], fds: [Int32]) -> Bool {
+        var mutableBytes = bytes
+        let align: (Int) -> Int = { ($0 + 3) & ~3 }
+        let dataLen = fds.count * MemoryLayout<Int32>.size
+        let hdrAlign = align(MemoryLayout<cmsghdr>.size)
+        let ctrlLen = hdrAlign + align(dataLen)
+        var ctrl = [UInt8](repeating: 0, count: ctrlLen)
+        return mutableBytes.withUnsafeMutableBytes { iovBuf in
+            ctrl.withUnsafeMutableBytes { ctrlBuf in
+                var iov = iovec(iov_base: iovBuf.baseAddress, iov_len: iovBuf.count)
+                var hdr = cmsghdr(
+                    cmsg_len: socklen_t(hdrAlign + dataLen),
+                    cmsg_level: SOL_SOCKET,
+                    cmsg_type: SCM_RIGHTS
+                )
+                memcpy(ctrlBuf.baseAddress!, &hdr, MemoryLayout<cmsghdr>.size)
+                for (idx, rawFD) in fds.enumerated() {
+                    var fdCopy = rawFD
+                    memcpy(
+                        ctrlBuf.baseAddress!.advanced(by: hdrAlign + idx * MemoryLayout<Int32>.size),
+                        &fdCopy,
+                        MemoryLayout<Int32>.size
+                    )
+                }
+                var msg = msghdr()
+                msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
+                msg.msg_iovlen = 1
+                msg.msg_control = ctrlBuf.baseAddress
+                msg.msg_controllen = socklen_t(ctrlLen)
+                while true {
+                    let n = Darwin.sendmsg(sock, &msg, 0)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    return n == iovBuf.count
+                }
+            }
         }
     }
     private static func base64URLUnpadded(_ data: Data) -> String {

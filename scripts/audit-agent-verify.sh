@@ -131,12 +131,12 @@ fi
 #      frameInfo validation, prior navigation continuation cancellation, and O_NOFOLLOW + st_ino RO FD staging.
 DAEMON_HOST_SWIFT="$SWIFT_PKG/Sources/SteeryGuardHost/GuardDaemonHost.swift"
 if [ -f "$DAEMON_HOST_SWIFT" ]; then
-  if grep -Fq "umask(" "$DAEMON_HOST_SWIFT" \
-    || grep -Fq "URLSession" "$DAEMON_HOST_SWIFT" \
-    || grep -Fq "verified-local-chain" "$DAEMON_HOST_SWIFT" \
-    || ! grep -Fq "bindUnixSocket" "$DAEMON_HOST_SWIFT" \
-    || ! grep -Fq "peerEffectiveUID" "$DAEMON_HOST_SWIFT" \
-    || ! grep -Fq "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT"; then
+  if grep -F "umask(" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F "URLSession" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F "verified-local-chain" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "peerEffectiveUID" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT" >/dev/null; then
     STATIC_OK=false
     STATIC_NOTES+=("GuardDaemonHost must avoid umask(), URLSession, and fabricated chain heads while enforcing bindUnixSocket, peerEffectiveUID, and SteeryGuardEgressClient")
   fi

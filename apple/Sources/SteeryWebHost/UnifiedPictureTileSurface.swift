@@ -240,6 +240,7 @@ public final class UnifiedPictureTileSurface: NSObject {
             backing: .buffered,
             defer: false
         )
+        win.isReleasedWhenClosed = false
         win.title = title
         win.contentView = webView
         win.center()

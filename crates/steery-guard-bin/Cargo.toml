@@ -13,17 +13,18 @@ test = false
 [dependencies]
 base64.workspace = true
 clap.workspace = true
+hex.workspace = true
 libc = "0.2"
 p256.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-hex.workspace = true
 steery-guard-core.workspace = true
 steery-guard-ipc.workspace = true
 steery-guard-sandbox.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

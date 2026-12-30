@@ -303,6 +303,11 @@ public final class GuardMacFeatureRouter {
         kvStore[key]
     }
 
+    @discardableResult
+    public func deleteKV(key: String) -> Bool {
+        kvStore.removeValue(forKey: key) != nil
+    }
+
     public func forwardLockedUILog(category: String, level: String, message: String) {
         let clean = SteeryGuardCoreFFI.stripTerminalEscapes(message)
         logger.log("[\(category, privacy: .public):\(level, privacy: .public)] \(clean, privacy: .public)")

@@ -52,7 +52,7 @@ public enum GuardErrorCode: String, Codable, Sendable {
     case upstream = "UPSTREAM"
 }
 
-public struct GuardErrorBody: Codable, Sendable, Equatable {
+public struct GuardErrorBody: Codable, Sendable, Equatable, Error {
     public let code: GuardErrorCode
     public let message: String
     public let detail: String?
@@ -71,6 +71,26 @@ public struct GuardErrorBody: Codable, Sendable, Equatable {
         self.detail = detail
         self.shown = shown
         self.retryable = retryable
+    }
+
+    public func toJSONBody() -> [String: GuardJSONValue] {
+        var out: [String: GuardJSONValue] = [
+            "code": .string(code.rawValue),
+            "message": .string(message),
+            "retryable": .bool(retryable),
+        ]
+        if let detail { out["detail"] = .string(detail) }
+        if let shown { out["shown"] = .string(shown) }
+        return out
+    }
+
+    public static func from(body: [String: GuardJSONValue]) -> GuardErrorBody {
+        let code = body["code"]?.stringValue.flatMap(GuardErrorCode.init(rawValue:)) ?? .upstream
+        let message = body["message"]?.stringValue ?? "Guard IPC request failed."
+        let detail = body["detail"]?.stringValue
+        let shown = body["shown"]?.stringValue
+        let retryable = body["retryable"]?.boolValue ?? false
+        return GuardErrorBody(code: code, message: message, detail: detail, shown: shown, retryable: retryable)
     }
 }
 
@@ -117,6 +137,25 @@ public struct GuardWireEnvelope: Codable, Sendable {
         self.op = opRaw
         self.body = body
     }
+
+    public static func error(
+        id: UInt64,
+        op: String,
+        code: GuardErrorCode,
+        message: String,
+        detail: String? = nil,
+        shown: String? = nil,
+        retryable: Bool = false
+    ) -> GuardWireEnvelope {
+        let err = GuardErrorBody(
+            code: code,
+            message: message,
+            detail: detail,
+            shown: shown ?? message,
+            retryable: retryable
+        )
+        return GuardWireEnvelope(id: id, kind: .err, opRaw: op, body: err.toJSONBody())
+    }
 }
 
 /// Strictly typed JSON value for closed IPC payloads.
@@ -160,6 +199,41 @@ public enum GuardJSONValue: Codable, Sendable, Equatable {
         case .array(let a): try container.encode(a)
         case .object(let o): try container.encode(o)
         case .null: try container.encodeNil()
+        }
+    }
+
+    public static func from(jsonObject: Any) -> GuardJSONValue {
+        if jsonObject is NSNull { return .null }
+        if let s = jsonObject as? String { return .string(s) }
+        if let n = jsonObject as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return .bool(n.boolValue)
+            }
+            let d = n.doubleValue
+            if d.rounded(.towardZero) == d,
+               d >= Double(Int64.min), d < Double(Int64.max) {
+                return .integer(n.int64Value)
+            }
+            return .number(d)
+        }
+        if let arr = jsonObject as? [Any] {
+            return .array(arr.map { from(jsonObject: $0) })
+        }
+        if let dict = jsonObject as? [String: Any] {
+            return .object(dict.mapValues { from(jsonObject: $0) })
+        }
+        return .null
+    }
+
+    public func toJSONObject() -> Any {
+        switch self {
+        case .string(let s): return s
+        case .number(let d): return d
+        case .integer(let i): return i
+        case .bool(let b): return b
+        case .array(let a): return a.map { $0.toJSONObject() }
+        case .object(let o): return o.mapValues { $0.toJSONObject() }
+        case .null: return NSNull()
         }
     }
 
@@ -286,13 +360,14 @@ public struct GuardTouchIDApprovalRequest: Codable, Sendable, Equatable {
         self.scope = scope
         self.chainHeadWords = chainHeadWords
     }
+}
 
-    /// Canonical single-line reason repeated inside Apple's `LAContext.localizedReason`,
-    /// sanitized by Rust `steery-guard-core` against RTL bidi overrides & control chars.
-    public var sanitizedLocalizedReason: String {
-        let raw = "\(cardTitle) — \(exactCommand) (\(scope))"
-        return SteeryGuardCoreFFI.sanitizeBiometricReason(raw, maxChars: 140)
-    }
+/// Closed wire kind for `trust.request_secret_input` matching `SecretInputKind` in `steery-guard-ipc`.
+public enum GuardSecretInputKind: String, Codable, Sendable {
+    case cardSecret = "card_secret"
+    case oauthClientSecret = "oauth_client_secret"
+    case slackToken = "slack_token"
+    case modelApiKey = "model_api_key"
 }
 
 public struct GuardSecretInputRequest: Codable, Sendable, Equatable {

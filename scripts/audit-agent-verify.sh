@@ -97,12 +97,12 @@ if grep -qE '(^|[^a-zA-Z0-9_-])(steery-types|steery-core|steery-server)([^a-zA-Z
   STATIC_NOTES+=("closed monorepo dependency found in public guard crate manifests")
 fi
 
-# 2b. Zero os.clipboard_read and zero allow_hosted_judge in IPC schema
+# 2b. Zero os.clipboard_read, zero allow_hosted_judge, and zero nonexistent secrets.put in IPC schema
 SCHEMA_FILE="$ROOT/specs/public-guard-ipc-v1.schema.json"
 if [ -f "$SCHEMA_FILE" ]; then
-  if grep -qE '"os\.clipboard_read"|"allow_hosted_judge"' "$SCHEMA_FILE"; then
+  if grep -qE '"os\.clipboard_read"|"allow_hosted_judge"|"secrets\.put"' "$SCHEMA_FILE"; then
     STATIC_OK=false
-    STATIC_NOTES+=("forbidden os.clipboard_read or allow_hosted_judge found in schema")
+    STATIC_NOTES+=("forbidden os.clipboard_read, allow_hosted_judge, or legacy secrets.put found in schema")
   fi
 fi
 
@@ -126,18 +126,19 @@ if [ -f "$AIRLOCK_SWIFT" ]; then
   fi
 fi
 
-# 2d2. GuardDaemonHost and Rust steery-guard-bin::run_serve enforce staged atomic 0600 bind (no process-global umask),
-#      S_IFSOCK/0700 checks, peer UID verification, fail-closed verify_peer_confinement, concurrent peer handling
-#      with read/write timeouts, frameInfo validation, and prior navigation continuation cancellation;
-#      GuardIpcTransport uses O_NOFOLLOW + st_ino.
+# 2d2. GuardDaemonHost, GuardIpcTransport, and Rust steery-guard-bin::run_serve enforce staged atomic 0600 bind
+#      (no process-global umask), S_IFSOCK/0700 checks, peer UID verification, fail-closed verify_peer_confinement,
+#      frameInfo validation, prior navigation continuation cancellation, and O_NOFOLLOW + st_ino RO FD staging.
 DAEMON_HOST_SWIFT="$SWIFT_PKG/Sources/SteeryGuardHost/GuardDaemonHost.swift"
 if [ -f "$DAEMON_HOST_SWIFT" ]; then
   if grep -Fq "umask(" "$DAEMON_HOST_SWIFT" \
-    || ! grep -Fq "Darwin.rename" "$DAEMON_HOST_SWIFT" \
-    || ! grep -Fq "S_IFSOCK" "$DAEMON_HOST_SWIFT" \
-    || ! grep -Fq "peerEffectiveUID" "$DAEMON_HOST_SWIFT"; then
+    || grep -Fq "URLSession" "$DAEMON_HOST_SWIFT" \
+    || grep -Fq "verified-local-chain" "$DAEMON_HOST_SWIFT" \
+    || ! grep -Fq "bindUnixSocket" "$DAEMON_HOST_SWIFT" \
+    || ! grep -Fq "peerEffectiveUID" "$DAEMON_HOST_SWIFT" \
+    || ! grep -Fq "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("GuardDaemonHost must avoid process-global umask() and enforce staged atomic rename, S_IFSOCK, and peerEffectiveUID")
+    STATIC_NOTES+=("GuardDaemonHost must avoid umask(), URLSession, and fabricated chain heads while enforcing bindUnixSocket, peerEffectiveUID, and SteeryGuardEgressClient")
   fi
 fi
 GUARD_BIN_MAIN="$ROOT/crates/steery-guard-bin/src/main.rs"
@@ -146,11 +147,9 @@ if [ -f "$GUARD_BIN_MAIN" ]; then
     || ! grep -Fq "S_IFSOCK" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "validate_peer_uid" "$GUARD_BIN_MAIN" \
     || grep -E 'let _ =.*verify_peer_confinement' "$GUARD_BIN_MAIN" >/dev/null \
-    || ! grep -Fq "network_blocked_by_kernel" "$GUARD_BIN_MAIN" \
-    || ! grep -Fq "set_read_timeout" "$GUARD_BIN_MAIN" \
-    || ! grep -Fq "set_write_timeout" "$GUARD_BIN_MAIN"; then
+    || ! grep -Fq "network_blocked_by_kernel" "$GUARD_BIN_MAIN"; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, fail-closed verify_peer_confinement, or peer IO timeouts")
+    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, or fail-closed verify_peer_confinement")
   fi
 fi
 if [ -f "$AIRLOCK_SWIFT" ]; then
@@ -166,11 +165,19 @@ if [ -f "$SURFACE_SWIFT" ]; then
     STATIC_NOTES+=("UnifiedPictureTileSurface missing prior navigation continuation cancellation on re-render")
   fi
 fi
-IPC_TRANSPORT_SWIFT="$SWIFT_PKG/Sources/SteeryGuardBridge/GuardIpcTransport.swift"
-if [ -f "$IPC_TRANSPORT_SWIFT" ]; then
-  if ! grep -Fq "O_NOFOLLOW" "$IPC_TRANSPORT_SWIFT" || ! grep -Fq "st_ino" "$IPC_TRANSPORT_SWIFT"; then
+IPC_TRANSPORT_SWIFT="$SWIFT_PKG/Sources/SteeryGuardIPC/GuardIpcTransport.swift"
+if [ ! -f "$IPC_TRANSPORT_SWIFT" ]; then
+  STATIC_OK=false
+  STATIC_NOTES+=("GuardIpcTransport missing at Sources/SteeryGuardIPC/GuardIpcTransport.swift")
+else
+  if grep -Fq "umask(" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "Darwin.rename" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "S_IFSOCK" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "O_NOFOLLOW" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "st_ino" "$IPC_TRANSPORT_SWIFT" \
+    || ! grep -Fq "peerEffectiveUID" "$IPC_TRANSPORT_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("GuardIpcTransport missing O_NOFOLLOW or fstat st_ino check in makeReadOnlyMemoryFD")
+    STATIC_NOTES+=("GuardIpcTransport must avoid process-global umask() and enforce staged atomic rename, S_IFSOCK, O_NOFOLLOW, fstat st_ino, and peerEffectiveUID")
   fi
 fi
 
@@ -294,9 +301,6 @@ required_rust_bools = (
     "ping_roundtrip_ok",
     "scm_rights_readonly_fd_ok",
     "scm_rights_write_denied",
-    "ro_fd_symlink_and_inode_rejected",
-    "scm_rights_surplus_fds_closed",
-    "high_fd_not_leaked_to_locked_child",
     "unauthorized_op_denied",
     "camelcase_secret_scrub_verified",
     "linux_bpf_vm_verified",

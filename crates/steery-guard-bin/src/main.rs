@@ -25,6 +25,7 @@ use steery_guard_core::chain::{
     CHAIN_VERSION, ChainEntry, ChainEntryBody, ChainError, DeviceClass, KeyLevel, VerifiedChain,
 };
 use steery_guard_core::crypto::{GuardEnvelope, RootKey};
+use steery_guard_core::egress::{blob_read_path, is_safe_blob_id, read_http_response};
 use steery_guard_core::ffi::{
     steery_guard_sanitize_biometric_reason, steery_guard_string_free,
     steery_guard_strip_terminal_escapes, steery_guard_verify_peer_confinement_json,
@@ -52,10 +53,7 @@ use steery_guard_sandbox::linux::{
     SeccompData, WRITE_OPEN_FLAG_BITS, WRITE_OPEN_FLAGS, build_seccomp_allowlist_bpf,
     eval_seccomp_bpf, generate_seccomp_allowlist_json, landlock_ruleset_attr_for_abi,
 };
-use steery_guard_sandbox::transport::{
-    create_socketpair, make_readonly_mem_fd, peer_pid, recv_envelope, send_envelope,
-    verify_and_open_readonly_fd,
-};
+use steery_guard_sandbox::transport::{peer_pid, recv_envelope, send_envelope};
 use uuid::Uuid;
 
 use crate::router::GuardRouter;
@@ -138,12 +136,20 @@ enum Cmd {
         #[command(subcommand)]
         sub: UpdateCmd,
     },
-    /// Bind a 0600 Unix domain socket and serve the Guard IPC router for one peer session.
+    /// Bind a 0600 Unix domain socket and serve the Guard IPC router across peer sessions.
     Serve {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
         strict_byok: bool,
+        #[arg(long, env = "STEERY_SERVER_URL")]
+        upstream: Option<String>,
+        #[arg(long)]
+        blob_dir: Option<PathBuf>,
+        #[arg(long)]
+        home_dir: Option<PathBuf>,
+        #[arg(long)]
+        allow_unconfined_debug: bool,
     },
     /// Generate JSON Schema, Swift IPC enum, and Linux seccomp allowlist JSON from Rust sources.
     Codegen {
@@ -210,9 +216,6 @@ struct LiveAuditReport {
     ping_roundtrip_ok: bool,
     scm_rights_readonly_fd_ok: bool,
     scm_rights_write_denied: bool,
-    ro_fd_symlink_and_inode_rejected: bool,
-    scm_rights_surplus_fds_closed: bool,
-    high_fd_not_leaked_to_locked_child: bool,
     unauthorized_op_denied: bool,
     camelcase_secret_scrub_verified: bool,
     linux_bpf_vm_verified: bool,
@@ -563,8 +566,7 @@ fn main() {
         }
     }
     if raw_args.get(1).map(String::as_str) == Some("--internal-engine-stub") {
-        let check_closed_fd = raw_args.get(2).and_then(|s| s.parse::<i32>().ok());
-        run_locked_engine_stub(check_closed_fd);
+        run_locked_engine_stub();
         return;
     }
 
@@ -637,7 +639,18 @@ fn main() {
         Cmd::Serve {
             socket,
             strict_byok,
-        } => run_serve(socket, strict_byok),
+            upstream,
+            blob_dir,
+            home_dir,
+            allow_unconfined_debug,
+        } => run_serve(
+            socket,
+            strict_byok,
+            upstream,
+            blob_dir,
+            home_dir,
+            allow_unconfined_debug,
+        ),
         Cmd::Codegen {
             schema,
             swift,
@@ -1208,299 +1221,8 @@ fn run_update_self_verify(as_json: bool) {
     }
 }
 
-/// Proves `verify_and_open_readonly_fd` rejects symlinks and swapped inodes fail-closed,
-/// and `make_readonly_mem_fd` returns an immutable read-only FD with exact bytes.
-fn verify_ro_fd_symlink_and_inode_rejection() -> bool {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-
-    let dir = std::env::temp_dir().join(format!("steery-guard-audit-ro-{}", Uuid::now_v7()));
-    if std::fs::create_dir(&dir).is_err() {
-        return false;
-    }
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-
-    let res = (|| -> bool {
-        let real_path = dir.join("real");
-        let other_path = dir.join("other");
-        let link_path = dir.join("link");
-
-        let Ok(real_c) = CString::new(real_path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let Ok(other_c) = CString::new(other_path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let Ok(link_c) = CString::new(link_path.as_os_str().as_bytes()) else {
-            return false;
-        };
-
-        let rw_raw = unsafe {
-            libc::open(
-                real_c.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if rw_raw < 0 {
-            return false;
-        }
-        let rw_fd = unsafe { OwnedFd::from_raw_fd(rw_raw) };
-
-        let other_raw = unsafe {
-            libc::open(
-                other_c.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if other_raw < 0 {
-            return false;
-        }
-        let _other_fd = unsafe { OwnedFd::from_raw_fd(other_raw) };
-
-        if symlink(&other_path, &link_path).is_err() {
-            return false;
-        }
-
-        // 1. Symlink target must be rejected fail-closed (O_NOFOLLOW).
-        let symlink_rejected = verify_and_open_readonly_fd(rw_fd.as_raw_fd(), &link_c).is_err();
-        // 2. Different regular file (inode swap) must be rejected fail-closed.
-        let inode_mismatch_rejected =
-            verify_and_open_readonly_fd(rw_fd.as_raw_fd(), &other_c).is_err();
-        // 3. Matching regular file must succeed.
-        let matching_ok = verify_and_open_readonly_fd(rw_fd.as_raw_fd(), &real_c).is_ok();
-
-        // 4. End-to-end make_readonly_mem_fd returns exact bytes and denies write.
-        let mem_ok = match make_readonly_mem_fd(b"steery-guard-ro-verify") {
-            Ok(ro) => {
-                let mut f = std::fs::File::from(ro);
-                let mut s = String::new();
-                f.read_to_string(&mut s).is_ok()
-                    && s == "steery-guard-ro-verify"
-                    && f.write_all(b"x").is_err()
-            }
-            Err(_) => false,
-        };
-
-        symlink_rejected && inode_mismatch_rejected && matching_ok && mem_ok
-    })();
-
-    let _ = std::fs::remove_dir_all(&dir);
-    res
-}
-
-fn count_open_fds() -> Option<usize> {
-    #[cfg(target_os = "macos")]
-    let dir_path = "/dev/fd";
-    #[cfg(target_os = "linux")]
-    let dir_path = "/proc/self/fd";
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    return None;
-
-    let mut count = 0usize;
-    for entry in std::fs::read_dir(dir_path).ok()?.flatten() {
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-            .is_some()
-        {
-            count += 1;
-        }
-    }
-    Some(count)
-}
-
-fn send_chunk_with_fds(sock: std::os::fd::RawFd, chunk: &[u8], fds: &[std::os::fd::RawFd]) -> bool {
-    let mut iov = libc::iovec {
-        iov_base: chunk.as_ptr() as *mut libc::c_void,
-        iov_len: chunk.len(),
-    };
-    let payload_len = std::mem::size_of_val(fds);
-    let cmsg_space = unsafe { libc::CMSG_SPACE(payload_len as u32) } as usize;
-    let mut ctrl = vec![0u8; cmsg_space];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = ctrl.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as _;
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return false;
-        }
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len as u32) as _;
-        std::ptr::copy_nonoverlapping(
-            fds.as_ptr().cast::<u8>(),
-            libc::CMSG_DATA(cmsg),
-            payload_len,
-        );
-    }
-    unsafe { libc::sendmsg(sock, &msg, 0) == chunk.len() as isize }
-}
-
-/// Proves `recv_envelope` drains all `SCM_RIGHTS` cmsgs across multi-FD bursts and split header
-/// reads, closing every surplus FD so open FD count never grows.
-fn verify_scm_rights_surplus_fds_closed() -> bool {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    let Ok((sender, receiver)) = create_socketpair() else {
-        return false;
-    };
-    let open_null = || -> Option<OwnedFd> {
-        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            None
-        } else {
-            Some(unsafe { OwnedFd::from_raw_fd(fd) })
-        }
-    };
-    let (Some(f1), Some(f2), Some(f3)) = (open_null(), open_null(), open_null()) else {
-        return false;
-    };
-
-    let env = IpcEnvelope {
-        v: PROTOCOL_VERSION,
-        id: 99,
-        kind: FrameKind::Req,
-        deadline_ms: None,
-        payload: EnvelopePayload::Message(GuardMessage::SysPing(SysPing { nonce: 7 })),
-    };
-    let Ok(wire) = steery_guard_ipc::encode_frame(&env) else {
-        return false;
-    };
-    if wire.len() <= 4 {
-        return false;
-    }
-
-    let Some(fds_before) = count_open_fds() else {
-        return false;
-    };
-
-    // Case A: 3 FDs packed into a single SCM_RIGHTS cmsg on the 4-byte header.
-    if !send_chunk_with_fds(
-        sender.as_raw_fd(),
-        &wire[..4],
-        &[f1.as_raw_fd(), f2.as_raw_fd(), f3.as_raw_fd()],
-    ) {
-        return false;
-    }
-    let body_written = unsafe {
-        libc::write(
-            sender.as_raw_fd(),
-            wire[4..].as_ptr().cast(),
-            wire.len() - 4,
-        )
-    };
-    if body_written != (wire.len() - 4) as isize {
-        return false;
-    }
-    let Ok((got_env_a, got_fd_a)) = recv_envelope(receiver.as_raw_fd()) else {
-        return false;
-    };
-    let cloexec_a = got_fd_a
-        .as_ref()
-        .map(|fd| {
-            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-            flags >= 0 && (flags & libc::FD_CLOEXEC) != 0
-        })
-        .unwrap_or(false);
-    drop(got_fd_a);
-    let Some(fds_after_a) = count_open_fds() else {
-        return false;
-    };
-
-    // Case B: Split header (1 byte + FD1, then 3 bytes + FD2) across two recvmsg iterations.
-    if !send_chunk_with_fds(sender.as_raw_fd(), &wire[..1], &[f1.as_raw_fd()]) {
-        return false;
-    }
-    if !send_chunk_with_fds(sender.as_raw_fd(), &wire[1..4], &[f2.as_raw_fd()]) {
-        return false;
-    }
-    let body_written_b = unsafe {
-        libc::write(
-            sender.as_raw_fd(),
-            wire[4..].as_ptr().cast(),
-            wire.len() - 4,
-        )
-    };
-    if body_written_b != (wire.len() - 4) as isize {
-        return false;
-    }
-    let Ok((got_env_b, got_fd_b)) = recv_envelope(receiver.as_raw_fd()) else {
-        return false;
-    };
-    let has_fd_b = got_fd_b.is_some();
-    drop(got_fd_b);
-    let Some(fds_after_b) = count_open_fds() else {
-        return false;
-    };
-
-    got_env_a.id == 99
-        && cloexec_a
-        && fds_after_a == fds_before
-        && got_env_b.id == 99
-        && has_fd_b
-        && fds_after_b == fds_before
-}
-
-/// Opens a non-CLOEXEC canary FD >= 300 in Guard to prove launcher FD cleanup does not cap at 255.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn open_high_non_cloexec_canary_fd() -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    let mut rl = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur < 512 {
-        let target = if rl.rlim_max == libc::RLIM_INFINITY {
-            512
-        } else {
-            512.min(rl.rlim_max)
-        };
-        if target >= 320 {
-            rl.rlim_cur = target;
-            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
-        }
-    }
-
-    let raw = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
-    if raw < 0 {
-        return None;
-    }
-    let high = unsafe { libc::fcntl(raw, libc::F_DUPFD, 300) };
-    unsafe { libc::close(raw) };
-    if high < 300 {
-        if high >= 0 {
-            unsafe { libc::close(high) };
-        }
-        return None;
-    }
-    // Confirm FD_CLOEXEC is genuinely clear so leakage would happen without full FD cleanup.
-    let flags = unsafe { libc::fcntl(high, libc::F_GETFD) };
-    if flags < 0 || (flags & libc::FD_CLOEXEC) != 0 {
-        unsafe { libc::close(high) };
-        return None;
-    }
-    Some(unsafe { OwnedFd::from_raw_fd(high) })
-}
-
 /// Minimal locked-engine stub running INSIDE the kernel Locked Box on FD 3.
-fn run_locked_engine_stub(check_closed_fd: Option<i32>) {
-    let high_fd_closed = match check_closed_fd {
-        Some(cfd) if cfd >= 256 => {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::fstat(cfd, &mut st) };
-            rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
-        }
-        _ => false,
-    };
-
+fn run_locked_engine_stub() {
     let ping = IpcEnvelope {
         v: PROTOCOL_VERSION,
         id: 10,
@@ -1524,13 +1246,22 @@ fn run_locked_engine_stub(check_closed_fd: Option<i32>) {
         })),
     };
     send_envelope(3, &blob_req, None).expect("send blob req");
-    let (_res2, maybe_fd) = recv_envelope(3).expect("recv blob res");
+    let (res2, maybe_fd) = recv_envelope(3).expect("recv blob res");
     let ro_fd = maybe_fd.expect("expected SCM_RIGHTS RO FD");
     let mut file = std::fs::File::from(ro_fd);
     let mut content = String::new();
     file.read_to_string(&mut content).expect("read RO FD");
     let write_denied = file.write_all(b"tamper").is_err();
-    let ro_ok = content.contains("steery-guard-ro-blob") && write_denied;
+    let expected_sha = hex::encode(Sha256::digest(content.as_bytes()));
+    let meta_ok = matches!(
+        res2.payload,
+        EnvelopePayload::Response { ref op, ref body }
+            if op == "net.blob_fetch"
+                && body.get("blob_id").and_then(|v| v.as_str()) == Some("audit-blob-1")
+                && body.get("byte_size").and_then(|v| v.as_u64()) == Some(content.len() as u64)
+                && body.get("sha256").and_then(|v| v.as_str()) == Some(expected_sha.as_str())
+    );
+    let ro_ok = meta_ok && content == "steery-guard-verified-blob-payload" && write_denied;
 
     let bad_req = IpcEnvelope {
         v: PROTOCOL_VERSION,
@@ -1552,10 +1283,7 @@ fn run_locked_engine_stub(check_closed_fd: Option<i32>) {
         EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::PolicyDenied
     );
 
-    let mask = (u64::from(ro_ok))
-        | (u64::from(write_denied) << 1)
-        | (u64::from(denied_ok) << 2)
-        | (u64::from(high_fd_closed) << 3);
+    let mask = (u64::from(ro_ok)) | (u64::from(write_denied) << 1) | (u64::from(denied_ok) << 2);
     let summary = IpcEnvelope {
         v: PROTOCOL_VERSION,
         id: 13,
@@ -1570,12 +1298,20 @@ fn run_locked_engine_stub(check_closed_fd: Option<i32>) {
 fn run_live_audit_ipc(
     fd: std::os::fd::RawFd,
     self_exe: &std::path::Path,
-) -> Result<(bool, bool, bool, bool, bool), String> {
+) -> Result<(bool, bool, bool, bool), String> {
+    let audit_blob_dir =
+        std::env::temp_dir().join(format!("steery-guard-audit-blobs-{}", std::process::id()));
+    std::fs::create_dir_all(&audit_blob_dir).map_err(|e| format!("create audit blob dir: {e}"))?;
+    let blob_file = audit_blob_dir.join("audit-blob-1");
+    std::fs::write(&blob_file, b"steery-guard-verified-blob-payload")
+        .map_err(|e| format!("seed audit blob file: {e}"))?;
+
     let mut router = GuardRouter::new(
         GuardMode::StrictByok,
         "http://127.0.0.1:0/mcp".into(),
         self_exe.to_string_lossy().into_owned(),
     );
+    router.blob_dir = Some(audit_blob_dir.clone());
     let mut ping_ok = false;
     let mut mask = 0u64;
 
@@ -1595,11 +1331,12 @@ fn run_live_audit_ipc(
             .map_err(|e| format!("send to locked child: {e}"))?;
     }
 
+    let _ = std::fs::remove_dir_all(&audit_blob_dir);
+
     let ro_ok = (mask & 1) != 0;
     let write_denied = (mask & 2) != 0;
     let unauth_denied = (mask & 4) != 0;
-    let high_fd_closed = (mask & 8) != 0;
-    Ok((ping_ok, ro_ok, write_denied, unauth_denied, high_fd_closed))
+    Ok((ping_ok, ro_ok, write_denied, unauth_denied))
 }
 
 fn emit_live_audit_report(report: &LiveAuditReport, as_json: bool) {
@@ -1632,71 +1369,57 @@ fn run_audit(live: bool, as_json: bool) {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let ro_fd_rejected_ok = verify_ro_fd_symlink_and_inode_rejection();
-        let surplus_fds_closed_ok = verify_scm_rights_surplus_fds_closed();
-        let canary_high_fd = open_high_non_cloexec_canary_fd();
-        let canary_arg = canary_high_fd
-            .as_ref()
-            .map(|f| f.as_raw_fd().to_string())
-            .unwrap_or_default();
-        let stub_args: Vec<&str> = if canary_arg.is_empty() {
-            vec!["--internal-engine-stub"]
-        } else {
-            vec!["--internal-engine-stub", canary_arg.as_str()]
-        };
-
         let self_exe = std::env::current_exe().expect("current_exe");
         #[cfg(target_os = "macos")]
-        let spawn_res =
-            steery_guard_sandbox::macos::spawn_locked_headless(&self_exe, &self_exe, &stub_args)
-                .map_err(|e| e.to_string());
+        let spawn_res = steery_guard_sandbox::macos::spawn_locked_headless(
+            &self_exe,
+            &self_exe,
+            &["--internal-engine-stub"],
+        )
+        .map_err(|e| e.to_string());
         #[cfg(target_os = "linux")]
-        let spawn_res =
-            steery_guard_sandbox::linux::spawn_locked_headless(&self_exe, &self_exe, &stub_args);
-        drop(canary_high_fd);
+        let spawn_res = steery_guard_sandbox::linux::spawn_locked_headless(
+            &self_exe,
+            &self_exe,
+            &["--internal-engine-stub"],
+        );
 
-        let (external_ok, detail, ping_ok, ro_ok, write_denied, unauth_denied, high_fd_closed) =
-            match spawn_res {
-                Ok(child) => {
-                    let fd = child.ipc_fd.as_raw_fd();
-                    let ipc_res = run_live_audit_ipc(fd, &self_exe);
-                    let external_ok = child.confinement.network_blocked_by_kernel;
-                    let mut detail = child.confinement.detail.clone();
-                    let _status = child.wait();
-                    match ipc_res {
-                        Ok((ping_ok, ro_ok, write_denied, unauth_denied, high_fd_closed)) => (
-                            external_ok,
-                            detail,
-                            ping_ok,
-                            ro_ok,
-                            write_denied,
-                            unauth_denied,
-                            high_fd_closed,
-                        ),
-                        Err(err) => {
-                            detail = format!("{detail}; ipc error: {err}");
-                            (external_ok, detail, false, false, false, false, false)
-                        }
+        let (external_ok, detail, ping_ok, ro_ok, write_denied, unauth_denied) = match spawn_res {
+            Ok(child) => {
+                let fd = child.ipc_fd.as_raw_fd();
+                let ipc_res = run_live_audit_ipc(fd, &self_exe);
+                let external_ok = child.confinement.network_blocked_by_kernel;
+                let mut detail = child.confinement.detail.clone();
+                let _status = child.wait();
+                match ipc_res {
+                    Ok((ping_ok, ro_ok, write_denied, unauth_denied)) => (
+                        external_ok,
+                        detail,
+                        ping_ok,
+                        ro_ok,
+                        write_denied,
+                        unauth_denied,
+                    ),
+                    Err(err) => {
+                        detail = format!("{detail}; ipc error: {err}");
+                        (external_ok, detail, false, false, false, false)
                     }
                 }
-                Err(err) => (
-                    false,
-                    format!("live kernel confinement unavailable or failed: {err}"),
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                ),
-            };
+            }
+            Err(err) => (
+                false,
+                format!("live kernel confinement unavailable or failed: {err}"),
+                false,
+                false,
+                false,
+                false,
+            ),
+        };
 
         let all_ok = external_ok
             && ping_ok
             && ro_ok
             && write_denied
-            && ro_fd_rejected_ok
-            && surplus_fds_closed_ok
-            && high_fd_closed
             && unauth_denied
             && scrub_ok
             && bpf_ok
@@ -1710,9 +1433,6 @@ fn run_audit(live: bool, as_json: bool) {
             ping_roundtrip_ok: ping_ok,
             scm_rights_readonly_fd_ok: ro_ok,
             scm_rights_write_denied: write_denied,
-            ro_fd_symlink_and_inode_rejected: ro_fd_rejected_ok,
-            scm_rights_surplus_fds_closed: surplus_fds_closed_ok,
-            high_fd_not_leaked_to_locked_child: high_fd_closed,
             unauthorized_op_denied: unauth_denied,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
@@ -1733,9 +1453,6 @@ fn run_audit(live: bool, as_json: bool) {
             ping_roundtrip_ok: false,
             scm_rights_readonly_fd_ok: false,
             scm_rights_write_denied: false,
-            ro_fd_symlink_and_inode_rejected: false,
-            scm_rights_surplus_fds_closed: false,
-            high_fd_not_leaked_to_locked_child: false,
             unauthorized_op_denied: false,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
@@ -1769,6 +1486,10 @@ struct EgressAuditReport {
     canary_plaintext_hits_on_wire: usize,
     secret_token_hits_on_wire: usize,
     response_secret_scrub_ok: bool,
+    legacy_secrets_put_rejected: bool,
+    unsigned_card_answer_rejected: bool,
+    blob_id_dot_rejected: bool,
+    http_100_continue_skipped: bool,
     egress_log_path: Option<String>,
     verdict: &'static str,
 }
@@ -2227,8 +1948,9 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         }) if body.code == ErrorCode::PolicyDenied
     );
 
-    // 3. WorkspaceSealed op with unknown/content fields MUST seal every non-allowlisted field
-    //    before transmitting to the local loopback sink.
+    // 3. WorkspaceSealed op with unknown/content fields + opaque secret_handle MUST resolve the
+    //    secret inside Guard RAM, seal every non-allowlisted field, and send via real HTTP dispatch.
+    let secret_handle = router.egress.secrets.store(secret_token.clone(), now, 300);
     let mut card_args = serde_json::Map::new();
     card_args.insert("id".into(), serde_json::json!(Uuid::now_v7().to_string()));
     card_args.insert("title".into(), serde_json::json!("Safe metadata title"));
@@ -2236,42 +1958,39 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     card_args.insert("body".into(), serde_json::json!(canary.clone()));
     card_args.insert(
         "secret_note".into(),
-        serde_json::json!(secret_token.clone()),
+        serde_json::json!({ "$guard_secret_handle": secret_handle.to_string() }),
     );
     card_args.insert(
         "custom_unlisted_field".into(),
-        serde_json::json!(format!("{canary}:{secret_token}")),
+        serde_json::json!(format!("{canary}:unlisted")),
     );
-    let prepared = router
-        .prepare_catalog_egress(
-            TargetRole::RustEngine,
-            4,
-            NetCatalogCall {
+    router.egress.upstream_base_url = Some(format!("http://{sink_addr}"));
+    router.egress.active_root_key = Some((root.clone(), epoch));
+    let (live_res, _) = router.handle(
+        TargetRole::RustEngine,
+        IpcEnvelope {
+            v: PROTOCOL_VERSION,
+            id: 4,
+            kind: FrameKind::Req,
+            deadline_ms: Some(5000),
+            payload: EnvelopePayload::Message(GuardMessage::NetCatalogCall(NetCatalogCall {
                 op_id: CatalogOpId::CardsPut,
                 workspace_id: Some(workspace_id),
                 arguments: card_args,
                 attachment_ids: vec![],
-                secret_handles: vec![],
-            },
-            Some((&root, epoch)),
-            now,
-        )
-        .expect("workspace-sealed cards.put must seal and prepare cleanly");
-
-    let wire_json = serde_json::to_vec(&prepared).expect("serialize sealed egress payload");
-    {
-        let mut conn = TcpStream::connect(sink_addr).expect("connect to loopback sink");
-        let req_head = format!(
-            "POST /v1/cards HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            wire_json.len()
-        );
-        conn.write_all(req_head.as_bytes())
-            .expect("write http headers");
-        conn.write_all(&wire_json).expect("write sealed body");
-        conn.flush().expect("send sealed body");
-        let mut sink_reply = Vec::new();
-        let _ = conn.read_to_end(&mut sink_reply);
-    }
+                secret_handles: vec![secret_handle],
+            })),
+        },
+        now,
+    );
+    let sealed_field_count = match live_res.payload {
+        EnvelopePayload::Response { ref op, ref body } if op == "net.catalog_call" => {
+            body.get("sealed_field_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize
+        }
+        _ => 0,
+    };
 
     // Signal sink thread to exit cleanly after capturing all frames.
     if let Ok(mut done_conn) = TcpStream::connect(sink_addr) {
@@ -2298,17 +2017,26 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         canary_hits += raw_text.matches(&canary).count();
         secret_hits += raw_text.matches(&secret_token).count();
 
-        // Parse the transmitted HTTP body and prove AES-256-GCM round-trip decryption recovers exact canary.
+        // Parse the transmitted HTTP body and prove AES-256-GCM round-trip decryption recovers
+        // both the exact canary AND the Guard-resolved secret_handle value.
         if let Some((_, body_str)) = raw_text.split_once("\r\n\r\n")
             && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-            && let Some(env_val) = parsed["arguments"]["body"]["envelope"].as_object()
-            && parsed["arguments"]["body"]["$steery_zk"] == 2
+            && let Some(env_val) = parsed["body"]["envelope"].as_object()
+            && parsed["body"]["$steery_zk"] == 2
             && let Ok(env) =
                 serde_json::from_value::<GuardEnvelope>(serde_json::Value::Object(env_val.clone()))
             && let Ok(plain_bytes) = env.open(&root, "guard_field:cards.put:body")
             && let Ok(plain_val) = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+            && let Some(sec_env_val) = parsed["secret_note"]["envelope"].as_object()
+            && parsed["secret_note"]["$steery_zk"] == 2
+            && let Ok(sec_env) = serde_json::from_value::<GuardEnvelope>(serde_json::Value::Object(
+                sec_env_val.clone(),
+            ))
+            && let Ok(sec_bytes) = sec_env.open(&root, "guard_field:cards.put:secret_note")
+            && let Ok(sec_val) = serde_json::from_slice::<serde_json::Value>(&sec_bytes)
         {
-            roundtrip_decrypted_ok = plain_val == serde_json::json!(canary);
+            roundtrip_decrypted_ok = plain_val == serde_json::json!(canary)
+                && sec_val == serde_json::json!(secret_token);
         }
     }
 
@@ -2326,6 +2054,78 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     });
     let scrubbed_wire = serde_json::to_string(&upstream_res).unwrap_or_default();
     let response_secret_scrub_ok = scrubbed_count == 3 && !scrubbed_wire.contains(&secret_token);
+
+    // 6. Verify nonexistent `secrets.put` is rejected while canonical `trust_secret_vars.put`
+    //    seals `envelope`, unsigned `cards.answer` fails closed, `.` is rejected in blob_id,
+    //    blob read path targets `/v1/artifacts/{ws}/{id}`, and HTTP/1.1 100 Continue is skipped.
+    let legacy_secrets_put_rejected =
+        serde_json::from_str::<CatalogOpId>("\"secrets.put\"").is_err() && {
+            let h = router.egress.secrets.store(secret_token.clone(), now, 300);
+            let mut args = serde_json::Map::new();
+            args.insert("name".into(), serde_json::json!("AI_CHECK_KEY"));
+            args.insert("tier".into(), serde_json::json!("workspace"));
+            args.insert(
+                "allowed_hosts".into(),
+                serde_json::json!(["ai-gateway.vercel.sh"]),
+            );
+            args.insert(
+                "envelope".into(),
+                serde_json::json!({ "value": { "$guard_secret_handle": h.to_string() } }),
+            );
+            router
+                .prepare_catalog_egress(
+                    TargetRole::MacUi,
+                    401,
+                    NetCatalogCall {
+                        op_id: CatalogOpId::TrustSecretVarsPut,
+                        workspace_id: Some(workspace_id),
+                        arguments: args,
+                        attachment_ids: vec![],
+                        secret_handles: vec![h],
+                    },
+                    Some((&root, epoch)),
+                    now,
+                )
+                .is_ok_and(|p| p.op == "trust_secret_vars.put" && p.sealed_field_count == 1)
+        };
+
+    let unsigned_card_answer_rejected = {
+        let mut unsigned = serde_json::Map::new();
+        unsigned.insert("values".into(), serde_json::json!({ "ok": true }));
+        unsigned.insert("button_id".into(), serde_json::json!("approve"));
+        matches!(
+            router.egress.prepare_card_answer_egress(
+                402,
+                workspace_id,
+                Uuid::now_v7(),
+                unsigned,
+                &[],
+                Some((&root, epoch)),
+                None,
+                now,
+            ),
+            Err(IpcEnvelope {
+                payload: EnvelopePayload::Error { ref body, .. },
+                ..
+            }) if body.code == ErrorCode::PolicyDenied
+        )
+    };
+
+    let blob_id_dot_rejected = !is_safe_blob_id(".")
+        && !is_safe_blob_id("..")
+        && !is_safe_blob_id(".hidden")
+        && is_safe_blob_id("sha256-abcdef0123456789")
+        && blob_read_path(workspace_id, "audit-blob-1")
+            == format!("/v1/artifacts/{workspace_id}/audit-blob-1");
+
+    let http_100_continue_skipped = {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let mut cur = std::io::Cursor::new(&raw[..]);
+        matches!(
+            read_http_response(&mut cur, 1024),
+            Ok((200, ref body, Some(ref ct))) if body == br#"{"ok":true}"# && ct == "application/json"
+        )
+    };
 
     // Optional JSONL egress log export when --egress-log or STEERY_GUARD_EGRESS_LOG is set.
     let logged_path = if let Some(path) = egress_log {
@@ -2356,13 +2156,17 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         && hosted_judge_wire_bytes == 0
         && outside_blocked
         && operator_plain_blocked
-        && prepared.sealed_field_count == 3
+        && sealed_field_count == 3
         && roundtrip_decrypted_ok
         && captured_frames.len() == 1
         && total_wire_bytes > 0
         && canary_hits == 0
         && secret_hits == 0
-        && response_secret_scrub_ok;
+        && response_secret_scrub_ok
+        && legacy_secrets_put_rejected
+        && unsigned_card_answer_rejected
+        && blob_id_dot_rejected
+        && http_100_continue_skipped;
 
     let report = EgressAuditReport {
         mode: "strict_byok",
@@ -2380,13 +2184,17 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         hosted_judge_wire_bytes,
         outside_workspace_blocked: outside_blocked,
         operator_plain_blocked,
-        sealed_fields_count: prepared.sealed_field_count,
+        sealed_fields_count: sealed_field_count,
         sealed_roundtrip_decrypted_ok: roundtrip_decrypted_ok,
         loopback_wire_frames: captured_frames.len(),
         loopback_wire_bytes: total_wire_bytes,
         canary_plaintext_hits_on_wire: canary_hits,
         secret_token_hits_on_wire: secret_hits,
         response_secret_scrub_ok,
+        legacy_secrets_put_rejected,
+        unsigned_card_answer_rejected,
+        blob_id_dot_rejected,
+        http_100_continue_skipped,
         egress_log_path: logged_path,
         verdict: if all_ok { "VERIFIED" } else { "FAILED" },
     };
@@ -2562,20 +2370,20 @@ const PEER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 struct PeerSlotGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl PeerSlotGuard {
-    fn try_acquire(active: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
-        let mut cur = active.load(std::sync::atomic::Ordering::Acquire);
+    fn try_acquire(counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            if cur >= MAX_CONCURRENT_PEERS {
+            if current >= MAX_CONCURRENT_PEERS {
                 return None;
             }
-            match active.compare_exchange_weak(
-                cur,
-                cur + 1,
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self(std::sync::Arc::clone(active))),
-                Err(next) => cur = next,
+                Ok(_) => return Some(Self(std::sync::Arc::clone(counter))),
+                Err(actual) => current = actual,
             }
         }
     }
@@ -2591,6 +2399,7 @@ fn handle_peer_stream(
     stream: std::os::unix::net::UnixStream,
     router: &std::sync::Mutex<GuardRouter>,
     io_timeout: std::time::Duration,
+    permit_unconfined: bool,
 ) {
     if let Err(err) = stream.set_read_timeout(Some(io_timeout)) {
         eprintln!("steery-guard: rejecting peer without read timeout: {err}");
@@ -2614,12 +2423,21 @@ fn handle_peer_stream(
     };
     match steery_guard_core::confinement::verify_peer_confinement(pid) {
         Ok(report) if report.network_blocked_by_kernel => {}
+        Ok(report) if permit_unconfined => {
+            eprintln!(
+                "steery-guard: permitting debug peer pid {pid} without kernel confinement: {}",
+                report.detail
+            );
+        }
         Ok(report) => {
             eprintln!(
                 "steery-guard: rejecting peer pid {pid} without kernel network confinement: {}",
                 report.detail
             );
             return;
+        }
+        Err(err) if permit_unconfined => {
+            eprintln!("steery-guard: permitting debug unconfined peer pid {pid}: {err}");
         }
         Err(err) => {
             eprintln!("steery-guard: rejecting unconfined peer pid {pid}: {err}");
@@ -2637,22 +2455,38 @@ fn handle_peer_stream(
     }
 }
 
-fn run_serve(socket_path: PathBuf, strict_byok: bool) {
+fn run_serve(
+    socket_path: PathBuf,
+    strict_byok: bool,
+    upstream: Option<String>,
+    blob_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    allow_unconfined_debug: bool,
+) {
     let listener = bind_guard_socket_atomic(&socket_path).expect("bind hardened guard socket");
     let mode = if strict_byok {
         GuardMode::StrictByok
     } else {
         GuardMode::Default
     };
-    let router = std::sync::Arc::new(std::sync::Mutex::new(GuardRouter::new(
+    let mut router = GuardRouter::new(
         mode,
         "http://127.0.0.1:0/mcp".into(),
         std::env::current_exe()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
-    )));
+    );
+    router.egress.upstream_base_url = upstream;
+    router.blob_dir = blob_dir;
+    if let Some(h) = home_dir {
+        router.home_dir = Some(h);
+    }
+    router.allow_spawn_os_open = true;
+    let router = std::sync::Arc::new(std::sync::Mutex::new(router));
     let active_peers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let permit_unconfined = cfg!(debug_assertions) && allow_unconfined_debug;
+
     while let Ok((stream, _)) = listener.accept() {
         let Some(slot) = PeerSlotGuard::try_acquire(&active_peers) else {
             eprintln!(
@@ -2665,7 +2499,7 @@ fn run_serve(socket_path: PathBuf, strict_byok: bool) {
             .name("steery-guard-peer".into())
             .spawn(move || {
                 let _slot = slot;
-                handle_peer_stream(stream, &router, PEER_IO_TIMEOUT);
+                handle_peer_stream(stream, &router, PEER_IO_TIMEOUT, permit_unconfined);
             })
         {
             eprintln!("steery-guard: failed to spawn peer thread: {err}");

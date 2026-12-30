@@ -5,6 +5,7 @@ let package = Package(
     name: "SteeryGuardBridge",
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [
+        .library(name: "SteeryGuardIPC", targets: ["SteeryGuardIPC"]),
         .library(name: "SteeryGuardBridge", targets: ["SteeryGuardBridge"]),
         .library(name: "SteeryGuardUI", targets: ["SteeryGuardUI"]),
         .library(name: "SteeryGuardHost", targets: ["SteeryGuardHost"]),
@@ -15,12 +16,15 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "SteeryGuardIPC"
+        ),
+        .target(
             name: "CSteeryGuardCore",
             publicHeadersPath: "include"
         ),
         .target(
             name: "SteeryGuardBridge",
-            dependencies: ["CSteeryGuardCore"]
+            dependencies: ["CSteeryGuardCore", "SteeryGuardIPC"]
         ),
         .target(
             name: "SteeryGuardUI",

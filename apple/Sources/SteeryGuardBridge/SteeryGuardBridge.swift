@@ -1,5 +1,15 @@
 import CSteeryGuardCore
 import Foundation
+@_exported import SteeryGuardIPC
+
+public extension GuardTouchIDApprovalRequest {
+    /// Canonical single-line reason repeated inside Apple's `LAContext.localizedReason`,
+    /// sanitized by Rust `steery-guard-core` against RTL bidi overrides & control chars.
+    var sanitizedLocalizedReason: String {
+        let raw = "\(cardTitle) — \(exactCommand) (\(scope))"
+        return SteeryGuardCoreFFI.sanitizeBiometricReason(raw, maxChars: 140)
+    }
+}
 
 /// Swift 6 bridge over the single Rust `steery-guard-core` library (PolyForm Shield 1.0.0).
 /// macOS, Linux, and iOS share ONE trust-chain, update-verification, confinement, and text-sanitization core.
@@ -124,5 +134,189 @@ public enum SteeryGuardCoreFFI {
             throw BridgeError.invalidJSONResponse(rawJSON)
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+
+/// Thread-safe Swift wrapper over Rust `steery-guard-core::egress::GuardEgressGate`.
+/// Enforces the single shared `CatalogOpId` allowlist, role/audience/plain-field checks,
+/// AES-256-GCM ZK sealing, hardware-signed `cards.answer` validation, hardened HTTP/HTTPS
+/// transport, and response secret scrubbing without any raw Swift `URLSession`.
+public final class SteeryGuardEgressClient: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rawHandle: OpaquePointer?
+
+    public init(mode: GuardMode) {
+        self.rawHandle = steery_guard_egress_new(mode == .strictByok)
+    }
+
+    deinit {
+        lock.lock()
+        let h = rawHandle
+        rawHandle = nil
+        lock.unlock()
+        if let h {
+            steery_guard_egress_free(h)
+        }
+    }
+
+    public func setUpstream(baseURL: URL?, bearerToken: String?) {
+        lock.withLock {
+            guard let h = rawHandle else { return }
+            let urlStr = baseURL?.absoluteString
+            _ = withOptionalCString(urlStr) { uPtr in
+                withOptionalCString(bearerToken) { bPtr in
+                    takeOwnedString(steery_guard_egress_set_upstream(h, uPtr, bPtr))
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func setRootKey(base64URL: String?, epoch: UInt64) -> Bool {
+        lock.withLock {
+            guard let h = rawHandle else { return false }
+            let out = withOptionalCString(base64URL) { kPtr in
+                takeOwnedString(steery_guard_egress_set_root_key(h, kPtr, epoch))
+            }
+            return out.contains("\"ok\":true")
+        }
+    }
+
+    public func executeCatalogCall(
+        role: GuardTargetRole,
+        reqID: UInt64,
+        requestBody: [String: GuardJSONValue],
+        resolvedSecrets: [String: String] = [:]
+    ) -> GuardWireEnvelope {
+        guard let reqData = try? JSONEncoder().encode(requestBody),
+              let reqJSON = String(data: reqData, encoding: .utf8) else {
+            return GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.netCatalogCall.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode net.catalog_call request"
+            )
+        }
+        let secretsJSON: String?
+        if resolvedSecrets.isEmpty {
+            secretsJSON = nil
+        } else if let sData = try? JSONEncoder().encode(resolvedSecrets),
+                  let sStr = String(data: sData, encoding: .utf8) {
+            secretsJSON = sStr
+        } else {
+            return GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.netCatalogCall.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode resolved secrets"
+            )
+        }
+
+        let rawReply: String = lock.withLock {
+            guard let h = rawHandle else {
+                return ""
+            }
+            return role.rawValue.withCString { rolePtr in
+                reqJSON.withCString { reqPtr in
+                    withOptionalCString(secretsJSON) { secPtr in
+                        takeOwnedString(
+                            steery_guard_egress_execute_catalog_json(h, rolePtr, reqID, reqPtr, secPtr)
+                        )
+                    }
+                }
+            }
+        }
+        return decodeEnvelope(rawReply, reqID: reqID, fallbackOp: GuardIpcOp.netCatalogCall.rawValue)
+    }
+
+    public func executeCardAnswer(
+        reqID: UInt64,
+        workspaceID: String,
+        cardID: String,
+        payload: [String: GuardJSONValue],
+        secretHandles: [String] = [],
+        resolvedSecrets: [String: String] = [:]
+    ) -> GuardWireEnvelope {
+        let reqObj: [String: GuardJSONValue] = [
+            "workspace_id": .string(workspaceID),
+            "card_id": .string(cardID),
+            "payload": .object(payload),
+            "secret_handles": .array(secretHandles.map { .string($0) }),
+        ]
+        guard let reqData = try? JSONEncoder().encode(reqObj),
+              let reqJSON = String(data: reqData, encoding: .utf8) else {
+            return GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode card answer request"
+            )
+        }
+        let secretsJSON: String?
+        if resolvedSecrets.isEmpty {
+            secretsJSON = nil
+        } else if let sData = try? JSONEncoder().encode(resolvedSecrets),
+                  let sStr = String(data: sData, encoding: .utf8) {
+            secretsJSON = sStr
+        } else {
+            return GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode resolved secrets"
+            )
+        }
+
+        let rawReply: String = lock.withLock {
+            guard let h = rawHandle else {
+                return ""
+            }
+            return reqJSON.withCString { reqPtr in
+                withOptionalCString(secretsJSON) { secPtr in
+                    takeOwnedString(
+                        steery_guard_egress_execute_card_answer_json(h, reqID, reqPtr, secPtr)
+                    )
+                }
+            }
+        }
+        return decodeEnvelope(rawReply, reqID: reqID, fallbackOp: GuardIpcOp.trustRequestCardAnswer.rawValue)
+    }
+
+    public func scrubResponseJSON(_ responseJSON: String) -> String {
+        lock.withLock {
+            guard let h = rawHandle else { return responseJSON }
+            return responseJSON.withCString { ptr in
+                takeOwnedString(steery_guard_egress_scrub_response_json(h, ptr))
+            }
+        }
+    }
+
+    private func decodeEnvelope(_ raw: String, reqID: UInt64, fallbackOp: String) -> GuardWireEnvelope {
+        if let data = raw.data(using: .utf8),
+           let env = try? JSONDecoder().decode(GuardWireEnvelope.self, from: data) {
+            return env
+        }
+        return GuardWireEnvelope.error(
+            id: reqID,
+            op: fallbackOp,
+            code: .upstream,
+            message: "Rust egress engine returned invalid response"
+        )
+    }
+
+    private func takeOwnedString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        guard let ptr else { return "" }
+        defer { steery_guard_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    private func withOptionalCString<R>(
+        _ value: String?,
+        _ body: (UnsafePointer<CChar>?) -> R
+    ) -> R {
+        if let value {
+            return value.withCString { body($0) }
+        }
+        return body(nil)
     }
 }

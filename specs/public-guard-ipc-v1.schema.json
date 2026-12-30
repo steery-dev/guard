@@ -1,629 +1,2370 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://steery.dev/schemas/public-guard-ipc-v1.schema.json",
-  "title": "Steery Public Guard IPC Protocol v1 (v2 — 100% Closed Schema)",
-  "description": "Strict typed wire schema for steery-guard-ipc/v1 generated from canonical Rust crate crates/steery-guard-ipc. Max UTF-8 JSON control frame: 65,536 bytes (64 KiB). Bulk payloads (>64 KiB) use SCM_RIGHTS read-only FD passing or chunk/end stream frames.",
+  "title": "IpcEnvelope",
+  "description": "Complete typed wire envelope carrying a `GuardMessage`, stream frame, or error.\nTop-level unknown fields are rejected explicitly by [`decode_frame`] because serde's\n`deny_unknown_fields` cannot be combined with `#[serde(flatten)]`.",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["v", "id", "kind", "op", "body"],
   "properties": {
-    "v": { "const": 1 },
-    "id": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-    "kind": { "enum": ["req", "res", "evt", "chunk", "end", "cancel", "err"] },
-    "deadline_ms": { "type": "integer", "minimum": 50, "maximum": 300000 },
-    "op": {
-      "enum": [
-        "sys.launcher_ready",
-        "sys.guard_ready",
-        "sys.ping",
-        "sys.shutdown",
-        "sys.ui_navigate",
-        "sys.log",
-        "sys.focus_yield",
-        "net.catalog_call",
-        "net.sse_subscribe",
-        "net.sse_unsubscribe",
-        "net.sse_event",
-        "net.blob_fetch",
-        "net.auth_action",
-        "trust.request_go_sign",
-        "trust.request_entry_cosign",
-        "trust.request_card_answer",
-        "trust.request_onboard_sign",
-        "trust.request_sealed_reveal",
-        "trust.request_secret_input",
-        "trust.request_member_message",
-        "trust.chain_and_recovery",
-        "web.window_open",
-        "web.window_close",
-        "web.surface_render",
-        "web.surface_hover",
-        "web.surface_event",
-        "os.paste_push",
-        "os.clipboard_write",
-        "os.open_url",
-        "os.pick_open_files",
-        "os.pick_save_file",
-        "os.open_terminal",
-        "os.full_control_toggle",
-        "os.audio_control",
-        "os.audio_event",
-        "os.gather_and_calendar",
-        "os.hotkey_event",
-        "os.kv_op",
-        "os.notify_badge",
-        "rt.spawn_harness",
-        "rt.door_deliver_words",
-        "rt.door_event",
-        "rt.fs_read_transcript",
-        "rt.fs_apply_integration",
-        "rt.local_mcp",
-        "rt.update_status"
+    "deadline_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "id": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "kind": {
+      "$ref": "#/$defs/FrameKind"
+    },
+    "v": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0
+    }
+  },
+  "anyOf": [
+    {
+      "$ref": "#/$defs/GuardMessage"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/ErrorBody"
+        },
+        "op": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "body"
       ]
     },
-    "body": { "type": "object" }
-  },
-  "allOf": [
-    { "if": { "properties": { "kind": { "const": "err" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/ErrorBody" } } } },
-    { "if": { "properties": { "kind": { "const": "chunk" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/StreamChunkBody" } } } },
-    { "if": { "properties": { "kind": { "const": "end" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/StreamEndBody" } } } },
-    { "if": { "properties": { "kind": { "const": "cancel" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/StreamCancelBody" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.launcher_ready" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysLauncherReady" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "sys.guard_ready" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysGuardReady" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.ping" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysPing" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.shutdown" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysShutdown" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "sys.ui_navigate" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysUiNavigate" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "sys.log" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysLog" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "sys.focus_yield" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/SysFocusYield" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.catalog_call" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetCatalogCall" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.sse_subscribe" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetSseSubscribe" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.sse_unsubscribe" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetSseUnsubscribe" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "net.sse_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetSseEvent" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.blob_fetch" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetBlobFetch" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "net.auth_action" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/NetAuthAction" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_go_sign" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustCardRef" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_entry_cosign" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustCardRef" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_card_answer" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestCardAnswer" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_onboard_sign" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestOnboardSign" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_sealed_reveal" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestSealedReveal" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_secret_input" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestSecretInput" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.request_member_message" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustRequestMemberMessage" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "trust.chain_and_recovery" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/TrustChainAndRecovery" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.window_open" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebWindowOpen" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.window_close" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebWindowClose" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.surface_render" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebSurfaceRender" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "web.surface_hover" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebSurfaceHover" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "web.surface_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/WebSurfaceEvent" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "os.paste_push" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsPastePush" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.clipboard_write" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsClipboardWrite" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.open_url" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsOpenUrl" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.pick_open_files" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsPickOpenFiles" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.pick_save_file" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsPickSaveFile" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.open_terminal" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsOpenTerminal" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.full_control_toggle" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsFullControlToggle" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.audio_control" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsAudioControl" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "os.audio_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsAudioEvent" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.gather_and_calendar" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsGatherAndCalendar" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "os.hotkey_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsHotkeyEvent" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.kv_op" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsKvOp" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "os.notify_badge" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/OsNotifyBadge" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.spawn_harness" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtSpawnHarness" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.door_deliver_words" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtDoorDeliverWords" } } } },
-    { "if": { "properties": { "kind": { "const": "evt" }, "op": { "const": "rt.door_event" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtDoorEvent" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.fs_read_transcript" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtFsReadTranscript" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.fs_apply_integration" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtFsApplyIntegration" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.local_mcp" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtLocalMcp" } } } },
-    { "if": { "properties": { "kind": { "const": "req" }, "op": { "const": "rt.update_status" } } }, "then": { "properties": { "body": { "$ref": "#/$defs/RtUpdateStatus" } } } }
+    {
+      "type": "object",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/StreamChunkBody"
+        },
+        "op": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/StreamEndBody"
+        },
+        "op": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/StreamCancelBody"
+        },
+        "op": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "op": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "body"
+      ]
+    }
+  ],
+  "required": [
+    "v",
+    "id",
+    "kind"
   ],
   "$defs": {
-    "Uuid": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
-    "Sha256Hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "Rect": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["x", "y", "width", "height"],
-      "properties": {
-        "x": { "type": "number" },
-        "y": { "type": "number" },
-        "width": { "type": "number", "minimum": 0 },
-        "height": { "type": "number", "minimum": 0 }
-      }
+    "AudioControlAction": {
+      "type": "string",
+      "enum": [
+        "start_dictation",
+        "start_meeting",
+        "stop",
+        "set_mute"
+      ]
+    },
+    "AudioEventKind": {
+      "type": "string",
+      "enum": [
+        "transcript",
+        "level",
+        "stopped"
+      ]
+    },
+    "AuthActionKind": {
+      "type": "string",
+      "enum": [
+        "status",
+        "start_oauth",
+        "sign_out",
+        "runtime_setup"
+      ]
+    },
+    "BlobPurpose": {
+      "type": "string",
+      "enum": [
+        "image_view",
+        "page_view",
+        "file_preview"
+      ]
+    },
+    "CatalogOpId": {
+      "description": "Closed deny-by-default allowlist of `net.catalog_call` operations.\nNote: `throws.put` is intentionally absent and routes through `trust.request_member_message`.",
+      "type": "string",
+      "enum": [
+        "cards.list",
+        "cards.get",
+        "cards.put",
+        "cards.tag",
+        "sessions.list",
+        "sessions.get",
+        "sessions.describe",
+        "sessions.tag",
+        "sessions.query",
+        "throws.get",
+        "throws.preview",
+        "throws.withdraw",
+        "chats.reply",
+        "chats.post",
+        "threads.list",
+        "threads.get",
+        "threads.events",
+        "pages.list",
+        "pages.get",
+        "pages.put",
+        "shares.list",
+        "shares.put",
+        "drafts.get",
+        "drafts.missing",
+        "drafts.improve",
+        "instances.list",
+        "instances.get",
+        "instances.history",
+        "weaves.list",
+        "weaves.get",
+        "weaves.call",
+        "topics.list",
+        "topics.get",
+        "topics.items",
+        "tags.list",
+        "tags.put",
+        "intents.list",
+        "intents.put",
+        "workspaces.list",
+        "workspaces.get",
+        "machines.list",
+        "people.get",
+        "usage.get",
+        "bugs.put",
+        "ideas.put",
+        "canvases.list",
+        "canvases.get",
+        "canvases.put",
+        "bundles.put",
+        "workspace_channels.put",
+        "trust_accounts.put",
+        "workspace_sources.put",
+        "access.stage_secret",
+        "trust_secret_vars.put"
+      ]
+    },
+    "ChainRecoveryAction": {
+      "type": "string",
+      "enum": [
+        "status",
+        "sync_now",
+        "export_recovery_touch_id",
+        "holder_status"
+      ]
+    },
+    "ColorScheme": {
+      "type": "string",
+      "enum": [
+        "light",
+        "dark"
+      ]
+    },
+    "DoorEventType": {
+      "type": "string",
+      "enum": [
+        "hello",
+        "state",
+        "moment",
+        "settle",
+        "live",
+        "entries",
+        "closed"
+      ]
+    },
+    "DoorSayMode": {
+      "type": "string",
+      "enum": [
+        "steer",
+        "follow_up",
+        "force"
+      ]
     },
     "ErrorBody": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["code", "message", "retryable"],
       "properties": {
         "code": {
-          "enum": [
-            "POLICY_DENIED", "GESTURE_REQUIRED", "UNKNOWN_URL_CANCELLED",
-            "BIOMETRIC_CANCELLED", "BIOMETRIC_FAILED", "UNDECRYPTABLE",
-            "BYOK_BLOCKS_HOSTED_JUDGE", "SCHEMA_VIOLATION", "QUOTA_EXCEEDED",
-            "SANDBOX_SELF_TEST_FAILED", "OFFLINE", "RATE_LIMITED",
-            "CANCELLED", "TIMEOUT", "NOT_FOUND", "UPSTREAM"
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
           ]
         },
-        "message": { "type": "string", "maxLength": 512 },
-        "detail": { "type": "string", "maxLength": 1024 },
-        "shown": { "type": "string", "maxLength": 512 },
-        "retryable": { "type": "boolean" }
-      }
-    },
-    "StreamChunkBody": {
-      "type": "object",
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "shown": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "additionalProperties": false,
-      "required": ["seq", "data_base64"],
-      "properties": {
-        "seq": { "type": "integer", "minimum": 0 },
-        "data_base64": { "type": "string", "maxLength": 64000 }
-      }
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ]
     },
-    "StreamEndBody": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["total_chunks", "sha256"],
-      "properties": {
-        "total_chunks": { "type": "integer", "minimum": 0 },
-        "sha256": { "$ref": "#/$defs/Sha256Hex" }
-      }
+    "ErrorCode": {
+      "description": "Standard IPC error codes (`specs/PUBLIC_GUARD.md` §5.1).",
+      "type": "string",
+      "enum": [
+        "POLICY_DENIED",
+        "GESTURE_REQUIRED",
+        "UNKNOWN_URL_CANCELLED",
+        "BIOMETRIC_CANCELLED",
+        "BIOMETRIC_FAILED",
+        "UNDECRYPTABLE",
+        "BYOK_BLOCKS_HOSTED_JUDGE",
+        "SCHEMA_VIOLATION",
+        "QUOTA_EXCEEDED",
+        "SANDBOX_SELF_TEST_FAILED",
+        "OFFLINE",
+        "RATE_LIMITED",
+        "CANCELLED",
+        "TIMEOUT",
+        "NOT_FOUND",
+        "UPSTREAM"
+      ]
     },
-    "StreamCancelBody": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["reason"],
-      "properties": { "reason": { "type": "string", "maxLength": 256 } }
+    "FrameKind": {
+      "description": "Top-level IPC frame kind.",
+      "type": "string",
+      "enum": [
+        "req",
+        "res",
+        "evt",
+        "chunk",
+        "end",
+        "cancel",
+        "err"
+      ]
     },
-    "SysLauncherReady": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Sent ONLY by Public Guard launcher BEFORE execve/execveat; Guard verifies confinement externally via OS kernel APIs.",
-      "required": ["target_role", "sandbox_mode", "profile_sha256", "launcher_probes_passed"],
-      "properties": {
-        "target_role": { "enum": ["mac_ui", "rust_engine"] },
-        "sandbox_mode": { "enum": ["macos_seatbelt_gui", "macos_seatbelt_headless", "linux_netns_landlock_seccomp", "linux_landlock_seccomp"] },
-        "profile_sha256": { "$ref": "#/$defs/Sha256Hex" },
-        "launcher_probes_passed": { "const": true }
-      }
+    "GatherCalendarAction": {
+      "type": "string",
+      "enum": [
+        "gather_context",
+        "list_meetings",
+        "window_shots_status",
+        "access_status"
+      ]
     },
-    "SysGuardReady": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["guard_version", "guard_tag", "mode", "tz", "locale", "languages", "theme", "saved_settings"],
-      "properties": {
-        "guard_version": { "type": "string", "maxLength": 64 },
-        "guard_tag": { "type": "string", "maxLength": 64 },
-        "mode": { "enum": ["default", "strict_byok"] },
-        "tz": { "type": "string", "maxLength": 64 },
-        "locale": { "type": "string", "maxLength": 64 },
-        "languages": { "type": "array", "maxItems": 16, "items": { "type": "string", "maxLength": 32 } },
-        "theme": { "enum": ["system", "light", "dark"] },
-        "saved_settings": { "type": "object" }
-      }
-    },
-    "SysPing": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["nonce"],
-      "properties": { "nonce": { "type": "integer", "minimum": 0 } }
-    },
-    "SysShutdown": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["reason"],
-      "properties": { "reason": { "enum": ["user_quit", "update_restart", "guard_exit"] } }
-    },
-    "SysUiNavigate": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["target"],
-      "properties": {
-        "target": { "type": "string", "maxLength": 512 },
-        "workspace_id": { "$ref": "#/$defs/Uuid" }
-      }
-    },
-    "SysLog": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["level", "category", "message"],
-      "properties": {
-        "level": { "enum": ["debug", "info", "notice", "error"] },
-        "category": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{0,47}$" },
-        "message": { "type": "string", "maxLength": 2048 }
-      }
-    },
-    "SysFocusYield": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["anchor_rect"],
-      "properties": {
-        "anchor_rect": { "$ref": "#/$defs/Rect" },
-        "dimmed": { "const": true }
-      }
-    },
-    "NetCatalogCall": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Deny-by-default op allowlist checked by Guard per role & audience class. Hosted judge policy is owned solely by Guard config; member messages route through trust.request_member_message.",
-      "required": ["op_id", "arguments"],
-      "properties": {
-        "op_id": {
-          "enum": [
-            "cards.list", "cards.get", "cards.put", "cards.tag",
-            "sessions.list", "sessions.get", "sessions.describe", "sessions.tag", "sessions.query",
-            "throws.get", "throws.preview", "throws.withdraw",
-            "chats.reply", "chats.post", "threads.list", "threads.get", "threads.events",
-            "pages.list", "pages.get", "pages.put", "shares.list", "shares.put",
-            "drafts.get", "drafts.missing", "drafts.improve",
-            "instances.list", "instances.get", "instances.history", "weaves.list", "weaves.get", "weaves.call",
-            "topics.list", "topics.get", "topics.items", "tags.list", "tags.put",
-            "intents.list", "intents.put", "workspaces.list", "workspaces.get",
-            "machines.list", "people.get", "usage.get", "bugs.put", "ideas.put",
-            "canvases.list", "canvases.get", "canvases.put"
+    "GuardMessage": {
+      "description": "Complete closed set of 46 operations on `steery-guard-ipc/v1`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysLauncherReady"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.launcher_ready"
+            }
+          },
+          "required": [
+            "op",
+            "body"
           ]
         },
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "arguments": { "type": "object" },
-        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } },
-        "secret_handles": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Uuid" } }
-      }
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysGuardReady"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.guard_ready"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysPing"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.ping"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysShutdown"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.shutdown"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysUiNavigate"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.ui_navigate"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysLog"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.log"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SysFocusYield"
+            },
+            "op": {
+              "type": "string",
+              "const": "sys.focus_yield"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NetCatalogCall"
+            },
+            "op": {
+              "type": "string",
+              "const": "net.catalog_call"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NetSseSubscribe"
+            },
+            "op": {
+              "type": "string",
+              "const": "net.sse_subscribe"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NetSseUnsubscribe"
+            },
+            "op": {
+              "type": "string",
+              "const": "net.sse_unsubscribe"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NetSseEvent"
+            },
+            "op": {
+              "type": "string",
+              "const": "net.sse_event"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NetBlobFetch"
+            },
+            "op": {
+              "type": "string",
+              "const": "net.blob_fetch"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NetAuthAction"
+            },
+            "op": {
+              "type": "string",
+              "const": "net.auth_action"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustCardRef"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_go_sign"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustCardRef"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_entry_cosign"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustRequestCardAnswer"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_card_answer"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustRequestOnboardSign"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_onboard_sign"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustRequestSealedReveal"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_sealed_reveal"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustRequestSecretInput"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_secret_input"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustRequestMemberMessage"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.request_member_message"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/TrustChainAndRecovery"
+            },
+            "op": {
+              "type": "string",
+              "const": "trust.chain_and_recovery"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/WebWindowOpen"
+            },
+            "op": {
+              "type": "string",
+              "const": "web.window_open"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/WebWindowClose"
+            },
+            "op": {
+              "type": "string",
+              "const": "web.window_close"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/WebSurfaceRender"
+            },
+            "op": {
+              "type": "string",
+              "const": "web.surface_render"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/WebSurfaceHover"
+            },
+            "op": {
+              "type": "string",
+              "const": "web.surface_hover"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/WebSurfaceEvent"
+            },
+            "op": {
+              "type": "string",
+              "const": "web.surface_event"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsPastePush"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.paste_push"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsClipboardWrite"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.clipboard_write"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsOpenUrl"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.open_url"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsPickOpenFiles"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.pick_open_files"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsPickSaveFile"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.pick_save_file"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsOpenTerminal"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.open_terminal"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsFullControlToggle"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.full_control_toggle"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsAudioControl"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.audio_control"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsAudioEvent"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.audio_event"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsGatherAndCalendar"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.gather_and_calendar"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsHotkeyEvent"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.hotkey_event"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsKvOp"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.kv_op"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/OsNotifyBadge"
+            },
+            "op": {
+              "type": "string",
+              "const": "os.notify_badge"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtSpawnHarness"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.spawn_harness"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtDoorDeliverWords"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.door_deliver_words"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtDoorEvent"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.door_event"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtFsReadTranscript"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.fs_read_transcript"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtFsApplyIntegration"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.fs_apply_integration"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtLocalMcp"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.local_mcp"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/RtUpdateStatus"
+            },
+            "op": {
+              "type": "string",
+              "const": "rt.update_status"
+            }
+          },
+          "required": [
+            "op",
+            "body"
+          ]
+        }
+      ]
     },
-    "NetSseSubscribe": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workspace_id", "streams"],
-      "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "streams": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "enum": ["inbox", "sessions", "chats", "instances", "live_doors", "canvases"] } }
-      }
+    "GuardMode": {
+      "type": "string",
+      "enum": [
+        "default",
+        "strict_byok"
+      ]
     },
-    "NetSseUnsubscribe": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workspace_id"],
-      "properties": { "workspace_id": { "$ref": "#/$defs/Uuid" } }
+    "HarnessId": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "omp",
+        "pi",
+        "antigravity"
+      ]
     },
-    "NetSseEvent": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workspace_id", "stream", "event_type", "payload"],
-      "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "stream": { "type": "string", "maxLength": 32 },
-        "event_type": { "type": "string", "maxLength": 64 },
-        "payload": { "type": "object" },
-        "words_handle": { "$ref": "#/$defs/Uuid" }
-      }
+    "HotkeyAction": {
+      "type": "string",
+      "enum": [
+        "toggle_dock",
+        "hold_to_talk_down",
+        "hold_to_talk_up"
+      ]
     },
-    "NetBlobFetch": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Guard returns a read-only FD via SCM_RIGHTS (up to 12 MiB images / 16 MiB pages).",
-      "required": ["workspace_id", "blob_id", "purpose"],
-      "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "blob_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "purpose": { "enum": ["image_view", "page_view", "file_preview"] }
-      }
+    "IntegrationEntryId": {
+      "type": "string",
+      "enum": [
+        "mcp_config",
+        "hook_loader",
+        "plugin_pointer",
+        "remove_all"
+      ]
+    },
+    "KvAction": {
+      "type": "string",
+      "enum": [
+        "get",
+        "set",
+        "delete"
+      ]
+    },
+    "LocalMcpDirection": {
+      "type": "string",
+      "enum": [
+        "guard_to_engine_req",
+        "engine_to_guard_res"
+      ]
+    },
+    "LogLevel": {
+      "type": "string",
+      "enum": [
+        "debug",
+        "info",
+        "notice",
+        "error"
+      ]
+    },
+    "MemberMessageDestKind": {
+      "type": "string",
+      "enum": [
+        "session",
+        "new",
+        "workspace"
+      ]
     },
     "NetAuthAction": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["action"],
-      "properties": { "action": { "enum": ["status", "start_oauth", "sign_out", "runtime_setup"] } }
-    },
-    "TrustCardRef": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workspace_id", "card_id"],
       "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "card_id": { "$ref": "#/$defs/Uuid" }
-      }
-    },
-    "TrustRequestCardAnswer": {
-      "type": "object",
+        "action": {
+          "$ref": "#/$defs/AuthActionKind"
+        }
+      },
       "additionalProperties": false,
-      "required": ["workspace_id", "card_id", "button_id", "values"],
+      "required": [
+        "action"
+      ]
+    },
+    "NetBlobFetch": {
+      "type": "object",
       "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "card_id": { "$ref": "#/$defs/Uuid" },
-        "button_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "values": { "type": "object" },
-        "secret_handles": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Uuid" } },
-        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } }
-      }
-    },
-    "TrustRequestOnboardSign": {
-      "type": "object",
+        "blob_id": {
+          "type": "string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/BlobPurpose"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
       "additionalProperties": false,
-      "required": ["workspace_id", "kind"],
+      "required": [
+        "workspace_id",
+        "blob_id",
+        "purpose"
+      ]
+    },
+    "NetCatalogCall": {
+      "type": "object",
       "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "kind": { "enum": ["genesis", "device_added", "self_built_device", "holder_enrolled", "confirm_chain_words"] },
-        "words": { "type": "string", "maxLength": 128 }
-      }
-    },
-    "TrustRequestSealedReveal": {
-      "type": "object",
+        "arguments": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "attachment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "op_id": {
+          "$ref": "#/$defs/CatalogOpId"
+        },
+        "secret_handles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
       "additionalProperties": false,
-      "required": ["workspace_id", "sealed_value_ref"],
+      "required": [
+        "op_id",
+        "arguments"
+      ]
+    },
+    "NetSseEvent": {
+      "type": "object",
       "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "sealed_value_ref": { "type": "string", "minLength": 1, "maxLength": 256 }
-      }
-    },
-    "TrustRequestSecretInput": {
-      "type": "object",
+        "event_type": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "stream": {
+          "type": "string"
+        },
+        "words_handle": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
       "additionalProperties": false,
-      "description": "Replaces all 8 closed SecureField inputs; Guard captures secret and returns opaque secret_handle.",
-      "required": ["workspace_id", "kind", "label"],
+      "required": [
+        "workspace_id",
+        "stream",
+        "event_type",
+        "payload"
+      ]
+    },
+    "NetSseSubscribe": {
+      "type": "object",
       "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "kind": { "enum": ["card_secret", "oauth_client_secret", "slack_token", "model_api_key"] },
-        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "allowed_hosts": { "type": "array", "maxItems": 16, "items": { "type": "string", "maxLength": 128 } },
-        "save_for_functions": { "type": "boolean" }
-      }
-    },
-    "TrustRequestMemberMessage": {
-      "type": "object",
+        "streams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SseStream"
+          }
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
       "additionalProperties": false,
-      "description": "Creates a SignedMemberMessage verified on trust_chain. In strict_byok mode, Guard owns the compose input.",
-      "required": ["workspace_id", "destination_kind"],
+      "required": [
+        "workspace_id",
+        "streams"
+      ]
+    },
+    "NetSseUnsubscribe": {
+      "type": "object",
       "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "destination_kind": { "enum": ["session", "new", "workspace"] },
-        "destination_id": { "$ref": "#/$defs/Uuid" },
-        "draft_text": { "type": "string", "maxLength": 32768 },
-        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } }
-      }
-    },
-    "TrustChainAndRecovery": {
-      "type": "object",
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
       "additionalProperties": false,
-      "required": ["workspace_id", "action"],
-      "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "action": { "enum": ["status", "sync_now", "export_recovery_touch_id", "holder_status"] }
-      }
+      "required": [
+        "workspace_id"
+      ]
     },
-    "WebWindowOpen": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "workspace_id", "target"],
-      "properties": {
-        "kind": { "enum": ["canvas", "page", "app_display", "conjure", "ui_library"] },
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "target": { "type": "string", "minLength": 1, "maxLength": 256 }
-      }
-    },
-    "WebWindowClose": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["window_id"],
-      "properties": { "window_id": { "$ref": "#/$defs/Uuid" } }
-    },
-    "WebSurfaceRender": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "ONE unified picture surface for Mermaid, web charts, card visuals, and inline pages; returns SCM_RIGHTS RO FD.",
-      "required": ["surface_id", "kind", "workspace_id", "ref", "width", "scale", "color_scheme"],
-      "properties": {
-        "surface_id": { "$ref": "#/$defs/Uuid" },
-        "kind": { "enum": ["mermaid", "chart", "visual_block", "page_block", "instance_display"] },
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "ref": { "type": "string", "minLength": 1, "maxLength": 32768 },
-        "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
-        "tile_offset_y": { "type": "integer", "minimum": 0, "maximum": 65536 },
-        "tile_height": { "type": "integer", "minimum": 1, "maximum": 4096 },
-        "scale": { "type": "number", "minimum": 1.0, "maximum": 4.0 },
-        "color_scheme": { "enum": ["light", "dark"] }
-      }
-    },
-    "WebSurfaceHover": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["surface_id", "x", "y"],
-      "properties": {
-        "surface_id": { "$ref": "#/$defs/Uuid" },
-        "x": { "type": "number", "minimum": 0 },
-        "y": { "type": "number", "minimum": 0 }
-      }
-    },
-    "WebSurfaceEvent": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["surface_id", "bridge_op", "payload"],
-      "properties": {
-        "surface_id": { "$ref": "#/$defs/Uuid" },
-        "bridge_op": { "enum": ["measure_height", "hover_hit", "select_explain", "zipper_depth", "form_value", "session_ask"] },
-        "payload": { "type": "object" }
-      }
-    },
-    "OsPastePush": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Guard -> UI ONLY via RegisterEventHotKey(Cmd+V); never carries ConcealedType/AutoGeneratedType secrets.",
-      "required": ["kind"],
-      "properties": {
-        "kind": { "enum": ["text", "png_fd", "attachments"] },
-        "text": { "type": "string", "maxLength": 49152 },
-        "attachment_ids": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/Uuid" } }
-      }
-    },
-    "OsClipboardWrite": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["text"],
-      "properties": { "text": { "type": "string", "maxLength": 49152 } }
-    },
-    "OsOpenUrl": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["url", "source"],
-      "properties": {
-        "url": { "type": "string", "minLength": 1, "maxLength": 4096 },
-        "source": { "enum": ["user_click_rendered", "system_settings", "meadow_browser"] }
-      }
-    },
-    "OsPickOpenFiles": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["allows_multiple", "allow_directories"],
-      "properties": {
-        "allows_multiple": { "type": "boolean" },
-        "allow_directories": { "type": "boolean" },
-        "allowed_utis": { "type": "array", "maxItems": 32, "items": { "type": "string", "maxLength": 128 } },
-        "prompt": { "type": "string", "maxLength": 64 }
-      }
-    },
-    "OsPickSaveFile": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workspace_id", "blob_ref", "suggested_name"],
-      "properties": {
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "blob_ref": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "suggested_name": { "type": "string", "minLength": 1, "maxLength": 255 }
-      }
-    },
-    "OsOpenTerminal": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Requires Touch ID on Guard canonical sheet showing exact shell command.",
-      "required": ["command"],
-      "properties": { "command": { "type": "string", "minLength": 1, "maxLength": 2048 } }
-    },
-    "OsFullControlToggle": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enable"],
-      "properties": { "enable": { "type": "boolean" } }
+    "OnboardSignKind": {
+      "type": "string",
+      "enum": [
+        "genesis",
+        "device_added",
+        "self_built_device",
+        "holder_enrolled",
+        "confirm_chain_words"
+      ]
     },
     "OsAudioControl": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["action"],
       "properties": {
-        "action": { "enum": ["start_dictation", "start_meeting", "stop", "set_mute"] },
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "field": { "type": "string", "maxLength": 128 },
-        "muted": { "type": "boolean" }
-      }
+        "action": {
+          "$ref": "#/$defs/AudioControlAction"
+        },
+        "field": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "muted": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ]
     },
     "OsAudioEvent": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["transcript", "level", "stopped"] },
-        "field": { "type": "string", "maxLength": 128 },
-        "text": { "type": "string", "maxLength": 8192 },
-        "settled": { "type": "boolean" },
-        "level": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
-      }
+        "field": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/AudioEventKind"
+        },
+        "level": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "settled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "OsClipboardWrite": {
+      "type": "object",
+      "properties": {
+        "as_secret": {
+          "type": "boolean",
+          "default": false
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ]
+    },
+    "OsFullControlToggle": {
+      "type": "object",
+      "properties": {
+        "enable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "enable"
+      ]
     },
     "OsGatherAndCalendar": {
       "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GatherCalendarAction"
+        }
+      },
       "additionalProperties": false,
-      "required": ["action"],
-      "properties": { "action": { "enum": ["gather_context", "list_meetings", "window_shots_status", "access_status"] } }
+      "required": [
+        "action"
+      ]
     },
     "OsHotkeyEvent": {
       "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/HotkeyAction"
+        }
+      },
       "additionalProperties": false,
-      "required": ["action"],
-      "properties": { "action": { "enum": ["toggle_dock", "hold_to_talk_down", "hold_to_talk_up"] } }
+      "required": [
+        "action"
+      ]
     },
     "OsKvOp": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["action", "namespace", "key"],
       "properties": {
-        "action": { "enum": ["get", "set", "delete"] },
-        "namespace": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{0,63}$" },
-        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "value_base64": { "type": "string", "maxLength": 49152 }
-      }
+        "action": {
+          "$ref": "#/$defs/KvAction"
+        },
+        "key": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "value_base64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "namespace",
+        "key"
+      ]
     },
     "OsNotifyBadge": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["unread_count"],
-      "properties": { "unread_count": { "type": "integer", "minimum": 0, "maximum": 99999 } }
-    },
-    "RtSpawnHarness": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "Pinned by path + Apple Team ID (macOS) / signed hash (Linux). git forbidden; folder_id issued by Guard; words_handle single-use & destination-bound.",
-      "required": ["harness", "mode", "workspace_id", "folder_id", "words_handle"],
       "properties": {
-        "harness": { "enum": ["claude-code", "codex", "omp", "pi", "antigravity"] },
-        "mode": { "enum": ["new", "continue", "fork"] },
-        "workspace_id": { "$ref": "#/$defs/Uuid" },
-        "session_id": { "$ref": "#/$defs/Uuid" },
-        "folder_id": { "$ref": "#/$defs/Uuid" },
-        "words_handle": { "$ref": "#/$defs/Uuid" }
-      }
+        "unread_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "unread_count"
+      ]
+    },
+    "OsOpenTerminal": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "command"
+      ]
+    },
+    "OsOpenUrl": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/UrlSource"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "source"
+      ]
+    },
+    "OsPastePush": {
+      "type": "object",
+      "properties": {
+        "attachment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/PasteKind"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "OsPickOpenFiles": {
+      "type": "object",
+      "properties": {
+        "allow_directories": {
+          "type": "boolean"
+        },
+        "allowed_utis": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allows_multiple": {
+          "type": "boolean"
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allows_multiple",
+        "allow_directories"
+      ]
+    },
+    "OsPickSaveFile": {
+      "type": "object",
+      "properties": {
+        "blob_ref": {
+          "type": "string"
+        },
+        "suggested_name": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "blob_ref",
+        "suggested_name"
+      ]
+    },
+    "PasteKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "png_fd",
+        "attachments"
+      ]
+    },
+    "Rect": {
+      "type": "object",
+      "properties": {
+        "height": {
+          "type": "number",
+          "format": "double"
+        },
+        "width": {
+          "type": "number",
+          "format": "double"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ]
     },
     "RtDoorDeliverWords": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["session_id", "words_handle", "say_mode"],
       "properties": {
-        "session_id": { "$ref": "#/$defs/Uuid" },
-        "words_handle": { "$ref": "#/$defs/Uuid" },
-        "say_mode": { "enum": ["steer", "follow_up", "force"] },
-        "engine_note": { "type": "string", "maxLength": 1024 }
-      }
+        "engine_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "say_mode": {
+          "$ref": "#/$defs/DoorSayMode"
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "words_handle": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "words_handle",
+        "say_mode"
+      ]
     },
     "RtDoorEvent": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["session_id", "event_type", "payload"],
       "properties": {
-        "session_id": { "$ref": "#/$defs/Uuid" },
-        "event_type": { "enum": ["hello", "state", "moment", "settle", "live", "entries", "closed"] },
-        "payload": { "type": "object" }
-      }
-    },
-    "RtFsReadTranscript": {
-      "type": "object",
+        "event_type": {
+          "$ref": "#/$defs/DoorEventType"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
       "additionalProperties": false,
-      "required": ["harness", "relative_path", "offset_bytes", "max_bytes"],
-      "properties": {
-        "harness": { "enum": ["claude-code", "codex", "omp", "pi", "antigravity"] },
-        "relative_path": { "type": "string", "minLength": 1, "maxLength": 512 },
-        "offset_bytes": { "type": "integer", "minimum": 0 },
-        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 49152 }
-      }
+      "required": [
+        "session_id",
+        "event_type",
+        "payload"
+      ]
     },
     "RtFsApplyIntegration": {
       "type": "object",
-      "additionalProperties": false,
-      "description": "No free text: engine names driver + entry_id; Guard fills public auditable template.",
-      "required": ["driver", "entry_id"],
       "properties": {
-        "driver": { "enum": ["claude-code", "codex", "omp", "pi", "antigravity"] },
-        "entry_id": { "enum": ["mcp_config", "hook_loader", "plugin_pointer", "remove_all"] }
-      }
+        "driver": {
+          "$ref": "#/$defs/HarnessId"
+        },
+        "entry_id": {
+          "$ref": "#/$defs/IntegrationEntryId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "driver",
+        "entry_id"
+      ]
+    },
+    "RtFsReadTranscript": {
+      "type": "object",
+      "properties": {
+        "harness": {
+          "$ref": "#/$defs/HarnessId"
+        },
+        "max_bytes": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "offset_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "relative_path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "relative_path",
+        "offset_bytes",
+        "max_bytes"
+      ]
     },
     "RtLocalMcp": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["call_id", "direction", "tool_name", "payload"],
       "properties": {
-        "call_id": { "$ref": "#/$defs/Uuid" },
-        "direction": { "enum": ["guard_to_engine_req", "engine_to_guard_res"] },
-        "tool_name": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
-        "payload": { "type": "object" }
-      }
+        "call_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "direction": {
+          "$ref": "#/$defs/LocalMcpDirection"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tool_name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "direction",
+        "tool_name",
+        "payload"
+      ]
+    },
+    "RtSpawnHarness": {
+      "type": "object",
+      "properties": {
+        "folder_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "harness": {
+          "$ref": "#/$defs/HarnessId"
+        },
+        "mode": {
+          "$ref": "#/$defs/SpawnMode"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "words_handle": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "mode",
+        "workspace_id",
+        "folder_id",
+        "words_handle"
+      ]
     },
     "RtUpdateStatus": {
       "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/UpdateStatusAction"
+        }
+      },
       "additionalProperties": false,
-      "required": ["action"],
-      "properties": { "action": { "enum": ["status", "check_engine", "check_guard"] } }
+      "required": [
+        "action"
+      ]
+    },
+    "SandboxMode": {
+      "type": "string",
+      "enum": [
+        "macos_seatbelt_gui",
+        "macos_seatbelt_headless",
+        "linux_netns_landlock_seccomp",
+        "linux_landlock_seccomp"
+      ]
+    },
+    "SecretInputKind": {
+      "type": "string",
+      "enum": [
+        "card_secret",
+        "oauth_client_secret",
+        "slack_token",
+        "model_api_key"
+      ]
+    },
+    "ShutdownReason": {
+      "type": "string",
+      "enum": [
+        "user_quit",
+        "update_restart",
+        "guard_exit"
+      ]
+    },
+    "SpawnMode": {
+      "type": "string",
+      "enum": [
+        "new",
+        "continue",
+        "fork"
+      ]
+    },
+    "SseStream": {
+      "type": "string",
+      "enum": [
+        "inbox",
+        "sessions",
+        "chats",
+        "instances",
+        "live_doors",
+        "canvases"
+      ]
+    },
+    "StreamCancelBody": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reason"
+      ]
+    },
+    "StreamChunkBody": {
+      "type": "object",
+      "properties": {
+        "data_base64": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "data_base64"
+      ]
+    },
+    "StreamEndBody": {
+      "type": "object",
+      "properties": {
+        "sha256": {
+          "type": "string"
+        },
+        "total_chunks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "total_chunks",
+        "sha256"
+      ]
+    },
+    "SysFocusYield": {
+      "type": "object",
+      "properties": {
+        "anchor_rect": {
+          "$ref": "#/$defs/Rect"
+        },
+        "dimmed": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "anchor_rect",
+        "dimmed"
+      ]
+    },
+    "SysGuardReady": {
+      "type": "object",
+      "properties": {
+        "guard_tag": {
+          "type": "string"
+        },
+        "guard_version": {
+          "type": "string"
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "locale": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/GuardMode"
+        },
+        "saved_settings": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "theme": {
+          "$ref": "#/$defs/ThemePreference"
+        },
+        "tz": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "guard_version",
+        "guard_tag",
+        "mode",
+        "tz",
+        "locale",
+        "languages",
+        "theme",
+        "saved_settings"
+      ]
+    },
+    "SysLauncherReady": {
+      "type": "object",
+      "properties": {
+        "launcher_probes_passed": {
+          "type": "boolean"
+        },
+        "profile_sha256": {
+          "type": "string"
+        },
+        "sandbox_mode": {
+          "$ref": "#/$defs/SandboxMode"
+        },
+        "target_role": {
+          "$ref": "#/$defs/TargetRole"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target_role",
+        "sandbox_mode",
+        "profile_sha256",
+        "launcher_probes_passed"
+      ]
+    },
+    "SysLog": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/LogLevel"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "category",
+        "message"
+      ]
+    },
+    "SysPing": {
+      "type": "object",
+      "properties": {
+        "nonce": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "nonce"
+      ]
+    },
+    "SysShutdown": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/ShutdownReason"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reason"
+      ]
+    },
+    "SysUiNavigate": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target"
+      ]
+    },
+    "TargetRole": {
+      "type": "string",
+      "enum": [
+        "mac_ui",
+        "rust_engine"
+      ]
+    },
+    "ThemePreference": {
+      "type": "string",
+      "enum": [
+        "system",
+        "light",
+        "dark"
+      ]
+    },
+    "TrustCardRef": {
+      "type": "object",
+      "properties": {
+        "card_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "card_id"
+      ]
+    },
+    "TrustChainAndRecovery": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ChainRecoveryAction"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "action"
+      ]
+    },
+    "TrustRequestCardAnswer": {
+      "type": "object",
+      "properties": {
+        "attachment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "button_id": {
+          "type": "string"
+        },
+        "card_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "secret_handles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "values": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "card_id",
+        "button_id",
+        "values"
+      ]
+    },
+    "TrustRequestMemberMessage": {
+      "type": "object",
+      "properties": {
+        "attachment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "destination_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "destination_kind": {
+          "$ref": "#/$defs/MemberMessageDestKind"
+        },
+        "draft_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "destination_kind"
+      ]
+    },
+    "TrustRequestOnboardSign": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/OnboardSignKind"
+        },
+        "words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "kind"
+      ]
+    },
+    "TrustRequestSealedReveal": {
+      "type": "object",
+      "properties": {
+        "sealed_value_ref": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "sealed_value_ref"
+      ]
+    },
+    "TrustRequestSecretInput": {
+      "type": "object",
+      "properties": {
+        "allowed_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/SecretInputKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "save_for_functions": {
+          "type": "boolean",
+          "default": false
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace_id",
+        "kind",
+        "label"
+      ]
+    },
+    "UpdateStatusAction": {
+      "type": "string",
+      "enum": [
+        "status",
+        "check_engine",
+        "check_guard"
+      ]
+    },
+    "UrlSource": {
+      "type": "string",
+      "enum": [
+        "user_click_rendered",
+        "system_settings",
+        "meadow_browser"
+      ]
+    },
+    "WebBridgeOp": {
+      "type": "string",
+      "enum": [
+        "measure_height",
+        "hover_hit",
+        "select_explain",
+        "zipper_depth",
+        "form_value",
+        "session_ask"
+      ]
+    },
+    "WebSurfaceEvent": {
+      "type": "object",
+      "properties": {
+        "bridge_op": {
+          "$ref": "#/$defs/WebBridgeOp"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "surface_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "surface_id",
+        "bridge_op",
+        "payload"
+      ]
+    },
+    "WebSurfaceHover": {
+      "type": "object",
+      "properties": {
+        "surface_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "x": {
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "surface_id",
+        "x",
+        "y"
+      ]
+    },
+    "WebSurfaceKind": {
+      "type": "string",
+      "enum": [
+        "mermaid",
+        "chart",
+        "visual_block",
+        "page_block",
+        "instance_display"
+      ]
+    },
+    "WebSurfaceRender": {
+      "type": "object",
+      "properties": {
+        "color_scheme": {
+          "$ref": "#/$defs/ColorScheme"
+        },
+        "kind": {
+          "$ref": "#/$defs/WebSurfaceKind"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "scale": {
+          "type": "number",
+          "format": "double"
+        },
+        "surface_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "tile_height": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tile_offset_y": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "surface_id",
+        "kind",
+        "workspace_id",
+        "ref",
+        "width",
+        "scale",
+        "color_scheme"
+      ]
+    },
+    "WebWindowClose": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id"
+      ]
+    },
+    "WebWindowKind": {
+      "type": "string",
+      "enum": [
+        "canvas",
+        "page",
+        "app_display",
+        "conjure",
+        "ui_library"
+      ]
+    },
+    "WebWindowOpen": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/WebWindowKind"
+        },
+        "target": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "workspace_id",
+        "target"
+      ]
     }
   }
 }

@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Darwin
 import Foundation
 import SteeryGuardBridge
 import SteeryGuardHost
@@ -21,6 +22,11 @@ struct HostSelfVerifyReport: Codable {
     var socketAtomic0600And0700DirOK: Bool
     var peerCredUIDCheckOK: Bool
     var localeSnapshotCaptured: Bool
+    var liveAcceptAndMultiplexIpcOK: Bool
+    var pastePushDeliveredOK: Bool
+    var kvDeleteRemovesKeyOK: Bool
+    var rustEgressAllowlistAndCardSigningOK: Bool
+    var terminalRequiresVerifiedChainHeadOK: Bool
     var verdict: String
 }
 
@@ -58,19 +64,28 @@ struct SteeryGuardHostMain {
             return
         }
         let strict = args.contains("--strict-byok")
-        let socketPath: String
-        if let idx = args.firstIndex(of: "--socket"), args.indices.contains(idx + 1) {
-            socketPath = args[idx + 1]
-        } else {
-            socketPath = GuardDaemonHost.defaultSocketPath()
-        }
+        let socketPath = argValue("--socket", in: args) ?? GuardDaemonHost.defaultSocketPath()
+        let webSocketPath = argValue("--web-socket", in: args) ?? GuardDaemonHost.defaultWebHostSocketPath()
+        let upstreamURL = (argValue("--upstream", in: args) ?? ProcessInfo.processInfo.environment["STEERY_SERVER_URL"])
+            .flatMap(URL.init(string:))
+        #if DEBUG
+        let allowUnconfined = args.contains("--allow-unconfined-debug")
+        #else
+        let allowUnconfined = false
+        #endif
+
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
-            let host = GuardDaemonHost(mode: strict ? .strictByok : .default, socketPath: socketPath)
+            let host = GuardDaemonHost(
+                mode: strict ? .strictByok : .default,
+                socketPath: socketPath,
+                webHostSocketPath: webSocketPath,
+                upstreamBaseURL: upstreamURL
+            )
             do {
-                _ = try host.bindSocket()
-                fputs("SteeryGuardHost listening on \(socketPath) (mode=\(host.mode.rawValue))\n", stderr)
+                _ = try host.startServing(allowUnconfinedInDebug: allowUnconfined)
+                fputs("SteeryGuardHost accepting IPC connections on \(socketPath) (mode=\(host.mode.rawValue))\n", stderr)
                 app.run()
             } catch {
                 fputs("SteeryGuardHost failed: \(error)\n", stderr)
@@ -79,9 +94,29 @@ struct SteeryGuardHostMain {
         }
     }
 
+    private static func argValue(_ flag: String, in args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: flag), args.indices.contains(idx + 1) else { return nil }
+        return args[idx + 1]
+    }
+
+    private static func makePrivateTempDir(prefix: String) -> String? {
+        let baseTmp = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var dirTmpl = Array("/\(baseTmp)/\(prefix)-XXXXXX".utf8CString)
+        let ok = dirTmpl.withUnsafeMutableBufferPointer { buf -> Bool in
+            guard let p = buf.baseAddress else { return false }
+            return Darwin.mkdtemp(p) != nil
+        }
+        guard ok else { return nil }
+        return dirTmpl.withUnsafeBufferPointer { ptr in
+            ptr.baseAddress.map { String(cString: $0) }
+        }
+    }
+
     @MainActor
     static func runSelfVerify() {
-        let host = GuardDaemonHost(mode: .strictByok, socketPath: "/tmp/steery-guard-self-verify.sock")
+        let liveSockDir = makePrivateTempDir(prefix: "steery-guard-self-verify") ?? "/tmp/steery-guard-self-verify-\(getpid())"
+        let sockPath = "\(liveSockDir)/guard.sock"
+        let host = GuardDaemonHost(mode: .strictByok, socketPath: sockPath)
 
         // 1. Verify ConcealedType pasteboard refusal vs plain paste push.
         let pb = NSPasteboard.withUniqueName()
@@ -126,7 +161,7 @@ struct SteeryGuardHostMain {
         let vaultOK = res.labelHint == "Given" && consumed == "sk-live-secret-999" && replayNil
 
         // 4. Verify saveQuarantinedFile stamps `com.apple.quarantine` xattr.
-        let tmpSave = URL(fileURLWithPath: "/tmp/steery-guard-q-\(UUID().uuidString).txt")
+        let tmpSave = URL(fileURLWithPath: "\(liveSockDir)/steery-guard-q-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: tmpSave) }
         var quarantineOK = false
         if let saved = host.features.saveQuarantinedFile(suggestedName: "out.txt", bytes: Data("hi".utf8), destinationOverride: tmpSave) {
@@ -232,34 +267,157 @@ struct SteeryGuardHostMain {
         let loc = GuardHostLocaleSnapshot.captureCurrent()
         let locOK = !loc.tz.isEmpty && !loc.appleLocale.isEmpty && !loc.appleLanguages.isEmpty
 
-        let allOK = concealedBlocked && plainAllowed && deeplinkExtracted && slackAndPrefsOK
-            && shortGH && closedBoxPrompted && vaultOK && quarantineOK && audioOK
-            && updOK && sanitizedOK && scmOK && socketHardeningOK && peerCredOK && locOK
+        // 10. Verify live socket accept() + GuardIpcClient multiplexed requests + os.paste_push delivery.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            var liveAcceptOK = false
+            var pastePushOK = false
+            var kvDeleteOK = false
+            var rustEgressOK = false
+            var terminalChainOK = false
+            defer {
+                host.stop()
+                try? FileManager.default.removeItem(atPath: liveSockDir)
+            }
+            do {
+                _ = try host.startServing(allowUnconfinedInDebug: true)
+                let clientFD = try GuardIpcTransport.connectUnixSocket(path: sockPath)
+                let client = GuardIpcClient(fd: clientFD, ownsFD: true)
 
-        let report = HostSelfVerifyReport(
-            concealedPasteBlocked: concealedBlocked,
-            plainPasteAllowed: plainAllowed,
-            deeplinkPasteExtracted: deeplinkExtracted,
-            slackAndPrefsAllowed: slackAndPrefsOK,
-            shortenedGitHubAllowed: shortGH,
-            closedBoxURLRequiresConsent: closedBoxPrompted,
-            secretVaultOpaqueHandleOK: vaultOK,
-            quarantineXattrStamped: quarantineOK,
-            meetingAudioSurvivesMuteAndLevel: audioOK,
-            manualUpdateModelLinksOK: updOK,
-            sanitizedLocalizedReasonOK: sanitizedOK,
-            scmRightsReadOnlyFDOK: scmOK,
-            socketAtomic0600And0700DirOK: socketHardeningOK,
-            peerCredUIDCheckOK: peerCredOK,
-            localeSnapshotCaptured: locOK,
-            verdict: allOK ? "VERIFIED" : "FAILED"
-        )
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(report), let str = String(data: data, encoding: .utf8) {
-            print(str)
+                let pasteBox = PasteCaptureBox()
+                client.setEventHandler { env, attachedFD in
+                    if let attachedFD { Darwin.close(attachedFD) }
+                    if env.op == GuardIpcOp.osPastePush.rawValue,
+                       let text = env.body["text"]?.stringValue {
+                        pasteBox.set(text)
+                    }
+                }
+
+                // Fire-and-drain writes interleaved with awaited requests must NEVER desynchronize replies.
+                client.sendAndDrain(op: .sysLog, body: ["category": .string("verify"), "level": .string("info"), "message": .string("probe")])
+                client.sendAndDrain(op: .sysFocusYield, body: ["dimmed": .bool(true)])
+
+                let pingReply = try await client.request(op: .sysPing, body: ["nonce": .integer(4242)])
+                let kvSet = try await client.request(op: .osKvOp, body: [
+                    "action": .string("set"),
+                    "namespace": .string("verify"),
+                    "key": .string("k1"),
+                    "value_base64": .string("aGVsbG8="),
+                ])
+                let kvGet = try await client.request(op: .osKvOp, body: [
+                    "action": .string("get"),
+                    "namespace": .string("verify"),
+                    "key": .string("k1"),
+                ])
+                let kvDel = try await client.request(op: .osKvOp, body: [
+                    "action": .string("delete"),
+                    "namespace": .string("verify"),
+                    "key": .string("k1"),
+                ])
+                let kvAfterDel = try await client.request(op: .osKvOp, body: [
+                    "action": .string("get"),
+                    "namespace": .string("verify"),
+                    "key": .string("k1"),
+                ])
+                liveAcceptOK = pingReply.envelope.body["nonce"]?.intValue == 4242
+                    && kvSet.envelope.body["ok"]?.boolValue == true
+                    && kvGet.envelope.body["value_base64"]?.stringValue == "aGVsbG8="
+                kvDeleteOK = kvDel.envelope.body["deleted"]?.boolValue == true
+                    && kvAfterDel.envelope.body["found"]?.boolValue == false
+                    && kvAfterDel.envelope.body["value_base64"] == nil
+
+                // Verify Rust egress gate enforces CatalogOpId allowlist, rejects `secrets.put` and path
+                // traversal, and refuses unsigned `cards.answer` fail-closed.
+                let badOpDenied: Bool
+                do {
+                    _ = try await client.request(op: .netCatalogCall, body: [
+                        "op_id": .string("secrets.put"),
+                        "arguments": .object(["name": .string("X")]),
+                    ])
+                    badOpDenied = false
+                } catch GuardTransportError.remoteError(let err) {
+                    badOpDenied = err.code == .policyDenied || err.code == .schemaViolation
+                }
+                let traversalDenied: Bool
+                do {
+                    _ = try await client.request(op: .netCatalogCall, body: [
+                        "op_id": .string("../admin.reset"),
+                        "arguments": .object([:]),
+                    ])
+                    traversalDenied = false
+                } catch GuardTransportError.remoteError(let err) {
+                    traversalDenied = err.code == .policyDenied || err.code == .schemaViolation
+                }
+                let unsignedCardDenied: Bool
+                do {
+                    _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                        "workspace_id": .string(UUID().uuidString.lowercased()),
+                        "card_id": .string(UUID().uuidString.lowercased()),
+                        "button_id": .string("approve"),
+                        "values": .object(["ok": .bool(true)]),
+                    ])
+                    unsignedCardDenied = false
+                } catch GuardTransportError.remoteError(let err) {
+                    unsignedCardDenied = err.code == .policyDenied
+                }
+                rustEgressOK = badOpDenied && traversalDenied && unsignedCardDenied
+
+                // Verify os.open_terminal fails closed without a verified workspace trust_chain head.
+                do {
+                    _ = try await client.request(op: .osOpenTerminal, body: ["command": .string("echo hi")])
+                    terminalChainOK = false
+                } catch GuardTransportError.remoteError(let err) {
+                    terminalChainOK = err.code == .policyDenied
+                }
+
+                host.pushPasteToPeers(GuardPastePushPayload(textUTF8: "pushed-paste-42"))
+                for _ in 0..<20 {
+                    if pasteBox.get() == "pushed-paste-42" { break }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                pastePushOK = pasteBox.get() == "pushed-paste-42"
+                client.close()
+            } catch {
+                liveAcceptOK = false
+            }
+
+            let allOK = concealedBlocked && plainAllowed && deeplinkExtracted && slackAndPrefsOK
+                && shortGH && closedBoxPrompted && vaultOK && quarantineOK && audioOK
+                && updOK && sanitizedOK && scmOK && socketHardeningOK && peerCredOK
+                && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK && terminalChainOK
+
+            let report = HostSelfVerifyReport(
+                concealedPasteBlocked: concealedBlocked,
+                plainPasteAllowed: plainAllowed,
+                deeplinkPasteExtracted: deeplinkExtracted,
+                slackAndPrefsAllowed: slackAndPrefsOK,
+                shortenedGitHubAllowed: shortGH,
+                closedBoxURLRequiresConsent: closedBoxPrompted,
+                secretVaultOpaqueHandleOK: vaultOK,
+                quarantineXattrStamped: quarantineOK,
+                meetingAudioSurvivesMuteAndLevel: audioOK,
+                manualUpdateModelLinksOK: updOK,
+                sanitizedLocalizedReasonOK: sanitizedOK,
+                scmRightsReadOnlyFDOK: scmOK,
+                socketAtomic0600And0700DirOK: socketHardeningOK,
+                peerCredUIDCheckOK: peerCredOK,
+                localeSnapshotCaptured: locOK,
+                liveAcceptAndMultiplexIpcOK: liveAcceptOK,
+                pastePushDeliveredOK: pastePushOK,
+                kvDeleteRemovesKeyOK: kvDeleteOK,
+                rustEgressAllowlistAndCardSigningOK: rustEgressOK,
+                terminalRequiresVerifiedChainHeadOK: terminalChainOK,
+                verdict: allOK ? "VERIFIED" : "FAILED"
+            )
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(report), let str = String(data: data, encoding: .utf8) {
+                print(str)
+            }
+            exit(allOK ? 0 : 1)
         }
-        exit(allOK ? 0 : 1)
+        app.run()
     }
 
     static func runLockedUIProbe(args: [String]) {
@@ -291,18 +449,9 @@ struct SteeryGuardHostMain {
 
     @MainActor
     static func runLauncherVerify(launcherBin: String, profilePath: String) {
-        let baseTmp = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var dirTmpl = Array("/\(baseTmp)/steery-pg4-launcher-XXXXXX".utf8CString)
-        let dirOK = dirTmpl.withUnsafeMutableBufferPointer { buf -> Bool in
-            guard let p = buf.baseAddress else { return false }
-            return Darwin.mkdtemp(p) != nil
-        }
-        guard dirOK else {
+        guard let sockDir = makePrivateTempDir(prefix: "steery-pg4-launcher") else {
             fputs("launcher verify failed: mkdtemp error \(errno)\n", stderr)
             exit(1)
-        }
-        let sockDir = dirTmpl.withUnsafeBufferPointer { ptr in
-            ptr.baseAddress.map { String(cString: $0) } ?? ""
         }
         let sockPath = "\(sockDir)/guard.sock"
         let host = GuardDaemonHost(mode: .strictByok, socketPath: sockPath)
@@ -372,6 +521,19 @@ struct SteeryGuardHostMain {
             fputs("launcher verify failed: \(error)\n", stderr)
             exit(1)
         }
+    }
+}
+
+private final class PasteCaptureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text: String?
+
+    func set(_ value: String) {
+        lock.withLock { text = value }
+    }
+
+    func get() -> String? {
+        lock.withLock { text }
     }
 }
 #endif

@@ -31,6 +31,44 @@ char *steery_guard_strip_terminal_escapes(const char *input);
 
 char *steery_guard_verify_peer_confinement_json(uint32_t pid);
 
+typedef struct GuardEgressHandle GuardEgressHandle;
+
+GuardEgressHandle *steery_guard_egress_new(bool strict_byok);
+
+void steery_guard_egress_free(GuardEgressHandle *handle);
+
+char *steery_guard_egress_set_upstream(
+    GuardEgressHandle *handle,
+    const char *base_url,
+    const char *bearer_token
+);
+
+char *steery_guard_egress_set_root_key(
+    GuardEgressHandle *handle,
+    const char *root_key_b64,
+    uint64_t epoch
+);
+
+char *steery_guard_egress_execute_catalog_json(
+    GuardEgressHandle *handle,
+    const char *role,
+    uint64_t req_id,
+    const char *request_json,
+    const char *resolved_secrets_json
+);
+
+char *steery_guard_egress_execute_card_answer_json(
+    GuardEgressHandle *handle,
+    uint64_t req_id,
+    const char *request_json,
+    const char *resolved_secrets_json
+);
+
+char *steery_guard_egress_scrub_response_json(
+    GuardEgressHandle *handle,
+    const char *response_json
+);
+
 void steery_guard_string_free(char *ptr);
 
 #ifdef __cplusplus

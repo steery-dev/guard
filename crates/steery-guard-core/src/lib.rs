@@ -7,6 +7,7 @@
 pub mod chain;
 pub mod confinement;
 pub mod crypto;
+pub mod egress;
 pub mod ffi;
 pub mod secrets;
 pub mod update;

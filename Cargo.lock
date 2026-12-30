@@ -1114,6 +1114,7 @@ dependencies = [
  "steery-guard-ipc",
  "steery-guard-sandbox",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1132,6 +1133,7 @@ dependencies = [
  "sha2 0.10.9",
  "steery-guard-ipc",
  "thiserror",
+ "url",
  "uuid",
  "zeroize",
 ]

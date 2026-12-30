@@ -406,10 +406,26 @@ pub struct IpcEnvelope {
 #[serde(untagged)]
 pub enum EnvelopePayload {
     Message(GuardMessage),
-    Error { op: String, body: ErrorBody },
-    Chunk { op: String, body: StreamChunkBody },
-    End { op: String, body: StreamEndBody },
-    Cancel { op: String, body: StreamCancelBody },
+    Error {
+        op: String,
+        body: ErrorBody,
+    },
+    Chunk {
+        op: String,
+        body: StreamChunkBody,
+    },
+    End {
+        op: String,
+        body: StreamEndBody,
+    },
+    Cancel {
+        op: String,
+        body: StreamCancelBody,
+    },
+    Response {
+        op: String,
+        body: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 /// Encode an `IpcEnvelope` into a `[u32 BE length][UTF-8 JSON]` wire frame enforcing the 64 KiB cap.
@@ -470,6 +486,22 @@ pub fn decode_frame(bytes: &[u8]) -> Result<IpcEnvelope, CodecError> {
         && !(MIN_DEADLINE_MS..=MAX_DEADLINE_MS).contains(&d)
     {
         return Err(CodecError::InvalidDeadline(d));
+    }
+    let kind_ok = match &env.payload {
+        EnvelopePayload::Message(_) => {
+            matches!(env.kind, FrameKind::Req | FrameKind::Res | FrameKind::Evt)
+        }
+        EnvelopePayload::Error { .. } => env.kind == FrameKind::Err,
+        EnvelopePayload::Chunk { .. } => env.kind == FrameKind::Chunk,
+        EnvelopePayload::End { .. } => env.kind == FrameKind::End,
+        EnvelopePayload::Cancel { .. } => env.kind == FrameKind::Cancel,
+        EnvelopePayload::Response { .. } => env.kind == FrameKind::Res,
+    };
+    if !kind_ok {
+        return Err(CodecError::Json(serde::de::Error::custom(format!(
+            "payload variant does not match frame kind `{:?}`",
+            env.kind
+        ))));
     }
     Ok(env)
 }
@@ -840,6 +872,8 @@ pub struct OsPastePush {
 #[serde(deny_unknown_fields)]
 pub struct OsClipboardWrite {
     pub text: String,
+    #[serde(default)]
+    pub as_secret: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

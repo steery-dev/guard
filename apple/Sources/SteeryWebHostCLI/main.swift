@@ -19,7 +19,280 @@ struct WebHostSelfVerifyReport: Codable {
     var blockedNavigationCount: Int
     var standaloneWindowHasDelegates: Bool
     var closedBridgeRejectsUnknown: Bool
+    var liveSocketIpcDispatchOK: Bool
     var verdict: String
+}
+
+/// Live `AF_UNIX` IPC server inside keyless `SteeryWebHost.app` dispatching `web.surface_render`
+/// (returning Retina PNG tiles via `SCM_RIGHTS` RO FDs), `web.surface_hover`, `web.window_open`,
+/// `web.window_close`, `sys.ping`, and `sys.shutdown`.
+@MainActor
+final class WebHostIpcServer {
+    let socketPath: String
+    private let surface: UnifiedPictureTileSurface
+    private var listenFD: Int32 = -1
+    private var running = false
+
+    init(socketPath: String, surface: UnifiedPictureTileSurface) {
+        self.socketPath = socketPath
+        self.surface = surface
+    }
+
+    func start() throws {
+        let fd = try GuardIpcTransport.bindUnixSocket(path: socketPath, backlog: 16)
+        self.listenFD = fd
+        self.running = true
+
+        let acceptThread = Thread { [weak self] in
+            self?.runAcceptLoop(listenFD: fd)
+        }
+        acceptThread.name = "dev.steery.webhost.accept"
+        acceptThread.qualityOfService = .userInitiated
+        acceptThread.start()
+    }
+
+    func stop() {
+        running = false
+        if listenFD >= 0 {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+            listenFD = -1
+        }
+        Darwin.unlink(socketPath)
+    }
+
+    private nonisolated func runAcceptLoop(listenFD: Int32) {
+        while true {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            _ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+            let peerThread = Thread { [weak self] in
+                self?.serveClient(fd: clientFD)
+            }
+            peerThread.name = "dev.steery.webhost.peer.\(clientFD)"
+            peerThread.qualityOfService = .userInitiated
+            peerThread.start()
+        }
+    }
+
+    private nonisolated func serveClient(fd: Int32) {
+        defer { Darwin.close(fd) }
+        guard let peerUID = try? GuardIpcTransport.peerEffectiveUID(of: fd),
+              (try? GuardIpcTransport.validatePeerUID(peerUID)) != nil else {
+            return
+        }
+        let writeLock = NSLock()
+        while true {
+            let req: GuardWireEnvelope
+            let attachedFD: Int32?
+            do {
+                (req, attachedFD) = try GuardIpcTransport.recvEnvelope(fd: fd)
+            } catch {
+                return
+            }
+            if let attachedFD { Darwin.close(attachedFD) }
+            if req.kind != .req { continue }
+
+            let sem = DispatchSemaphore(value: 0)
+            let box = WebDispatchResultBox()
+            Task { @MainActor [weak self] in
+                defer { sem.signal() }
+                guard let self else { return }
+                let (reply, outFD, stopServer) = await self.dispatch(req)
+                box.set(reply: reply, outFD: outFD, stop: stopServer)
+            }
+            sem.wait()
+
+            let (responseTuple, shouldExit) = box.take()
+            if let (reply, outFD) = responseTuple {
+                _ = writeLock.withLock {
+                    try? GuardIpcTransport.sendEnvelope(fd: fd, envelope: reply, attachFD: outFD)
+                }
+                if let outFD { Darwin.close(outFD) }
+            }
+            if shouldExit { return }
+        }
+    }
+
+    private func dispatch(_ req: GuardWireEnvelope) async -> (GuardWireEnvelope, Int32?, Bool) {
+        guard let op = GuardIpcOp(rawValue: req.op) else {
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .policyDenied,
+                    message: "disallowed op on SteeryWebHost"
+                ),
+                nil,
+                false
+            )
+        }
+
+        switch op {
+        case .sysPing:
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .sysPing, body: req.body),
+                nil,
+                false
+            )
+
+        case .sysShutdown:
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .sysShutdown, body: ["ok": .bool(true)]),
+                nil,
+                true
+            )
+
+        case .webSurfaceRender:
+            let surfaceID = req.body["surface_id"]?.stringValue ?? UUID().uuidString.lowercased()
+            let html = req.body["html"]?.stringValue ?? "<!doctype html><html><body></body></html>"
+            let width = max(1, Int(req.body["width"]?.intValue ?? 320))
+            let height = max(1, Int(req.body["height"]?.intValue ?? 200))
+            let scale = req.body["scale"]?.doubleValue ?? 2.0
+            do {
+                let tile = try await surface.renderTileToReadOnlyFD(
+                    surfaceID: surfaceID,
+                    html: html,
+                    widthPx: width,
+                    heightPx: height,
+                    scale: scale
+                )
+                let reply = GuardWireEnvelope(
+                    id: req.id,
+                    kind: .res,
+                    op: .webSurfaceRender,
+                    body: [
+                        "surface_id": .string(tile.metadata.surfaceID),
+                        "width_px": .integer(Int64(tile.metadata.widthPx)),
+                        "height_px": .integer(Int64(tile.metadata.heightPx)),
+                        "byte_size": .integer(Int64(tile.metadata.byteSize)),
+                        "sha256": .string(tile.metadata.sha256Hex),
+                        "mime": .string(tile.metadata.mime),
+                    ]
+                )
+                return (reply, tile.readOnlyFD, false)
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .upstream,
+                        message: "render failed: \(error.localizedDescription)"
+                    ),
+                    nil,
+                    false
+                )
+            }
+
+        case .webSurfaceHover:
+            let surfaceID = req.body["surface_id"]?.stringValue ?? ""
+            let x = req.body["x"]?.doubleValue ?? 0
+            let y = req.body["y"]?.doubleValue ?? 0
+            let hover = await surface.queryHover(surfaceID: surfaceID, x: x, y: y)
+            var body: [String: GuardJSONValue] = ["hit": .bool(hover.hit)]
+            if let label = hover.label { body["label"] = .string(label) }
+            if let detail = hover.detail { body["detail"] = .string(detail) }
+            if let itemID = hover.itemID { body["item_id"] = .string(itemID) }
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .webSurfaceHover, body: body),
+                nil,
+                false
+            )
+
+        case .webWindowOpen:
+            let windowID = req.body["window_id"]?.stringValue
+                ?? req.body["target"]?.stringValue
+                ?? UUID().uuidString.lowercased()
+            let title = req.body["title"]?.stringValue ?? "Steery"
+            let html = req.body["html"]?.stringValue ?? "<!doctype html><html><body></body></html>"
+            do {
+                try surface.openStandaloneWindow(windowID: windowID, title: title, html: html)
+                return (
+                    GuardWireEnvelope(
+                        id: req.id,
+                        kind: .res,
+                        op: .webWindowOpen,
+                        body: ["window_id": .string(windowID), "opened": .bool(true)]
+                    ),
+                    nil,
+                    false
+                )
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .schemaViolation,
+                        message: "invalid window_id or airlock error: \(error.localizedDescription)"
+                    ),
+                    nil,
+                    false
+                )
+            }
+
+        case .webWindowClose:
+            let windowID = req.body["window_id"]?.stringValue ?? ""
+            surface.closeStandaloneWindow(windowID: windowID)
+            return (
+                GuardWireEnvelope(
+                    id: req.id,
+                    kind: .res,
+                    op: .webWindowClose,
+                    body: ["window_id": .string(windowID), "closed": .bool(true)]
+                ),
+                nil,
+                false
+            )
+
+        default:
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .policyDenied,
+                    message: "op `\(req.op)` is not permitted on keyless SteeryWebHost"
+                ),
+                nil,
+                false
+            )
+        }
+    }
+}
+
+@MainActor
+final class WebHostDaemonDelegate: NSObject, NSApplicationDelegate {
+    private let socketPath: String
+    private var airlock: LockdownWebAirlock?
+    private var server: WebHostIpcServer?
+
+    init(socketPath: String) {
+        self.socketPath = socketPath
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { @MainActor in
+            do {
+                let airlock = try await LockdownWebAirlock.createFailClosed()
+                let surface = UnifiedPictureTileSurface(airlock: airlock)
+                let server = WebHostIpcServer(socketPath: socketPath, surface: surface)
+                try server.start()
+                self.airlock = airlock
+                self.server = server
+                fputs("SteeryWebHost accepting IPC connections on \(socketPath)\n", stderr)
+            } catch {
+                fputs("SteeryWebHost startup failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        server?.stop()
+        airlock?.blackhole.stop()
+    }
 }
 
 @MainActor
@@ -160,11 +433,58 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
                 messageSurfaceID: "verify-chart-1"
             )
 
+            // Also verify live socket accept() + web.surface_render (SCM_RIGHTS RO FD) + web.surface_hover IPC dispatch.
+            let baseTmp = NSTemporaryDirectory().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            var dirTmpl = Array("/\(baseTmp)/steery-webhost-verify-XXXXXX".utf8CString)
+            let dirOK = dirTmpl.withUnsafeMutableBufferPointer { buf -> Bool in
+                guard let p = buf.baseAddress else { return false }
+                return Darwin.mkdtemp(p) != nil
+            }
+            let verifySockDir = dirOK
+                ? (dirTmpl.withUnsafeBufferPointer { ptr in ptr.baseAddress.map { String(cString: $0) } ?? "" })
+                : ""
+            let verifySock = "\(verifySockDir)/webhost.sock"
+            var ipcDispatchOK = false
+            if !verifySockDir.isEmpty {
+                let server = WebHostIpcServer(socketPath: verifySock, surface: surface)
+                defer {
+                    server.stop()
+                    try? FileManager.default.removeItem(atPath: verifySockDir)
+                }
+                do {
+                    try server.start()
+                    let clientFD = try GuardIpcTransport.connectUnixSocket(path: verifySock)
+                    let client = GuardIpcClient(fd: clientFD, ownsFD: true)
+                    defer { client.close() }
+
+                    let renderReply = try await client.request(op: .webSurfaceRender, body: [
+                        "surface_id": .string("ipc-chart-1"),
+                        "html": .string(html),
+                        "width": .integer(320),
+                        "height": .integer(140),
+                        "scale": .number(2.0),
+                    ])
+                    let hoverReply = try await client.request(op: .webSurfaceHover, body: [
+                        "surface_id": .string("ipc-chart-1"),
+                        "x": .number(60),
+                        "y": .number(50),
+                    ])
+                    if let rfd = renderReply.attachedFD {
+                        let ipcBytes = try GuardIpcTransport.readAllAndClose(fd: rfd)
+                        ipcDispatchOK = ipcBytes.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+                            && hoverReply.envelope.body["label"]?.stringValue == "Revenue Q4"
+                    }
+                } catch {
+                    ipcDispatchOK = false
+                }
+            }
+
             let hits = airlock.blackhole.hitCount
             let rtcOK = rtcType == "undefined"
             let allOK = rtcOK && hits == 0 && pngMagic && writeDenied && hover.label == "Revenue Q4"
                 && hoverNonFiniteRejected && invalidSurfaceIDsRejected
-                && nonAirlockSchemesBlocked && standaloneWindowHasDelegates && badRejected && originEnforced
+                && nonAirlockSchemesBlocked && standaloneWindowHasDelegates
+                && badRejected && originEnforced && ipcDispatchOK
 
             let report = WebHostSelfVerifyReport(
                 contentRulesCompiled: true,
@@ -180,6 +500,7 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
                 blockedNavigationCount: blockedNavCount,
                 standaloneWindowHasDelegates: standaloneWindowHasDelegates,
                 closedBridgeRejectsUnknown: badRejected,
+                liveSocketIpcDispatchOK: ipcDispatchOK,
                 verdict: allOK ? "VERIFIED" : "FAILED"
             )
             let enc = JSONEncoder()
@@ -199,13 +520,46 @@ final class WebHostSelfVerifyDelegate: NSObject, NSApplicationDelegate {
 @main
 struct SteeryWebHostMain {
     static func main() {
+        let args = CommandLine.arguments
+        let selfVerify = args.contains("--self-verify")
+        let socketPath: String
+        if let idx = args.firstIndex(of: "--socket"), args.indices.contains(idx + 1) {
+            socketPath = args[idx + 1]
+        } else {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            socketPath = "\(home)/.config/steery/run/webhost.sock"
+        }
+
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
-            let delegate = WebHostSelfVerifyDelegate()
-            app.delegate = delegate
-            app.run()
+            if selfVerify {
+                let delegate = WebHostSelfVerifyDelegate()
+                app.delegate = delegate
+                app.run()
+            } else {
+                let delegate = WebHostDaemonDelegate(socketPath: socketPath)
+                app.delegate = delegate
+                app.run()
+            }
         }
+    }
+}
+
+private final class WebDispatchResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var response: (GuardWireEnvelope, Int32?)?
+    private var stop = false
+
+    func set(reply: GuardWireEnvelope, outFD: Int32?, stop: Bool) {
+        lock.withLock {
+            self.response = (reply, outFD)
+            self.stop = stop
+        }
+    }
+
+    func take() -> ((GuardWireEnvelope, Int32?)?, Bool) {
+        lock.withLock { (response, stop) }
     }
 }
 #endif

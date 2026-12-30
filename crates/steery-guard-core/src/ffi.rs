@@ -1,23 +1,30 @@
 //! C-ABI / Swift FFI surface for `steery-guard-core` (matching `crates/steery-mls/src/ffi.rs`
 //! so macOS, Linux, and iOS share ONE single Rust cryptographic and trust engine).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::VerifyingKey;
 use serde::Deserialize;
 use serde_json::json;
+use steery_guard_ipc::policy::{sanitize_biometric_reason, strip_terminal_escapes};
+use steery_guard_ipc::{ErrorCode, GuardMode, NetCatalogCall, TargetRole};
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::chain::{ChainEntry, VerifiedChain};
 use crate::confinement::verify_peer_confinement;
+use crate::crypto::RootKey;
+use crate::egress::{GuardEgressGate, err_env};
 use crate::update::{
     GuardUpdatePolicy, SignedGuardManifest, TrustedRootKeySet, current_target_triple,
     verify_guard_update,
 };
-use steery_guard_ipc::policy::{sanitize_biometric_reason, strip_terminal_escapes};
 
 /// Verifies a workspace `trust_chain` (including workspace ID binding, owner/quorum authz,
 /// `self_built_device` enrollment, and rollback pin).
@@ -159,6 +166,359 @@ pub extern "C" fn steery_guard_verify_peer_confinement_json(pid: u32) -> *mut c_
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
     };
     into_c_string(out.to_string())
+}
+
+/// Opaque thread-safe handle to a Rust `GuardEgressGate` shared by Swift `GuardDaemonHost`.
+pub struct GuardEgressHandle(Mutex<GuardEgressGate>);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Allocates a new Rust `GuardEgressGate` (strict_byok or default mode).
+#[unsafe(no_mangle)]
+pub extern "C" fn steery_guard_egress_new(strict_byok: bool) -> *mut GuardEgressHandle {
+    let mode = if strict_byok {
+        GuardMode::StrictByok
+    } else {
+        GuardMode::Default
+    };
+    Box::into_raw(Box::new(GuardEgressHandle(Mutex::new(
+        GuardEgressGate::new(mode),
+    ))))
+}
+
+/// Frees a `GuardEgressHandle` returned by `steery_guard_egress_new`.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `steery_guard_egress_new` and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_free(handle: *mut GuardEgressHandle) {
+    if !handle.is_null() {
+        unsafe {
+            drop(Box::from_raw(handle));
+        }
+    }
+}
+
+/// Updates the upstream server URL and optional bearer token on a `GuardEgressHandle`.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; non-null strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_set_upstream(
+    handle: *mut GuardEgressHandle,
+    base_url: *const c_char,
+    bearer_token: *const c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<serde_json::Value, String> {
+        let h = unsafe { handle.as_ref() }.ok_or_else(|| "egress handle is null".to_string())?;
+        let url = cstr_opt(base_url)?;
+        let tok = cstr_opt(bearer_token)?;
+        let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+        gate.set_upstream(url, tok);
+        Ok(json!({ "ok": true }))
+    })();
+    into_c_string(match res {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    })
+}
+
+/// Sets the active 32-byte workspace/member root key (base64url unpadded) and epoch on a `GuardEgressHandle`.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; `root_key_b64` must be NUL-terminated UTF-8 or null (clears key).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_set_root_key(
+    handle: *mut GuardEgressHandle,
+    root_key_b64: *const c_char,
+    epoch: u64,
+) -> *mut c_char {
+    let res = (|| -> Result<serde_json::Value, String> {
+        let h = unsafe { handle.as_ref() }.ok_or_else(|| "egress handle is null".to_string())?;
+        let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+        match cstr_opt(root_key_b64)? {
+            None => {
+                gate.active_root_key = None;
+                Ok(json!({ "ok": true, "cleared": true }))
+            }
+            Some(b64) => {
+                let raw = Zeroizing::new(
+                    URL_SAFE_NO_PAD
+                        .decode(b64.trim())
+                        .map_err(|_| "invalid base64url root key".to_string())?,
+                );
+                if raw.len() != 32 {
+                    return Err("root key must be 32 bytes".to_string());
+                }
+                let mut key_bytes = [0u8; 32];
+                key_bytes.copy_from_slice(&raw);
+                gate.set_root_key(RootKey::from_bytes(key_bytes), epoch);
+                Ok(json!({ "ok": true, "epoch": epoch }))
+            }
+        }
+    })();
+    into_c_string(match res {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    })
+}
+
+fn parse_resolved_secrets_map(
+    ptr: *const c_char,
+) -> Result<Option<HashMap<String, Zeroizing<String>>>, String> {
+    let Some(raw) = cstr_opt(ptr)? else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: HashMap<String, String> =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid resolved_secrets_json: {e}"))?;
+    let mut out = HashMap::with_capacity(parsed.len());
+    for (k, v) in parsed {
+        out.insert(k.to_ascii_lowercase(), Zeroizing::new(v));
+    }
+    Ok(Some(out))
+}
+
+/// Executes a `net.catalog_call` strictly through the shared Rust policy, CatalogOpId allowlist,
+/// plain-field validation, AES-256-GCM ZK sealing, hardened HTTP/HTTPS transport, and response
+/// secret scrubbing boundary. Returns a serialized `IpcEnvelope` JSON string.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; non-null strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_execute_catalog_json(
+    handle: *mut GuardEgressHandle,
+    role: *const c_char,
+    req_id: u64,
+    request_json: *const c_char,
+    resolved_secrets_json: *const c_char,
+) -> *mut c_char {
+    let env = (|| -> steery_guard_ipc::IpcEnvelope {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return err_env(
+                req_id,
+                "net.catalog_call",
+                ErrorCode::Upstream,
+                "egress handle is null",
+            );
+        };
+        let target_role = match cstr_req(role, "role").as_deref() {
+            Ok("mac_ui") => TargetRole::MacUi,
+            Ok("rust_engine") => TargetRole::RustEngine,
+            _ => {
+                return err_env(
+                    req_id,
+                    "net.catalog_call",
+                    ErrorCode::PolicyDenied,
+                    "unknown target role",
+                );
+            }
+        };
+        let req_raw = match cstr_req(request_json, "request_json") {
+            Ok(s) => s,
+            Err(e) => return err_env(req_id, "net.catalog_call", ErrorCode::SchemaViolation, &e),
+        };
+        let call: NetCatalogCall = match serde_json::from_str(&req_raw) {
+            Ok(c) => c,
+            Err(e) => {
+                let code = if e.to_string().contains("unknown variant") {
+                    ErrorCode::PolicyDenied
+                } else {
+                    ErrorCode::SchemaViolation
+                };
+                return err_env(
+                    req_id,
+                    "net.catalog_call",
+                    code,
+                    &format!("invalid or disallowed net.catalog_call request: {e}"),
+                );
+            }
+        };
+        let mut extra = match parse_resolved_secrets_map(resolved_secrets_json) {
+            Ok(m) => m,
+            Err(e) => return err_env(req_id, "net.catalog_call", ErrorCode::SchemaViolation, &e),
+        };
+        let (prepared, base_url, bearer) = {
+            let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+            let root_opt = gate
+                .active_root_key
+                .as_ref()
+                .map(|(k, ep)| (k.clone(), *ep));
+            let prepared = match gate.prepare_catalog_egress(
+                target_role,
+                req_id,
+                call,
+                root_opt.as_ref().map(|(k, ep)| (k, *ep)),
+                extra.as_mut(),
+                now_unix_secs(),
+            ) {
+                Ok(p) => p,
+                Err(env) => return env,
+            };
+            (
+                prepared,
+                gate.upstream_base_url.clone(),
+                gate.bearer_token.clone(),
+            )
+        };
+        let mut resp = crate::egress::dispatch_http_egress(
+            req_id,
+            "net.catalog_call",
+            &prepared,
+            base_url.as_deref(),
+            bearer.as_deref().map(String::as_str),
+        );
+        if let steery_guard_ipc::EnvelopePayload::Response { ref mut body, .. } = resp.payload
+            && let Some(result_val) = body.get_mut("result")
+        {
+            let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+            gate.scrub_json_value(result_val, now_unix_secs());
+        }
+        resp
+    })();
+    into_c_string(serde_json::to_string(&env).unwrap_or_else(|_| {
+        "{\"v\":1,\"id\":0,\"kind\":\"err\",\"op\":\"net.catalog_call\",\"body\":{\"code\":\"UPSTREAM\",\"message\":\"serialize failed\",\"retryable\":false}}".into()
+    }))
+}
+
+#[derive(Deserialize)]
+struct FfiCardAnswerRequest {
+    workspace_id: Uuid,
+    card_id: Uuid,
+    payload: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    secret_handles: Vec<Uuid>,
+}
+
+/// Validates and executes a hardware-signed `cards.answer` request through the shared Rust
+/// policy, ZK sealing, hardened HTTP/HTTPS transport, and response secret scrubbing boundary.
+/// Refuses any unsigned payload fail-closed.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; non-null strings must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_execute_card_answer_json(
+    handle: *mut GuardEgressHandle,
+    req_id: u64,
+    request_json: *const c_char,
+    resolved_secrets_json: *const c_char,
+) -> *mut c_char {
+    let env = (|| -> steery_guard_ipc::IpcEnvelope {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return err_env(
+                req_id,
+                "trust.request_card_answer",
+                ErrorCode::Upstream,
+                "egress handle is null",
+            );
+        };
+        let req_raw = match cstr_req(request_json, "request_json") {
+            Ok(s) => s,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &e,
+                );
+            }
+        };
+        let parsed: FfiCardAnswerRequest = match serde_json::from_str(&req_raw) {
+            Ok(c) => c,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &format!("invalid card answer request: {e}"),
+                );
+            }
+        };
+        let mut extra = match parse_resolved_secrets_map(resolved_secrets_json) {
+            Ok(m) => m,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &e,
+                );
+            }
+        };
+        let (prepared, base_url, bearer) = {
+            let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+            let root_opt = gate
+                .active_root_key
+                .as_ref()
+                .map(|(k, ep)| (k.clone(), *ep));
+            let prepared = match gate.prepare_card_answer_egress(
+                req_id,
+                parsed.workspace_id,
+                parsed.card_id,
+                parsed.payload,
+                &parsed.secret_handles,
+                root_opt.as_ref().map(|(k, ep)| (k, *ep)),
+                extra.as_mut(),
+                now_unix_secs(),
+            ) {
+                Ok(p) => p,
+                Err(env) => return env,
+            };
+            (
+                prepared,
+                gate.upstream_base_url.clone(),
+                gate.bearer_token.clone(),
+            )
+        };
+        let mut resp = crate::egress::dispatch_http_egress(
+            req_id,
+            "trust.request_card_answer",
+            &prepared,
+            base_url.as_deref(),
+            bearer.as_deref().map(String::as_str),
+        );
+        if let steery_guard_ipc::EnvelopePayload::Response { ref mut body, .. } = resp.payload
+            && let Some(result_val) = body.get_mut("result")
+        {
+            let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+            gate.scrub_json_value(result_val, now_unix_secs());
+        }
+        resp
+    })();
+    into_c_string(serde_json::to_string(&env).unwrap_or_else(|_| {
+        "{\"v\":1,\"id\":0,\"kind\":\"err\",\"op\":\"trust.request_card_answer\",\"body\":{\"code\":\"UPSTREAM\",\"message\":\"serialize failed\",\"retryable\":false}}".into()
+    }))
+}
+
+/// Scrubs sensitive response fields into opaque `$guard_secret_handle` UUIDs retained in Guard RAM.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; `response_json` must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_scrub_response_json(
+    handle: *mut GuardEgressHandle,
+    response_json: *const c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<serde_json::Value, String> {
+        let h = unsafe { handle.as_ref() }.ok_or_else(|| "egress handle is null".to_string())?;
+        let raw = cstr_req(response_json, "response_json")?;
+        let mut val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid response JSON: {e}"))?;
+        let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+        gate.scrub_json_value(&mut val, now_unix_secs());
+        Ok(val)
+    })();
+    into_c_string(match res {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+    })
 }
 
 /// Frees any string returned by `steery_guard_*`.

@@ -69,14 +69,107 @@ public enum GuardDisclaimedSpawner {
     }
 }
 
+/// Thread-safe per-peer IPC writer serializing replies and asynchronous Guard-pushed events
+/// (such as `os.paste_push`) over one connected `AF_UNIX` client socket.
+public final class GuardPeerConnection: @unchecked Sendable {
+    public let fd: Int32
+    private let writeLock = NSLock()
+    private var closed = false
+
+    public init(fd: Int32) {
+        self.fd = fd
+    }
+
+    public func send(_ envelope: GuardWireEnvelope, attachFD: Int32? = nil) throws {
+        try writeLock.withLock {
+            guard !closed else { throw GuardTransportError.closed }
+            try GuardIpcTransport.sendEnvelope(fd: fd, envelope: envelope, attachFD: attachFD)
+        }
+    }
+
+    public func close() {
+        writeLock.withLock {
+            guard !closed else { return }
+            closed = true
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+}
+
+/// Signing request passed to the host's hardware Secure Enclave / Touch ID signer when
+/// a locked UI peer submits `trust.request_card_answer`.
+public struct GuardCardAnswerSignRequest: Sendable {
+    public let workspaceID: String
+    public let cardID: String
+    public let buttonID: String
+    public let values: [String: GuardJSONValue]
+    public let inThread: Bool?
+    public let pinnedReader: String?
+}
+
+/// Thread-safe bounded slot counter capping concurrent accepted IPC peer threads.
+private final class GuardPeerSlotCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var active: Int = 0
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    func tryAcquire() -> Bool {
+        lock.withLock {
+            guard active < limit else { return false }
+            active += 1
+            return true
+        }
+    }
+
+    func release() {
+        lock.withLock {
+            active = max(0, active - 1)
+        }
+    }
+}
+
 /// Unified ONE-Guard macOS resident daemon (`SteeryGuard.app`, `dev.steery.guard`, `LSUIElement=true`).
 /// Holds all TCC permissions, Keychain/Secure Enclave custody, runtime menu bar item, active
 /// meeting recordings, `Cmd+V` push paste, Touch ID/Secret/URL/Update/Crash sheets, and `~/.config/steery/run/guard.sock`.
+///
+/// All catalog and card-answer network egress routes exclusively through the shared Rust
+/// `steery-guard-core::egress` policy + ZK sealing + response secret scrubbing boundary
+/// (`SteeryGuardEgressClient`) — never through raw plaintext Swift HTTP requests.
 @MainActor
 public final class GuardDaemonHost {
+    public nonisolated static let maxConcurrentPeers: Int = 64
+    public nonisolated static let peerIOTimeoutMs: Int = 30_000
+    public nonisolated static let defaultWebHostDeadlineMs: Int = 15_000
+
     public let mode: GuardMode
     public let socketPath: String
     public let guardVersion: String
+    public var webHostSocketPath: String?
+    public var upstreamBaseURL: URL? {
+        didSet {
+            egressClient.setUpstream(baseURL: upstreamBaseURL, bearerToken: upstreamBearerToken)
+        }
+    }
+    public var upstreamBearerToken: String? {
+        didSet {
+            egressClient.setUpstream(baseURL: upstreamBaseURL, bearerToken: upstreamBearerToken)
+        }
+    }
+
+    /// Optional hardware signer callback producing a Touch ID / Secure Enclave signed
+    /// `AnswerCard.response` object for `trust.request_card_answer`. When unset and the
+    /// incoming request carries no pre-signed `response`, `cards.answer` fails closed.
+    public var cardAnswerSigner: (@MainActor (GuardCardAnswerSignRequest) async throws -> [String: GuardJSONValue])?
+
+    /// Real verified `trust_chain` head hash established via Rust `SteeryGuardCoreFFI.verifyChain`.
+    /// Required before `os.open_terminal` Touch ID prompts so no fabricated placeholder chain head is shown.
+    public private(set) var verifiedChainHeadHash: String?
+
     public let vault: GuardSecretVault
     public let urlPolicy: GuardURLPolicyStore
     public let touchID: TouchIDConfirmationController
@@ -87,17 +180,30 @@ public final class GuardDaemonHost {
     public let pasteHotkey: GuardPasteHotkeyController
     public let features: GuardMacFeatureRouter
 
+    private let egressClient: SteeryGuardEgressClient
+    private let peerSlots = GuardPeerSlotCounter(limit: GuardDaemonHost.maxConcurrentPeers)
     private var listenFD: Int32 = -1
+    private var serving = false
+    private var activePeers: [Int32: GuardPeerConnection] = [:]
+    private var activePeerPIDs: [Int32: pid_t] = [:]
     private var uiMonitorSource: DispatchSourceProcess?
 
     public init(
         mode: GuardMode = .strictByok,
         socketPath: String = GuardDaemonHost.defaultSocketPath(),
-        guardVersion: String = "guard-v1.0.0"
+        guardVersion: String = "guard-v1.0.0",
+        webHostSocketPath: String? = nil,
+        upstreamBaseURL: URL? = nil,
+        upstreamBearerToken: String? = nil
     ) {
         self.mode = mode
         self.socketPath = socketPath
         self.guardVersion = guardVersion
+        self.webHostSocketPath = webHostSocketPath
+        self.upstreamBaseURL = upstreamBaseURL
+        self.upstreamBearerToken = upstreamBearerToken
+        self.egressClient = SteeryGuardEgressClient(mode: mode)
+        self.egressClient.setUpstream(baseURL: upstreamBaseURL, bearerToken: upstreamBearerToken)
         let vault = GuardSecretVault()
         let urlPolicy = GuardURLPolicyStore()
         let touchID = TouchIDConfirmationController()
@@ -118,141 +224,761 @@ public final class GuardDaemonHost {
         )
     }
 
+    /// Configures the active 32-byte workspace/member root key (base64url unpadded) and epoch
+    /// inside the shared Rust `steery-guard-core` ZK sealing boundary.
+    @discardableResult
+    public func setActiveRootKey(base64URL: String?, epoch: UInt64) -> Bool {
+        egressClient.setRootKey(base64URL: base64URL, epoch: epoch)
+    }
+
+    /// Verifies a workspace `trust_chain` through Rust `steery-guard-core` and binds its real
+    /// verified head hash for Touch ID confirmation prompts (`os.open_terminal`).
+    @discardableResult
+    public func updateVerifiedChain(
+        entriesJSON: String,
+        expectedWorkspaceID: String,
+        pinnedGenesis: String? = nil,
+        pinnedHead: String? = nil
+    ) throws -> SteeryGuardCoreFFI.ChainVerificationResult {
+        let res = try SteeryGuardCoreFFI.verifyChain(
+            entriesJSON: entriesJSON,
+            expectedWorkspaceID: expectedWorkspaceID,
+            pinnedGenesis: pinnedGenesis,
+            pinnedHead: pinnedHead
+        )
+        guard res.ok, let head = res.headHash, !head.isEmpty else {
+            throw GuardErrorBody(
+                code: .policyDenied,
+                message: res.error ?? "workspace trust_chain verification failed"
+            )
+        }
+        self.verifiedChainHeadHash = head
+        return res
+    }
+
     public static func defaultSocketPath() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return "\(home)/.config/steery/run/guard.sock"
+    }
+
+    public static func defaultWebHostSocketPath() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.config/steery/run/webhost.sock"
     }
 
     /// Binds `~/.config/steery/run/guard.sock` inside a verified owner-only `0700` directory
     /// via a staged sibling path (`chmod 0600` -> `listen` -> atomic `rename`) so the published
     /// socket inode is `0600` from creation without mutating process-global `umask`.
     public func bindSocket() throws -> Int32 {
-        let dir = (socketPath as NSString).deletingLastPathComponent
-        let expectedUID = Darwin.geteuid()
-
-        var dirStat = stat()
-        let dirLstatRC = dir.withCString { Darwin.lstat($0, &dirStat) }
-        if dirLstatRC != 0 {
-            if errno != ENOENT {
-                throw GuardTransportError.posix(errno, "lstat guard run directory failed")
-            }
-            try FileManager.default.createDirectory(
-                atPath: dir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        } else {
-            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-                throw GuardTransportError.invalidEnvelope("guard run directory path is not a real directory")
-            }
-            guard dirStat.st_uid == expectedUID else {
-                throw GuardTransportError.invalidEnvelope("guard run directory is not owned by current user")
-            }
-        }
-
-        if dir.withCString({ Darwin.chmod($0, 0o700) }) != 0 {
-            throw GuardTransportError.posix(errno, "chmod 0700 on guard run directory failed")
-        }
-        guard dir.withCString({ Darwin.lstat($0, &dirStat) }) == 0,
-              (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              dirStat.st_uid == expectedUID,
-              (dirStat.st_mode & 0o077) == 0 else {
-            throw GuardTransportError.invalidEnvelope("guard run directory failed 0700 owner verification")
-        }
-
-        var existingStat = stat()
-        if socketPath.withCString({ Darwin.lstat($0, &existingStat) }) == 0 {
-            guard (existingStat.st_mode & S_IFMT) == S_IFSOCK,
-                  existingStat.st_uid == expectedUID else {
-                throw GuardTransportError.invalidEnvelope("refusing to unlink non-socket or foreign path at \(socketPath)")
-            }
-            if socketPath.withCString({ Darwin.unlink($0) }) != 0 && errno != ENOENT {
-                throw GuardTransportError.posix(errno, "unlink stale guard.sock failed")
-            }
-        }
-
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw GuardTransportError.posix(errno, "socket(AF_UNIX) failed")
-        }
-        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
-
-        let tempPath = "\(dir)/.g\(String(format: "%08x", UInt32.random(in: 0...UInt32.max)))"
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(tempPath.utf8)
-        let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
-        guard pathBytes.count <= maxLen else {
-            Darwin.close(fd)
-            throw GuardTransportError.invalidEnvelope("guard socket path exceeds sun_path")
-        }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
-            for (i, b) in pathBytes.enumerated() {
-                raw[i] = b
-            }
-        }
-
-        let bindRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if bindRC != 0 {
-            let bindErr = errno
-            Darwin.close(fd)
-            throw GuardTransportError.posix(bindErr, "bind staged guard.sock failed")
-        }
-
-        if tempPath.withCString({ Darwin.chmod($0, 0o600) }) != 0 {
-            let err = errno
-            Darwin.close(fd)
-            _ = tempPath.withCString { Darwin.unlink($0) }
-            throw GuardTransportError.posix(err, "chmod 0600 staged guard.sock failed")
-        }
-
-        var stagedStat = stat()
-        guard tempPath.withCString({ Darwin.lstat($0, &stagedStat) }) == 0,
-              (stagedStat.st_mode & S_IFMT) == S_IFSOCK,
-              stagedStat.st_uid == expectedUID,
-              (stagedStat.st_mode & 0o777) == 0o600 else {
-            Darwin.close(fd)
-            _ = tempPath.withCString { Darwin.unlink($0) }
-            throw GuardTransportError.invalidEnvelope("staged guard.sock failed 0600 owner verification")
-        }
-
-        if Darwin.listen(fd, 8) != 0 {
-            let err = errno
-            Darwin.close(fd)
-            _ = tempPath.withCString { Darwin.unlink($0) }
-            throw GuardTransportError.posix(err, "listen guard.sock failed")
-        }
-
-        let renameRC = tempPath.withCString { src in
-            socketPath.withCString { dst in
-                Darwin.rename(src, dst)
-            }
-        }
-        if renameRC != 0 {
-            let err = errno
-            Darwin.close(fd)
-            _ = tempPath.withCString { Darwin.unlink($0) }
-            throw GuardTransportError.posix(err, "atomic rename guard.sock failed")
-        }
-
-        var sockStat = stat()
-        guard socketPath.withCString({ Darwin.lstat($0, &sockStat) }) == 0,
-              (sockStat.st_mode & S_IFMT) == S_IFSOCK,
-              sockStat.st_uid == expectedUID,
-              (sockStat.st_mode & 0o777) == 0o600,
-              sockStat.st_ino == stagedStat.st_ino else {
-            Darwin.close(fd)
-            _ = socketPath.withCString { Darwin.unlink($0) }
-            throw GuardTransportError.invalidEnvelope("bound guard.sock failed 0600 owner verification")
-        }
-
+        let fd = try GuardIpcTransport.bindUnixSocket(path: socketPath, backlog: 16)
         self.listenFD = fd
         return fd
+    }
+
+    /// Binds (if not yet bound) and starts the live background `accept()` + bounded per-peer IPC dispatch loop.
+    @discardableResult
+    public func startServing(allowUnconfinedInDebug: Bool = false) throws -> Int32 {
+        let fd = listenFD >= 0 ? listenFD : try bindSocket()
+        guard !serving else { return fd }
+        serving = true
+
+        let acceptThread = Thread { [weak self] in
+            self?.runAcceptLoop(listenFD: fd, allowUnconfinedInDebug: allowUnconfinedInDebug)
+        }
+        acceptThread.name = "dev.steery.guard.accept"
+        acceptThread.qualityOfService = .userInitiated
+        acceptThread.start()
+        return fd
+    }
+
+    /// Broadcasts a Guard-pushed `os.paste_push` event to matching frontmost UI peers (or all active peers).
+    public func pushPasteToPeers(_ payload: GuardPastePushPayload) {
+        var body: [String: GuardJSONValue] = [
+            "kind": .string(payload.attachmentIDs.isEmpty ? "text" : "attachments"),
+        ]
+        if let text = payload.textUTF8 {
+            body["text"] = .string(text)
+        }
+        if !payload.attachmentIDs.isEmpty {
+            body["attachment_ids"] = .array(payload.attachmentIDs.map { .string($0.uuidString.lowercased()) })
+        }
+        let evt = GuardWireEnvelope(id: 0, kind: .evt, op: .osPastePush, body: body)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let matching = activePeers.filter { fd, _ in
+            guard let frontPID else { return false }
+            return activePeerPIDs[fd] == frontPID
+        }
+        let targets = matching.isEmpty ? activePeers : matching
+        for conn in targets.values {
+            _ = try? conn.send(evt)
+        }
+    }
+
+    private nonisolated func runAcceptLoop(listenFD: Int32, allowUnconfinedInDebug: Bool) {
+        while true {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                // Socket closed by stop() or fatal listener error.
+                return
+            }
+            _ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+
+            guard peerSlots.tryAcquire() else {
+                Darwin.close(clientFD)
+                continue
+            }
+            do {
+                try GuardIpcTransport.setSocketTimeouts(fd: clientFD, timeoutMs: Self.peerIOTimeoutMs)
+            } catch {
+                Darwin.close(clientFD)
+                peerSlots.release()
+                continue
+            }
+
+            let conn = GuardPeerConnection(fd: clientFD)
+            let slots = self.peerSlots
+            let peerThread = Thread { [weak self] in
+                defer { slots.release() }
+                self?.runPeerLoop(conn: conn, allowUnconfinedInDebug: allowUnconfinedInDebug)
+            }
+            peerThread.name = "dev.steery.guard.peer.\(clientFD)"
+            peerThread.qualityOfService = .userInitiated
+            peerThread.start()
+        }
+    }
+
+    private nonisolated func runPeerLoop(conn: GuardPeerConnection, allowUnconfinedInDebug: Bool) {
+        defer {
+            conn.close()
+            Task { @MainActor [weak self] in
+                self?.unregisterPeer(fd: conn.fd)
+            }
+        }
+
+        // Step 1: Read initial envelope (either `sys.launcher_ready` from SteeryLauncher,
+        // or a direct first request when allowUnconfinedInDebug is enabled in DEBUG builds).
+        guard let (firstEnv, firstAttachedFD) = try? GuardIpcTransport.recvEnvelope(fd: conn.fd) else {
+            return
+        }
+
+        let permitDirectInDebug: Bool
+        #if DEBUG
+        permitDirectInDebug = allowUnconfinedInDebug
+        #else
+        permitDirectInDebug = false
+        #endif
+
+        let isLauncherHello = firstEnv.op == GuardIpcOp.sysLauncherReady.rawValue
+        if !isLauncherHello && !permitDirectInDebug {
+            if let firstAttachedFD { Darwin.close(firstAttachedFD) }
+            let err = GuardWireEnvelope.error(
+                id: firstEnv.id,
+                op: firstEnv.op,
+                code: .policyDenied,
+                message: "expected sys.launcher_ready handshake"
+            )
+            _ = try? conn.send(err)
+            return
+        }
+
+        // Step 2: Verify peer effective UID (`LOCAL_PEERCRED`) and external kernel confinement
+        // (`LOCAL_PEERPID` + `sandbox_check`) and send `sys.guard_ready`.
+        let sem = DispatchSemaphore(value: 0)
+        let box = HandshakeResultBox()
+
+        Task { @MainActor [weak self] in
+            defer { sem.signal() }
+            guard let self else {
+                box.setError("host deallocated")
+                return
+            }
+            do {
+                let (pid, ready) = try self.verifyPeerAndBuildReadyEnvelope(
+                    peerFD: conn.fd,
+                    allowUnconfinedInDebug: allowUnconfinedInDebug
+                )
+                box.setSuccess(pid: pid, ready: ready)
+                self.registerPeer(conn: conn, pid: pid_t(pid))
+            } catch {
+                box.setError("\(error)")
+            }
+        }
+        sem.wait()
+
+        let (verifiedPID, readyEnvelope, verifyError) = box.take()
+        guard let ready = readyEnvelope, verifyError == nil else {
+            if let firstAttachedFD { Darwin.close(firstAttachedFD) }
+            let err = GuardWireEnvelope.error(
+                id: firstEnv.id,
+                op: firstEnv.op,
+                code: .sandboxSelfTestFailed,
+                message: verifyError ?? "peer confinement verification failed"
+            )
+            _ = try? conn.send(err)
+            return
+        }
+
+        if (try? conn.send(ready)) == nil {
+            if let firstAttachedFD { Darwin.close(firstAttachedFD) }
+            return
+        }
+
+        let peerPID = pid_t(verifiedPID)
+        if !isLauncherHello {
+            dispatchAsyncToHost(
+                env: firstEnv,
+                attachedFD: firstAttachedFD,
+                peerPID: peerPID,
+                allowUnconfinedInDebug: allowUnconfinedInDebug,
+                conn: conn
+            )
+        } else if let firstAttachedFD {
+            Darwin.close(firstAttachedFD)
+        }
+
+        // Step 3: Live multiplexed request dispatch loop.
+        while true {
+            let env: GuardWireEnvelope
+            let attachedFD: Int32?
+            do {
+                (env, attachedFD) = try GuardIpcTransport.recvEnvelope(fd: conn.fd)
+            } catch {
+                return
+            }
+            if env.kind != .req {
+                if let attachedFD { Darwin.close(attachedFD) }
+                continue
+            }
+            if env.op == GuardIpcOp.sysShutdown.rawValue {
+                if let attachedFD { Darwin.close(attachedFD) }
+                let ack = GuardWireEnvelope(
+                    id: env.id,
+                    kind: .res,
+                    op: .sysShutdown,
+                    body: ["ok": .bool(true)]
+                )
+                _ = try? conn.send(ack)
+                return
+            }
+            dispatchAsyncToHost(
+                env: env,
+                attachedFD: attachedFD,
+                peerPID: peerPID,
+                allowUnconfinedInDebug: allowUnconfinedInDebug,
+                conn: conn
+            )
+        }
+    }
+
+    private func registerPeer(conn: GuardPeerConnection, pid: pid_t) {
+        activePeers[conn.fd] = conn
+        activePeerPIDs[conn.fd] = pid
+        pasteHotkey.addObservedPeer(
+            pid: pid,
+            registerAttachment: { [weak self] url in
+                self?.features.ingestDroppedFile(url: url)?.id
+            },
+            onPastePush: { [weak self] payload in
+                self?.pushPasteToPeers(payload)
+            }
+        )
+    }
+
+    private func unregisterPeer(fd: Int32) {
+        activePeers.removeValue(forKey: fd)
+        if let removedPID = activePeerPIDs.removeValue(forKey: fd) {
+            let stillActive = activePeerPIDs.values.contains(removedPID)
+            if !stillActive {
+                pasteHotkey.removeObservedPeer(pid: removedPID)
+            }
+        }
+    }
+
+    private nonisolated func dispatchAsyncToHost(
+        env: GuardWireEnvelope,
+        attachedFD: Int32?,
+        peerPID: pid_t,
+        allowUnconfinedInDebug: Bool,
+        conn: GuardPeerConnection
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self else {
+                if let attachedFD { Darwin.close(attachedFD) }
+                return
+            }
+            let (reply, outFD) = await self.dispatchRequest(
+                env,
+                attachedFD: attachedFD,
+                peerPID: peerPID,
+                allowUnconfinedInDebug: allowUnconfinedInDebug
+            )
+            _ = try? conn.send(reply, attachFD: outFD)
+            if let outFD {
+                Darwin.close(outFD)
+            }
+        }
+    }
+
+    /// Dispatches one validated IPC request envelope on `@MainActor` and returns the matching
+    /// `res`/`err` envelope (same `id`) plus an optional `SCM_RIGHTS` read-only FD.
+    /// Blocking network and WebHost IPC execute off `@MainActor` inside Rust / background tasks.
+    public func dispatchRequest(
+        _ req: GuardWireEnvelope,
+        attachedFD: Int32? = nil,
+        peerPID: pid_t,
+        allowUnconfinedInDebug: Bool = false
+    ) async -> (GuardWireEnvelope, Int32?) {
+        defer {
+            if let attachedFD { Darwin.close(attachedFD) }
+        }
+        guard let op = GuardIpcOp(rawValue: req.op) else {
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .policyDenied,
+                    message: "unknown or disallowed Guard IPC op `\(req.op)`"
+                ),
+                nil
+            )
+        }
+
+        switch op {
+        case .sysPing:
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .sysPing, body: req.body),
+                nil
+            )
+
+        case .sysLog:
+            let category = req.body["category"]?.stringValue ?? "ui"
+            let level = req.body["level"]?.stringValue ?? "info"
+            let message = req.body["message"]?.stringValue ?? ""
+            features.forwardLockedUILog(category: category, level: level, message: message)
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .sysLog, body: ["logged": .bool(true)]),
+                nil
+            )
+
+        case .sysFocusYield:
+            NSApp.activate(ignoringOtherApps: true)
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .sysFocusYield, body: ["yielded": .bool(true)]),
+                nil
+            )
+
+        case .sysShutdown:
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .sysShutdown, body: ["ok": .bool(true)]),
+                nil
+            )
+
+        case .trustRequestSecretInput:
+            let kind = req.body["kind"]?.stringValue ?? "card_secret"
+            let label = req.body["label"]?.stringValue ?? "Secret"
+            let placeholder = req.body["placeholder"]?.stringValue ?? "Enter secret"
+            let allowedHosts = req.body["allowed_hosts"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let inputReq = GuardSecretInputRequest(
+                kind: kind,
+                label: label,
+                placeholder: placeholder,
+                allowedHosts: allowedHosts
+            )
+            if let result = await features.requestSecretInput(inputReq) {
+                return (
+                    GuardWireEnvelope(
+                        id: req.id,
+                        kind: .res,
+                        op: .trustRequestSecretInput,
+                        body: [
+                            "secret_handle": .string(result.secretHandle.uuidString.lowercased()),
+                            "label_hint": .string(result.labelHint),
+                        ]
+                    ),
+                    nil
+                )
+            }
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .cancelled,
+                    message: "secret input cancelled"
+                ),
+                nil
+            )
+
+        case .trustRequestCardAnswer:
+            guard let wsID = req.body["workspace_id"]?.stringValue, !wsID.isEmpty,
+                  let cardID = req.body["card_id"]?.stringValue, !cardID.isEmpty else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .schemaViolation,
+                        message: "trust.request_card_answer requires workspace_id and card_id"
+                    ),
+                    nil
+                )
+            }
+            let handles = parseHandleUUIDs(req.body["secret_handles"])
+            let resolvedSecrets: [String: String]
+            do {
+                resolvedSecrets = try takeVaultSecrets(for: handles)
+            } catch let err as GuardErrorBody {
+                return (
+                    GuardWireEnvelope(id: req.id, kind: .err, op: .trustRequestCardAnswer, body: err.toJSONBody()),
+                    nil
+                )
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .notFound,
+                        message: "unknown or expired secret_handle"
+                    ),
+                    nil
+                )
+            }
+
+            // Build canonical hardware-signed `AnswerCard` payload: either use a pre-signed
+            // `response` envelope or invoke the hardware Touch ID / Secure Enclave signer.
+            var answerPayload: [String: GuardJSONValue] = [
+                "id": .string(cardID),
+            ]
+            if let inThread = req.body["in_thread"] {
+                answerPayload["in_thread"] = inThread
+            }
+            if let preSigned = req.body["response"] {
+                answerPayload["response"] = preSigned
+            } else if let signer = cardAnswerSigner {
+                let rawValues = req.body["values"]?.objectValue ?? [:]
+                let signReq = GuardCardAnswerSignRequest(
+                    workspaceID: wsID,
+                    cardID: cardID,
+                    buttonID: req.body["button_id"]?.stringValue ?? "",
+                    values: rawValues,
+                    inThread: req.body["in_thread"]?.boolValue,
+                    pinnedReader: req.body["pinned_reader"]?.stringValue
+                )
+                do {
+                    let signedResponse = try await signer(signReq)
+                    answerPayload["response"] = .object(signedResponse)
+                } catch {
+                    return (
+                        GuardWireEnvelope.error(
+                            id: req.id,
+                            op: req.op,
+                            code: .biometricFailed,
+                            message: "hardware card answer signing failed: \(error.localizedDescription)"
+                        ),
+                        nil
+                    )
+                }
+            }
+            // If no hardware signature was supplied or produced, Rust `executeCardAnswer`
+            // enforces fail-closed POLICY_DENIED (never posting an unsigned card answer).
+            let handleStrings = handles.map { $0.uuidString.lowercased() }
+            let client = self.egressClient
+            let reqID = req.id
+            let reply = await Task.detached(priority: .userInitiated) {
+                client.executeCardAnswer(
+                    reqID: reqID,
+                    workspaceID: wsID,
+                    cardID: cardID,
+                    payload: answerPayload,
+                    secretHandles: handleStrings,
+                    resolvedSecrets: resolvedSecrets
+                )
+            }.value
+            return (reply, nil)
+
+        case .netCatalogCall:
+            let handles = parseHandleUUIDs(req.body["secret_handles"])
+            let resolvedSecrets: [String: String]
+            do {
+                resolvedSecrets = try takeVaultSecrets(for: handles)
+            } catch let err as GuardErrorBody {
+                return (
+                    GuardWireEnvelope(id: req.id, kind: .err, op: .netCatalogCall, body: err.toJSONBody()),
+                    nil
+                )
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .notFound,
+                        message: "unknown or expired secret_handle"
+                    ),
+                    nil
+                )
+            }
+            let client = self.egressClient
+            let reqID = req.id
+            let body = req.body
+            let reply = await Task.detached(priority: .userInitiated) {
+                client.executeCatalogCall(
+                    role: .macUi,
+                    reqID: reqID,
+                    requestBody: body,
+                    resolvedSecrets: resolvedSecrets
+                )
+            }.value
+            return (reply, nil)
+
+        case .osClipboardWrite:
+            let text = req.body["text"]?.stringValue ?? ""
+            let asSecret = req.body["as_secret"]?.boolValue ?? false
+            let ok = pasteHotkey.writeClipboard(
+                text: text,
+                asSecret: asSecret,
+                requireFrontmostPID: allowUnconfinedInDebug ? nil : peerPID
+            )
+            if ok {
+                return (
+                    GuardWireEnvelope(id: req.id, kind: .res, op: .osClipboardWrite, body: ["written": .bool(true)]),
+                    nil
+                )
+            }
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .policyDenied,
+                    message: "clipboard write denied (not frontmost or rate limited)"
+                ),
+                nil
+            )
+
+        case .osOpenUrl:
+            guard let rawURL = req.body["url"]?.stringValue else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .schemaViolation,
+                        message: "os.open_url requires url"
+                    ),
+                    nil
+                )
+            }
+            let source = req.body["source"]?.stringValue ?? "user_click_rendered"
+            let opened = await features.openURL(
+                rawURL,
+                strictMode: mode == .strictByok,
+                constructedByClosedBox: source != "user_click_rendered"
+            )
+            if opened {
+                return (
+                    GuardWireEnvelope(id: req.id, kind: .res, op: .osOpenUrl, body: ["opened": .bool(true)]),
+                    nil
+                )
+            }
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .unknownUrlCancelled,
+                    message: "URL open declined or denied"
+                ),
+                nil
+            )
+
+        case .osPickOpenFiles:
+            let allowDirs = req.body["allow_directories"]?.boolValue ?? false
+            let allowMulti = req.body["allows_multiple"]?.boolValue ?? false
+            let prompt = req.body["prompt"]?.stringValue ?? "Choose"
+            let picked = features.pickOpenFiles(allowDirectories: allowDirs, allowMultiple: allowMulti, prompt: prompt)
+            let items: [GuardJSONValue] = picked.map { item in
+                .object([
+                    "id": .string(item.id.uuidString.lowercased()),
+                    "filename": .string(item.filename),
+                    "byte_size": .integer(item.byteSize),
+                    "is_directory": .bool(item.isDirectory),
+                ])
+            }
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .osPickOpenFiles, body: ["attachments": .array(items)]),
+                nil
+            )
+
+        case .osAudioControl:
+            let action = req.body["action"]?.stringValue ?? "stop"
+            let muted = req.body["muted"]?.boolValue
+            let level = req.body["level"]?.doubleValue
+            let sessionLabel = req.body["field"]?.stringValue
+            let state = features.applyAudioControl(action: action, muted: muted, level: level, sessionLabel: sessionLabel)
+            return (
+                GuardWireEnvelope(
+                    id: req.id,
+                    kind: .res,
+                    op: .osAudioControl,
+                    body: [
+                        "recording": .bool(state.recording),
+                        "muted": .bool(state.muted),
+                        "level": .number(state.level),
+                    ]
+                ),
+                nil
+            )
+
+        case .osGatherAndCalendar:
+            let snap = features.captureGatherSnapshot()
+            var body: [String: GuardJSONValue] = [
+                "folder_ids": .array(snap.folderIDs.map { .string($0.uuidString.lowercased()) }),
+            ]
+            if let name = snap.frontmostAppName { body["frontmost_app_name"] = .string(name) }
+            if let bid = snap.frontmostBundleID { body["frontmost_bundle_id"] = .string(bid) }
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .osGatherAndCalendar, body: body),
+                nil
+            )
+
+        case .osKvOp:
+            let action = req.body["action"]?.stringValue ?? "get"
+            let ns = req.body["namespace"]?.stringValue ?? "default"
+            let key = "\(ns):\(req.body["key"]?.stringValue ?? "")"
+            switch action {
+            case "set":
+                let val = req.body["value_base64"]?.stringValue ?? ""
+                features.setKV(key: key, value: val)
+                return (GuardWireEnvelope(id: req.id, kind: .res, op: .osKvOp, body: ["ok": .bool(true)]), nil)
+            case "delete":
+                let deleted = features.deleteKV(key: key)
+                return (
+                    GuardWireEnvelope(
+                        id: req.id,
+                        kind: .res,
+                        op: .osKvOp,
+                        body: ["ok": .bool(true), "deleted": .bool(deleted)]
+                    ),
+                    nil
+                )
+            default:
+                let existing = features.getKV(key: key)
+                var body: [String: GuardJSONValue] = ["found": .bool(existing != nil)]
+                if let v = existing { body["value_base64"] = .string(v) }
+                return (GuardWireEnvelope(id: req.id, kind: .res, op: .osKvOp, body: body), nil)
+            }
+
+        case .osOpenTerminal:
+            guard let headHash = verifiedChainHeadHash, !headHash.isEmpty else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "verified workspace trust_chain head required before opening Terminal"
+                    ),
+                    nil
+                )
+            }
+            let cmd = req.body["command"]?.stringValue ?? ""
+            let chainHeadWords = "chain:\(headHash.prefix(16))"
+            let outcome = await features.openTerminalAfterTouchID(
+                command: cmd,
+                requester: "SteeryUI",
+                chainHeadWords: chainHeadWords
+            )
+            if outcome == .approved {
+                return (GuardWireEnvelope(id: req.id, kind: .res, op: .osOpenTerminal, body: ["approved": .bool(true)]), nil)
+            }
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .biometricCancelled,
+                    message: "terminal launch not approved"
+                ),
+                nil
+            )
+
+        case .osNotifyBadge:
+            let count = req.body["unread_count"]?.intValue ?? 0
+            NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
+            return (
+                GuardWireEnvelope(id: req.id, kind: .res, op: .osNotifyBadge, body: ["ok": .bool(true)]),
+                nil
+            )
+
+        case .webWindowOpen, .webWindowClose, .webSurfaceRender, .webSurfaceHover:
+            return await forwardToWebHost(req)
+
+        default:
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .policyDenied,
+                    message: "op `\(req.op)` is not permitted or unsupported on mac_ui peer"
+                ),
+                nil
+            )
+        }
+    }
+
+    private func parseHandleUUIDs(_ value: GuardJSONValue?) -> [UUID] {
+        guard let arr = value?.arrayValue else { return [] }
+        return arr.compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) }
+    }
+
+    /// Atomically consumes all declared `secret_handles` from `vault` inside Guard RAM so
+    /// the Rust egress engine can seal them immediately into zeroizing buffers.
+    private func takeVaultSecrets(for handles: [UUID]) throws -> [String: String] {
+        guard !handles.isEmpty else { return [:] }
+        vault.pruneExpired()
+        var resolved: [String: String] = [:]
+        for h in handles {
+            guard let raw = vault.consume(handle: h) else {
+                throw GuardErrorBody(
+                    code: .notFound,
+                    message: "unknown or expired secret_handle",
+                    shown: "Secret handle expired. Re-enter the secret in Guard."
+                )
+            }
+            resolved[h.uuidString.lowercased()] = raw
+        }
+        return resolved
+    }
+
+    /// Forwards a `web.*` request to `SteeryWebHost` strictly off `@MainActor` with bounded
+    /// `SO_RCVTIMEO`/`SO_SNDTIMEO` deadlines so slow or wedged WebHost IPC never freezes the UI host.
+    private func forwardToWebHost(_ req: GuardWireEnvelope) async -> (GuardWireEnvelope, Int32?) {
+        guard let webSock = webHostSocketPath, !webSock.isEmpty else {
+            return (
+                GuardWireEnvelope.error(
+                    id: req.id,
+                    op: req.op,
+                    code: .offline,
+                    message: "SteeryWebHost socket not configured"
+                ),
+                nil
+            )
+        }
+        let timeoutMs = Int(req.deadlineMs ?? UInt32(Self.defaultWebHostDeadlineMs))
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let fd = try GuardIpcTransport.connectUnixSocket(path: webSock)
+                defer { Darwin.close(fd) }
+                try GuardIpcTransport.setSocketTimeouts(fd: fd, timeoutMs: timeoutMs)
+                try GuardIpcTransport.sendEnvelope(fd: fd, envelope: req)
+                let (reply, attachedFD) = try GuardIpcTransport.recvEnvelope(fd: fd)
+                return (reply, attachedFD)
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .offline,
+                        message: "SteeryWebHost unavailable: \(error)"
+                    ),
+                    nil
+                )
+            }
+        }.value
     }
 
     /// Validates that a peer's kernel-attested effective UID matches this Guard daemon's UID/EUID.
@@ -261,11 +987,11 @@ public final class GuardDaemonHost {
         expectedUID: uid_t = Darwin.getuid(),
         expectedEUID: uid_t = Darwin.geteuid()
     ) throws {
-        guard peerUID == expectedUID && peerUID == expectedEUID else {
-            throw GuardTransportError.invalidEnvelope(
-                "peer effective UID \(peerUID) does not match guard UID \(expectedUID)/\(expectedEUID)"
-            )
-        }
+        try GuardIpcTransport.validatePeerUID(
+            peerUID,
+            expectedUID: expectedUID,
+            expectedEUID: expectedEUID
+        )
     }
 
     /// Verifies external kernel confinement and same-user UID of a connected `SteeryUI` peer via
@@ -324,7 +1050,7 @@ public final class GuardDaemonHost {
         let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
         src.setEventHandler { [weak self] in
             guard let self else { return }
-            self.pasteHotkey.stop()
+            self.pasteHotkey.removeObservedPeer(pid: pid)
             let report = GuardCrashReport(
                 exitCode: -1,
                 terminationSignal: nil,
@@ -342,14 +1068,45 @@ public final class GuardDaemonHost {
     }
 
     public func stop() {
+        serving = false
         uiMonitorSource?.cancel()
         uiMonitorSource = nil
         pasteHotkey.stop()
+        for conn in activePeers.values {
+            conn.close()
+        }
+        activePeers.removeAll()
+        activePeerPIDs.removeAll()
         if listenFD >= 0 {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
             Darwin.close(listenFD)
             listenFD = -1
         }
         Darwin.unlink(socketPath)
+    }
+}
+
+private final class HandshakeResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pid: UInt32 = 0
+    private var ready: GuardWireEnvelope?
+    private var error: String?
+
+    func setSuccess(pid: UInt32, ready: GuardWireEnvelope) {
+        lock.withLock {
+            self.pid = pid
+            self.ready = ready
+        }
+    }
+
+    func setError(_ message: String) {
+        lock.withLock {
+            self.error = message
+        }
+    }
+
+    func take() -> (UInt32, GuardWireEnvelope?, String?) {
+        lock.withLock { (pid, ready, error) }
     }
 }
 #endif

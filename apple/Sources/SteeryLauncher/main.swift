@@ -51,8 +51,7 @@ struct SteeryLauncherMain {
         }
         let profileHash = SHA256.hash(data: Data(profileText.utf8)).map { String(format: "%02x", $0) }.joined()
 
-        let sockFD = connectUnixSocket(path: socketPath)
-        guard sockFD >= 0 else {
+        guard let sockFD = try? GuardIpcTransport.connectUnixSocket(path: socketPath), sockFD >= 0 else {
             fputs("SteeryLauncher: cannot connect to SteeryGuard socket at \(socketPath)\n", stderr)
             _exit(71)
         }
@@ -142,32 +141,6 @@ struct SteeryLauncherMain {
         let exe = (CommandLine.arguments.first ?? "." as String) as NSString
         let dir = exe.deletingLastPathComponent
         return URL(fileURLWithPath: dir).appendingPathComponent(rel).standardizedFileURL.path
-    }
-
-    private static func connectUnixSocket(path: String) -> Int32 {
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return -1 }
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-            Darwin.close(fd)
-            return -1
-        }
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
-            for (i, b) in bytes.enumerated() { raw[i] = b }
-        }
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if rc != 0 {
-            Darwin.close(fd)
-            return -1
-        }
-        return fd
     }
 
     private static func applySeatbelt(profile: String, homeDir: String, bundleDir: String, childBin: String) {

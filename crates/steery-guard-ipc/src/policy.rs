@@ -259,6 +259,18 @@ pub enum CatalogOpId {
     CanvasesGet,
     #[serde(rename = "canvases.put")]
     CanvasesPut,
+    #[serde(rename = "bundles.put")]
+    BundlesPut,
+    #[serde(rename = "workspace_channels.put")]
+    WorkspaceChannelsPut,
+    #[serde(rename = "trust_accounts.put")]
+    TrustAccountsPut,
+    #[serde(rename = "workspace_sources.put")]
+    WorkspaceSourcesPut,
+    #[serde(rename = "access.stage_secret")]
+    AccessStageSecret,
+    #[serde(rename = "trust_secret_vars.put")]
+    TrustSecretVarsPut,
 }
 
 const READ_META: CatalogOpPolicy = CatalogOpPolicy {
@@ -272,7 +284,7 @@ const READ_META: CatalogOpPolicy = CatalogOpPolicy {
 };
 
 impl CatalogOpId {
-    /// Complete closed list of all 48 allowlisted `net.catalog_call` operations.
+    /// Complete closed list of all 54 allowlisted `net.catalog_call` operations.
     pub const ALL: &'static [Self] = &[
         Self::CardsList,
         Self::CardsGet,
@@ -322,6 +334,12 @@ impl CatalogOpId {
         Self::CanvasesList,
         Self::CanvasesGet,
         Self::CanvasesPut,
+        Self::BundlesPut,
+        Self::WorkspaceChannelsPut,
+        Self::TrustAccountsPut,
+        Self::WorkspaceSourcesPut,
+        Self::AccessStageSecret,
+        Self::TrustSecretVarsPut,
     ];
 
     pub fn policy(self) -> CatalogOpPolicy {
@@ -402,6 +420,93 @@ impl CatalogOpId {
                     allowed_plain_fields: &["id", "address", "action", "slug", "title", "area"],
                 }
             }
+            Self::TrustSecretVarsPut => CatalogOpPolicy {
+                allow_mac_ui: true,
+                allow_rust_engine: true,
+                audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
+                allowed_plain_fields: &[
+                    "name",
+                    "tag",
+                    "on",
+                    "tier",
+                    "min_tier",
+                    "allowed_modules",
+                    "allowed_hosts",
+                ],
+            },
+            Self::AccessStageSecret => CatalogOpPolicy {
+                allow_mac_ui: true,
+                allow_rust_engine: true,
+                audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
+                allowed_plain_fields: &[
+                    "resolution_id",
+                    "stage_id",
+                    "system",
+                    "name",
+                    "tier",
+                    "payload_sha256",
+                ],
+            },
+            Self::WorkspaceChannelsPut => CatalogOpPolicy {
+                allow_mac_ui: true,
+                allow_rust_engine: true,
+                audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
+                allowed_plain_fields: &[
+                    "id",
+                    "kind",
+                    "label",
+                    "status",
+                    "config_version",
+                    "config_sha256",
+                    "card_id",
+                ],
+            },
+            Self::WorkspaceSourcesPut => CatalogOpPolicy {
+                allow_mac_ui: true,
+                allow_rust_engine: true,
+                audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
+                allowed_plain_fields: &[
+                    "id",
+                    "kind",
+                    "scope",
+                    "machine_id",
+                    "account",
+                    "bundle_slug",
+                    "source_key_hmac",
+                    "expected_version",
+                ],
+            },
+            Self::BundlesPut => CatalogOpPolicy {
+                allow_mac_ui: true,
+                allow_rust_engine: true,
+                audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
+                allowed_plain_fields: &[
+                    "slug",
+                    "label",
+                    "tier",
+                    "lease_mode",
+                    "version",
+                    "payload_sha256",
+                    "system",
+                    "medium",
+                    "identity_kind",
+                    "subject_user_id",
+                    "traits",
+                    "tags",
+                ],
+            },
+            Self::TrustAccountsPut => CatalogOpPolicy {
+                allow_mac_ui: true,
+                allow_rust_engine: true,
+                audience: AudienceClass::WorkspaceSealed,
+                hosted_judge: false,
+                allowed_plain_fields: &[],
+            },
             Self::DraftsMissing | Self::DraftsImprove => CatalogOpPolicy {
                 allow_mac_ui: true,
                 allow_rust_engine: false,

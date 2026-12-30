@@ -20,7 +20,8 @@ public final class GuardPasteHotkeyController {
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRef: EventHotKeyRef?
-    private var activeUIPID: pid_t?
+    private var trackedUIPIDs: Set<pid_t> = []
+    private var observingFrontmost = false
     private var lastWriteTimestamp: Date = .distantPast
     private var onPastePush: (@MainActor (GuardPastePushPayload) -> Void)?
     private var onRegisterFileAttachment: (@MainActor (URL) -> UUID?)?
@@ -67,24 +68,58 @@ public final class GuardPasteHotkeyController {
         registerAttachment: @escaping @MainActor (URL) -> UUID?,
         onPastePush: @escaping @MainActor (GuardPastePushPayload) -> Void
     ) {
-        self.activeUIPID = lockedUIPID
+        addObservedPeer(
+            pid: lockedUIPID,
+            registerAttachment: registerAttachment,
+            onPastePush: onPastePush
+        )
+    }
+
+    /// Registers an additional locked UI peer PID without clobbering existing peers
+    /// or duplicating the `NSWorkspace` activation observer.
+    public func addObservedPeer(
+        pid: pid_t,
+        registerAttachment: @escaping @MainActor (URL) -> UUID?,
+        onPastePush: @escaping @MainActor (GuardPastePushPayload) -> Void
+    ) {
+        trackedUIPIDs.insert(pid)
         self.onRegisterFileAttachment = registerAttachment
         self.onPastePush = onPastePush
 
-        let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(
-            self,
-            selector: #selector(handleAppActivation(_:)),
-            name: NSWorkspace.didActivateApplicationNotification,
-            object: nil
-        )
+        if !observingFrontmost {
+            observingFrontmost = true
+            let nc = NSWorkspace.shared.notificationCenter
+            nc.addObserver(
+                self,
+                selector: #selector(handleAppActivation(_:)),
+                name: NSWorkspace.didActivateApplicationNotification,
+                object: nil
+            )
+        }
         syncRegistration(frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
 
+    /// Removes a disconnected peer PID and unregisters the hotkey if no tracked peer is frontmost.
+    public func removeObservedPeer(pid: pid_t) {
+        trackedUIPIDs.remove(pid)
+        if trackedUIPIDs.isEmpty {
+            stop()
+        } else {
+            syncRegistration(frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        }
+    }
+
+    public var observedPeerPIDs: Set<pid_t> {
+        trackedUIPIDs
+    }
+
     public func stop() {
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        if observingFrontmost {
+            NSWorkspace.shared.notificationCenter.removeObserver(self)
+            observingFrontmost = false
+        }
         unregisterHotkey()
-        activeUIPID = nil
+        trackedUIPIDs.removeAll()
     }
 
     @objc private func handleAppActivation(_ note: Notification) {
@@ -93,15 +128,11 @@ public final class GuardPasteHotkeyController {
     }
 
     private func syncRegistration(frontmostPID: pid_t?) {
-        guard let target = activeUIPID else {
+        guard let front = frontmostPID, trackedUIPIDs.contains(front) else {
             unregisterHotkey()
             return
         }
-        if frontmostPID == target {
-            registerHotkeyIfNeeded()
-        } else {
-            unregisterHotkey()
-        }
+        registerHotkeyIfNeeded()
     }
 
     private func registerHotkeyIfNeeded() {
@@ -151,8 +182,8 @@ public final class GuardPasteHotkeyController {
     }
 
     private func handleCmdVTriggered() {
-        guard let target = activeUIPID,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == target else {
+        guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              trackedUIPIDs.contains(front) else {
             return
         }
         let register = onRegisterFileAttachment ?? { _ in nil }

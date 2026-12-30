@@ -134,11 +134,13 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
   if grep -F "umask(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "URLSession" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "verified-local-chain" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'answerPayload["response"] = preSigned' "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "peerEffectiveUID" "$DAEMON_HOST_SWIFT" >/dev/null \
-    || ! grep -F "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT" >/dev/null; then
+    || ! grep -F "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "sealCardAnswer" "$DAEMON_HOST_SWIFT" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("GuardDaemonHost must avoid umask(), URLSession, and fabricated chain heads while enforcing bindUnixSocket, peerEffectiveUID, and SteeryGuardEgressClient")
+    STATIC_NOTES+=("GuardDaemonHost must avoid umask(), URLSession, pre-signed response pass-through, and fabricated chain heads while enforcing bindUnixSocket, peerEffectiveUID, sealCardAnswer, and SteeryGuardEgressClient")
   fi
 fi
 GUARD_BIN_MAIN="$ROOT/crates/steery-guard-bin/src/main.rs"
@@ -171,10 +173,12 @@ if [ -f "$GUARD_CORE_EGRESS" ]; then
   if ! grep -F "is_loopback_url" "$GUARD_CORE_EGRESS" >/dev/null \
     || ! grep -F "env_clear()" "$GUARD_CORE_EGRESS" >/dev/null \
     || ! grep -F '"-q"' "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "parse_uncompressed_sec1_p256" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "validate_sealed_zk_field" "$GUARD_CORE_EGRESS" >/dev/null \
     || grep -F "wait_with_output()" "$GUARD_CORE_EGRESS" >/dev/null \
     || grep -F 'let curl_bin = "curl"' "$GUARD_CORE_EGRESS" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-core egress.rs missing loopback HTTP guard, curl -q/env_clear, streaming cap, or absolute curl path")
+    STATIC_NOTES+=("steery-guard-core egress.rs missing loopback HTTP guard, curl -q/env_clear, streaming cap, P-256/WRK_e card-answer verification, or absolute curl path")
   fi
 fi
 if [ -f "$AIRLOCK_SWIFT" ]; then

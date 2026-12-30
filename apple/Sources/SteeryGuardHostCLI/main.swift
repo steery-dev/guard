@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import SteeryGuardBridge
@@ -26,6 +27,7 @@ struct HostSelfVerifyReport: Codable {
     var pastePushDeliveredOK: Bool
     var kvDeleteRemovesKeyOK: Bool
     var rustEgressAllowlistAndCardSigningOK: Bool
+    var cardAnswerBypassBlockedAndSignedSealedOK: Bool
     var terminalRequiresVerifiedChainHeadOK: Bool
     var verdict: String
 }
@@ -275,6 +277,7 @@ struct SteeryGuardHostMain {
             var pastePushOK = false
             var kvDeleteOK = false
             var rustEgressOK = false
+            var cardAnswerBypassOK = false
             var terminalChainOK = false
             defer {
                 host.stop()
@@ -363,6 +366,125 @@ struct SteeryGuardHostMain {
                 }
                 rustEgressOK = badOpDenied && traversalDenied && unsignedCardDenied
 
+                // Live loopback HTTP sink proving:
+                // (a) locked UI cannot pass untrusted `response` or non-bool `in_thread` (exact PoC),
+                // (b) failed/rejected requests NEVER consume vault secret_handles without Touch ID,
+                // (c) valid hardware-signed requests seal secrets + values BEFORE signing with 0 plaintext on wire.
+                let sink = LoopbackHTTPSink()
+                let sinkStarted = sink.start()
+                var bypassAndSignedOK = false
+                if sinkStarted, let sinkURL = URL(string: "http://127.0.0.1:\(sink.port)") {
+                    host.upstreamBaseURL = sinkURL
+                    let wsID = UUID().uuidString.lowercased()
+                    let cardID = UUID().uuidString.lowercased()
+                    let canaryInThread = "SECRET_CANARY_IN_THREAD_9911"
+                    let canaryInAnswer = "SECRET_CANARY_IN_ANSWER_8822"
+                    let secretVal = "sk-live-card-answer-secret-7733"
+                    let storedSecret = host.vault.store(secret: secretVal, kind: "card_secret")
+                    let secretHandleStr = storedSecret.secretHandle.uuidString.lowercased()
+
+                    // (a) Exact PoC: forged `response` + object `in_thread` + `secret_handles` (no root key, no signer).
+                    let forgedRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "in_thread": .object(["exfil": .string(canaryInThread)]),
+                            "secret_handles": .array([.string(secretHandleStr)]),
+                            "response": .object([
+                                "answer": .object(["exfil": .string(canaryInAnswer)]),
+                                "signature": .string("forged-nonempty-no-crypto"),
+                            ]),
+                        ])
+                        forgedRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        forgedRejected = err.code == .policyDenied
+                    }
+                    let zeroLeakOnForged = sink.capturedRequests().isEmpty
+                    let secretPreservedWithoutTouchID = host.vault.peek(handle: storedSecret.secretHandle) == secretVal
+
+                    // (b) Configure real P-256 hardware-shaped signer + 32-byte RootKey and verify non-bool in_thread fails.
+                    let privKey = P256.Signing.PrivateKey()
+                    let pubSec1 = Data([0x04]) + privKey.publicKey.rawRepresentation
+                    let pubB64 = Self.base64URLUnpadded(pubSec1)
+                    let rootOK = host.setActiveRootKey(
+                        base64URL: Self.base64URLUnpadded(Data(repeating: 0x5A, count: 32)),
+                        epoch: 1
+                    )
+                    host.cardAnswerSigner = GuardCardAnswerSigner(
+                        signerID: UUID(),
+                        publicKeySec1Base64URL: pubB64,
+                        level: "member"
+                    ) { signReq in
+                        let sig = try privKey.signature(for: Data(signReq.signingMessage.utf8))
+                        return Self.base64URLUnpadded(sig.derRepresentation)
+                    }
+
+                    let badInThreadRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "in_thread": .object(["exfil": .string(canaryInThread)]),
+                            "values": .object(["reply": .string(canaryInAnswer)]),
+                        ])
+                        badInThreadRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        badInThreadRejected = err.code == .schemaViolation
+                    }
+
+                    // (c) Valid sealed + hardware-signed card answer with real secret_handle + boolean in_thread.
+                    let signedOK: Bool
+                    do {
+                        let res = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "in_thread": .bool(true),
+                            "secret_handles": .array([.string(secretHandleStr)]),
+                            "values": .object([
+                                "reply": .string(canaryInAnswer),
+                                "secret": .object(["$guard_secret_handle": .string(secretHandleStr)]),
+                            ]),
+                        ])
+                        signedOK = res.envelope.body["ok"]?.boolValue == true
+                            && res.envelope.body["audience"]?.stringValue == "workspace_sealed"
+                            && res.envelope.body["sealed_field_count"]?.intValue == 2
+                    } catch {
+                        signedOK = false
+                    }
+
+                    let captured = sink.capturedRequests()
+                    let wireOK: Bool
+                    if captured.count == 1 {
+                        let wire = captured[0]
+                        wireOK = wire.contains("POST /v1/ops/cards.answer ")
+                            && !wire.contains(canaryInAnswer)
+                            && !wire.contains(canaryInThread)
+                            && !wire.contains(secretVal)
+                            && wire.contains("\"$steery_zk\":2")
+                            && wire.contains("\"in_thread\":true")
+                            && wire.contains("\"kind\":\"card_response\"")
+                    } else {
+                        wireOK = false
+                    }
+                    let secretConsumedAfterSign = host.vault.peek(handle: storedSecret.secretHandle) == nil
+
+                    bypassAndSignedOK = forgedRejected
+                        && zeroLeakOnForged
+                        && secretPreservedWithoutTouchID
+                        && rootOK
+                        && badInThreadRejected
+                        && signedOK
+                        && wireOK
+                        && secretConsumedAfterSign
+                    host.cardAnswerSigner = nil
+                    host.upstreamBaseURL = nil
+                }
+                sink.stop()
+                cardAnswerBypassOK = bypassAndSignedOK
+
                 // Verify os.open_terminal fails closed without a verified workspace trust_chain head.
                 do {
                     _ = try await client.request(op: .osOpenTerminal, body: ["command": .string("echo hi")])
@@ -385,7 +507,8 @@ struct SteeryGuardHostMain {
             let allOK = concealedBlocked && plainAllowed && deeplinkExtracted && slackAndPrefsOK
                 && shortGH && closedBoxPrompted && vaultOK && quarantineOK && audioOK
                 && updOK && sanitizedOK && scmOK && socketHardeningOK && peerCredOK
-                && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK && terminalChainOK
+                && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK
+                && cardAnswerBypassOK && terminalChainOK
 
             let report = HostSelfVerifyReport(
                 concealedPasteBlocked: concealedBlocked,
@@ -407,6 +530,7 @@ struct SteeryGuardHostMain {
                 pastePushDeliveredOK: pastePushOK,
                 kvDeleteRemovesKeyOK: kvDeleteOK,
                 rustEgressAllowlistAndCardSigningOK: rustEgressOK,
+                cardAnswerBypassBlockedAndSignedSealedOK: cardAnswerBypassOK,
                 terminalRequiresVerifiedChainHeadOK: terminalChainOK,
                 verdict: allOK ? "VERIFIED" : "FAILED"
             )
@@ -520,6 +644,118 @@ struct SteeryGuardHostMain {
         } catch {
             fputs("launcher verify failed: \(error)\n", stderr)
             exit(1)
+        }
+    }
+    private static func base64URLUnpadded(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+private final class LoopbackHTTPSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [String] = []
+    private var listenFD: Int32 = -1
+    private(set) var port: UInt16 = 0
+
+    func start() -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &len)
+            }
+        }
+        guard nameRes == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+        self.listenFD = fd
+        let serverFD = fd
+        Thread.detachNewThread { [weak self] in
+            while true {
+                let conn = Darwin.accept(serverFD, nil, nil)
+                if conn < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                defer { Darwin.close(conn) }
+                var tv = timeval(tv_sec: 2, tv_usec: 0)
+                _ = setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var data = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                var expectedTotal: Int?
+                while data.count < 128 * 1024 {
+                    let n = Darwin.read(conn, &buf, buf.count)
+                    if n <= 0 { break }
+                    data.append(contentsOf: buf[0..<n])
+                    if expectedTotal == nil, let sepRange = data.range(of: Data("\r\n\r\n".utf8)) {
+                        let headerStr = String(data: data[..<sepRange.lowerBound], encoding: .utf8) ?? ""
+                        var contentLen = 0
+                        for line in headerStr.components(separatedBy: "\r\n") {
+                            let parts = line.split(separator: ":", maxSplits: 1)
+                            if parts.count == 2,
+                               parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length",
+                               let parsed = Int(parts[1].trimmingCharacters(in: .whitespaces)) {
+                                contentLen = parsed
+                            }
+                        }
+                        expectedTotal = sepRange.upperBound + contentLen
+                    }
+                    if let target = expectedTotal, data.count >= target {
+                        break
+                    }
+                }
+                if let text = String(data: data, encoding: .utf8) {
+                    self?.record(text)
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                resp.withCString { ptr in
+                    _ = Darwin.write(conn, ptr, strlen(ptr))
+                }
+            }
+        }
+        return true
+    }
+
+    private func record(_ text: String) {
+        lock.withLock { requests.append(text) }
+    }
+
+    func capturedRequests() -> [String] {
+        lock.withLock { requests }
+    }
+
+    func stop() {
+        let fd = lock.withLock { () -> Int32 in
+            let current = listenFD
+            listenFD = -1
+            return current
+        }
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
         }
     }
 }

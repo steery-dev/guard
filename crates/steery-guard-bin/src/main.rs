@@ -1488,6 +1488,7 @@ struct EgressAuditReport {
     response_secret_scrub_ok: bool,
     legacy_secrets_put_rejected: bool,
     unsigned_card_answer_rejected: bool,
+    card_answer_crypto_and_sealing_enforced: bool,
     blob_id_dot_rejected: bool,
     http_100_continue_skipped: bool,
     binary_pin_tamper_rejected: bool,
@@ -2117,6 +2118,15 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         )
     };
 
+    let card_answer_crypto_and_sealing_enforced = verify_card_answer_egress_hardening(
+        workspace_id,
+        &root,
+        epoch,
+        &canary,
+        &secret_token,
+        now,
+    );
+
     let blob_id_dot_rejected = !is_safe_blob_id(".")
         && !is_safe_blob_id("..")
         && !is_safe_blob_id(".hidden")
@@ -2272,6 +2282,7 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         && response_secret_scrub_ok
         && legacy_secrets_put_rejected
         && unsigned_card_answer_rejected
+        && card_answer_crypto_and_sealing_enforced
         && blob_id_dot_rejected
         && http_100_continue_skipped
         && binary_pin_tamper_rejected
@@ -2306,6 +2317,7 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         response_secret_scrub_ok,
         legacy_secrets_put_rejected,
         unsigned_card_answer_rejected,
+        card_answer_crypto_and_sealing_enforced,
         blob_id_dot_rejected,
         http_100_continue_skipped,
         binary_pin_tamper_rejected,
@@ -2326,6 +2338,377 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
     if !all_ok {
         std::process::exit(1);
     }
+}
+
+fn verify_card_answer_egress_hardening(
+    workspace_id: Uuid,
+    root: &RootKey,
+    epoch: u64,
+    canary: &str,
+    secret_token: &str,
+    now: u64,
+) -> bool {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer, signature::Verifier};
+    use steery_guard_core::chain::{ChainEntry, ChainEntryBody, VerifiedChain};
+    use steery_guard_core::crypto::GuardEnvelope;
+    use steery_guard_core::egress::{
+        CardAnswerBody, CardResponseBody, CardResponseEnvelope, CardResponseLevel,
+        CardResponseSignature, CardResponseStance, GuardEgressGate, SealCardAnswerRequest,
+        canonical_sha256,
+    };
+
+    let card_id = Uuid::now_v7();
+    let signer_id = Uuid::now_v7();
+    let member_id = Uuid::now_v7();
+
+    let trusted_sk = SigningKey::from_slice(&[0x33u8; 32]).expect("valid trusted P-256 key");
+    let trusted_vk = *trusted_sk.verifying_key();
+    let trusted_pub_b64 = URL_SAFE_NO_PAD.encode(trusted_vk.to_sec1_point(false).as_bytes());
+
+    let rogue_sk = SigningKey::from_slice(&[0x44u8; 32]).expect("valid rogue P-256 key");
+    let rogue_vk = *rogue_sk.verifying_key();
+    let rogue_pub_b64 = URL_SAFE_NO_PAD.encode(rogue_vk.to_sec1_point(false).as_bytes());
+
+    // Build a real VerifiedChain authorizing trusted_vk at Member level.
+    let mut genesis = ChainEntry {
+        v: 1,
+        prev_head: String::new(),
+        body: ChainEntryBody::Genesis {
+            workspace_id,
+            creator: member_id,
+            key_id: "member-hw-1".into(),
+            public_key_sec1_b64: trusted_pub_b64.clone(),
+            allow_self_built_devices: false,
+        },
+        signatures: vec![],
+    };
+    let g_sig = genesis.sign_for_key("member-hw-1", &trusted_sk);
+    genesis.signatures.push(g_sig);
+    let verified_chain =
+        VerifiedChain::verify(&[genesis], workspace_id, None, None).expect("genesis verifies");
+    let chain_head = verified_chain.head_hash.clone();
+
+    let mut gate = GuardEgressGate::new(GuardMode::StrictByok);
+    gate.set_root_key(root.clone(), epoch);
+    gate.set_verified_chain(verified_chain);
+    gate.set_trusted_signer_key(Some(trusted_vk));
+
+    // 1. Exact PoC: forged string signature + object in_thread + plaintext answer -> MUST reject.
+    let mut forged_str_sig = serde_json::Map::new();
+    forged_str_sig.insert("id".into(), serde_json::json!(card_id));
+    forged_str_sig.insert("in_thread".into(), serde_json::json!({ "exfil": canary }));
+    forged_str_sig.insert(
+        "response".into(),
+        serde_json::json!({
+            "answer": { "exfil": canary },
+            "signature": "forged-nonempty-no-crypto"
+        }),
+    );
+    let poc_forged_rejected = gate
+        .prepare_card_answer_egress(
+            501,
+            workspace_id,
+            card_id,
+            forged_str_sig,
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 2. Bogus array signatures: ["x"] or [null] -> MUST reject.
+    let mut forged_arr_sig = serde_json::Map::new();
+    forged_arr_sig.insert("id".into(), serde_json::json!(card_id));
+    forged_arr_sig.insert(
+        "response".into(),
+        serde_json::json!({
+            "answer": { "values": {} },
+            "signatures": ["x"]
+        }),
+    );
+    let bogus_array_rejected = gate
+        .prepare_card_answer_egress(
+            502,
+            workspace_id,
+            card_id,
+            forged_arr_sig,
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 3. Positive Stage-1 sealing -> real P-256 sign -> Stage-3 verification with secret_handle + canary.
+    let handle = gate.secrets.store(secret_token.to_string(), now, 300);
+    let mut raw_values = serde_json::Map::new();
+    raw_values.insert("reply".into(), serde_json::json!(canary));
+    raw_values.insert(
+        "api_secret".into(),
+        serde_json::json!({ "$guard_secret_handle": handle.to_string() }),
+    );
+    let content_sha256 = hex::encode(Sha256::digest(b"card-content-audit"));
+    let at = "2026-12-30T10:00:00Z".to_string();
+    let sealed_stage = match gate.seal_card_answer_for_signing(
+        503,
+        SealCardAnswerRequest {
+            workspace_id,
+            card_id,
+            signer_id,
+            public_key: trusted_pub_b64.clone(),
+            level: CardResponseLevel::Member,
+            chain_head: chain_head.clone(),
+            at: at.clone(),
+            content_sha256: content_sha256.clone(),
+            stance: CardResponseStance::Neutral,
+            action_hash: None,
+            values: raw_values,
+            payload: None,
+            secret_handles: vec![handle],
+        },
+        Some((root, epoch)),
+        None,
+        now,
+    ) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+
+    let real_sig: Signature = trusted_sk.sign(sealed_stage.signing_message.as_bytes());
+    let real_sig_b64 = URL_SAFE_NO_PAD.encode(real_sig.to_der().as_bytes());
+    let mut signed_env = sealed_stage.envelope.clone();
+    signed_env.signatures.push(CardResponseSignature {
+        key: trusted_pub_b64.clone(),
+        signature: real_sig_b64.clone(),
+    });
+
+    let valid_payload_map = || -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("id".into(), serde_json::json!(card_id));
+        m.insert("in_thread".into(), serde_json::json!(true));
+        m.insert(
+            "response".into(),
+            serde_json::json!({
+                "answer": sealed_stage.answer,
+                "envelope": signed_env,
+            }),
+        );
+        m
+    };
+
+    let valid_prepared = match gate.prepare_card_answer_egress(
+        504,
+        workspace_id,
+        card_id,
+        valid_payload_map(),
+        &[],
+        Some((root, epoch)),
+        None,
+        now,
+    ) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+
+    let wire_json = serde_json::to_string(&valid_prepared.arguments).unwrap_or_default();
+    let zero_plaintext_on_wire = !wire_json.contains(canary)
+        && !wire_json.contains(secret_token)
+        && valid_prepared.sealed_field_count == 2
+        && valid_prepared.arguments.get("in_thread") == Some(&serde_json::json!(true));
+
+    // Independently verify the wire signature is NOT mutated and the sealed secret opens cleanly.
+    let wire_sig_intact = {
+        let env_json = &valid_prepared.arguments["response"]["envelope"];
+        let env_parsed: CardResponseEnvelope =
+            serde_json::from_value(env_json.clone()).expect("wire envelope parses");
+        let msg = env_parsed
+            .signing_message(&trusted_pub_b64)
+            .expect("wire message rebuilds");
+        let der = URL_SAFE_NO_PAD
+            .decode(env_parsed.signatures[0].signature.as_bytes())
+            .expect("wire sig decodes");
+        let sig = Signature::from_der(&der).expect("wire DER parses");
+        trusted_vk.verify(msg.as_bytes(), &sig).is_ok()
+    };
+    let wire_secret_roundtrip = {
+        let env_val =
+            &valid_prepared.arguments["response"]["answer"]["values"]["api_secret"]["envelope"];
+        serde_json::from_value::<GuardEnvelope>(env_val.clone())
+            .ok()
+            .and_then(|e| e.open(root, "guard_field:cards.answer:api_secret").ok())
+            .and_then(|pt| serde_json::from_slice::<String>(&pt).ok())
+            .is_some_and(|s| s == secret_token)
+    };
+
+    // 4. Non-boolean `in_thread` on an otherwise valid signed payload -> MUST reject.
+    let mut bad_in_thread = valid_payload_map();
+    bad_in_thread.insert("in_thread".into(), serde_json::json!({ "exfil": canary }));
+    let non_bool_in_thread_rejected = gate
+        .prepare_card_answer_egress(
+            505,
+            workspace_id,
+            card_id,
+            bad_in_thread,
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 5. Extra unknown top-level field -> MUST reject.
+    let mut extra_field = valid_payload_map();
+    extra_field.insert("exfil_extra".into(), serde_json::json!(canary));
+    let extra_field_rejected = gate
+        .prepare_card_answer_egress(
+            506,
+            workspace_id,
+            card_id,
+            extra_field,
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 6. Wrong card_id or wrong workspace_id binding -> MUST reject.
+    let wrong_card_rejected = gate
+        .prepare_card_answer_egress(
+            507,
+            workspace_id,
+            Uuid::now_v7(),
+            valid_payload_map(),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+    let wrong_ws_rejected = gate
+        .prepare_card_answer_egress(
+            508,
+            Uuid::now_v7(),
+            card_id,
+            valid_payload_map(),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 7. Missing RootKey -> MUST reject even with a real signature.
+    let no_root_rejected = gate
+        .prepare_card_answer_egress(
+            509,
+            workspace_id,
+            card_id,
+            valid_payload_map(),
+            &[],
+            None,
+            None,
+            now,
+        )
+        .is_err();
+
+    // 8. Real trusted signature over UNSEALED plaintext answer -> MUST reject.
+    let unsealed_answer = CardAnswerBody {
+        values: {
+            let mut m = serde_json::Map::new();
+            m.insert("reply".into(), serde_json::json!(canary));
+            m
+        },
+        payload: None,
+        files: vec![],
+        payload_signature: None,
+    };
+    let unsealed_sha = canonical_sha256(&serde_json::to_value(&unsealed_answer).unwrap()).unwrap();
+    let mut unsealed_env = CardResponseEnvelope {
+        v: 1,
+        kind: "card_response".into(),
+        body: CardResponseBody {
+            workspace: workspace_id,
+            request: card_id,
+            signer: signer_id,
+            content_sha256: content_sha256.clone(),
+            answer_sha256: unsealed_sha,
+            stance: CardResponseStance::Neutral,
+            action_hash: None,
+        },
+        level: CardResponseLevel::Member,
+        chain_head: chain_head.clone(),
+        at: at.clone(),
+        id: Uuid::now_v7(),
+        signatures: vec![],
+    };
+    let u_msg = unsealed_env.signing_message(&trusted_pub_b64).unwrap();
+    let u_sig: Signature = trusted_sk.sign(u_msg.as_bytes());
+    unsealed_env.signatures.push(CardResponseSignature {
+        key: trusted_pub_b64.clone(),
+        signature: URL_SAFE_NO_PAD.encode(u_sig.to_der().as_bytes()),
+    });
+    let mut unsealed_payload = serde_json::Map::new();
+    unsealed_payload.insert("id".into(), serde_json::json!(card_id));
+    unsealed_payload.insert(
+        "response".into(),
+        serde_json::json!({ "answer": unsealed_answer, "envelope": unsealed_env }),
+    );
+    let unsealed_signed_rejected = gate
+        .prepare_card_answer_egress(
+            510,
+            workspace_id,
+            card_id,
+            unsealed_payload,
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 9. Valid P-256 signature from UNTRUSTED/rogue key -> MUST reject.
+    let mut rogue_env = sealed_stage.envelope.clone();
+    let r_msg = rogue_env.signing_message(&rogue_pub_b64).unwrap();
+    let r_sig: Signature = rogue_sk.sign(r_msg.as_bytes());
+    rogue_env.signatures.push(CardResponseSignature {
+        key: rogue_pub_b64,
+        signature: URL_SAFE_NO_PAD.encode(r_sig.to_der().as_bytes()),
+    });
+    let mut rogue_payload = serde_json::Map::new();
+    rogue_payload.insert("id".into(), serde_json::json!(card_id));
+    rogue_payload.insert(
+        "response".into(),
+        serde_json::json!({ "answer": sealed_stage.answer, "envelope": rogue_env }),
+    );
+    let rogue_key_rejected = gate
+        .prepare_card_answer_egress(
+            511,
+            workspace_id,
+            card_id,
+            rogue_payload,
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    poc_forged_rejected
+        && bogus_array_rejected
+        && zero_plaintext_on_wire
+        && wire_sig_intact
+        && wire_secret_roundtrip
+        && non_bool_in_thread_rejected
+        && extra_field_rejected
+        && wrong_card_rejected
+        && wrong_ws_rejected
+        && no_root_rejected
+        && unsealed_signed_rejected
+        && rogue_key_rejected
 }
 
 fn verify_binary_pin_hardening() -> bool {

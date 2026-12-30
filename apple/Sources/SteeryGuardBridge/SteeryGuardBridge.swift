@@ -182,6 +182,124 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func setTrustedSignerKey(base64URL: String?) -> Bool {
+        lock.withLock {
+            guard let h = rawHandle else { return false }
+            let out = withOptionalCString(base64URL) { kPtr in
+                takeOwnedString(steery_guard_egress_set_trusted_signer_key(h, kPtr))
+            }
+            return out.contains("\"ok\":true")
+        }
+    }
+
+    public func setVerifiedChain(
+        entriesJSON: String,
+        expectedWorkspaceID: String,
+        pinnedGenesis: String? = nil,
+        pinnedHead: String? = nil
+    ) throws -> SteeryGuardCoreFFI.ChainVerificationResult {
+        let out: String = lock.withLock {
+            guard let h = rawHandle else { return "{\"ok\":false,\"error\":\"egress handle is null\"}" }
+            return entriesJSON.withCString { ePtr in
+                expectedWorkspaceID.withCString { wPtr in
+                    withOptionalCString(pinnedGenesis) { gPtr in
+                        withOptionalCString(pinnedHead) { hPtr in
+                            takeOwnedString(
+                                steery_guard_egress_set_verified_chain_json(h, ePtr, wPtr, gPtr, hPtr)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        guard let data = out.data(using: .utf8) else {
+            return SteeryGuardCoreFFI.ChainVerificationResult(
+                ok: false,
+                workspaceId: nil,
+                genesisHash: nil,
+                headHash: nil,
+                allowSelfBuiltDevices: nil,
+                liveKeyCount: nil,
+                error: "invalid UTF-8 from Rust chain verifier"
+            )
+        }
+        return try JSONDecoder().decode(SteeryGuardCoreFFI.ChainVerificationResult.self, from: data)
+    }
+
+    public func sealCardAnswer(
+        reqID: UInt64,
+        workspaceID: String,
+        cardID: String,
+        signerID: String,
+        publicKey: String,
+        level: String,
+        chainHead: String,
+        at: String,
+        contentSha256: String,
+        stance: String,
+        actionHash: String? = nil,
+        values: [String: GuardJSONValue],
+        payload: GuardJSONValue? = nil,
+        secretHandles: [String] = [],
+        resolvedSecrets: [String: String] = [:]
+    ) -> GuardWireEnvelope {
+        var reqObj: [String: GuardJSONValue] = [
+            "workspace_id": .string(workspaceID),
+            "card_id": .string(cardID),
+            "signer_id": .string(signerID),
+            "public_key": .string(publicKey),
+            "level": .string(level),
+            "chain_head": .string(chainHead),
+            "at": .string(at),
+            "content_sha256": .string(contentSha256),
+            "stance": .string(stance),
+            "values": .object(values),
+            "secret_handles": .array(secretHandles.map { .string($0) }),
+        ]
+        if let actionHash {
+            reqObj["action_hash"] = .string(actionHash)
+        }
+        if let payload {
+            reqObj["payload"] = payload
+        }
+        guard let reqData = try? JSONEncoder().encode(reqObj),
+              let reqJSON = String(data: reqData, encoding: .utf8) else {
+            return GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode seal card answer request"
+            )
+        }
+        let secretsJSON: String?
+        if resolvedSecrets.isEmpty {
+            secretsJSON = nil
+        } else if let sData = try? JSONEncoder().encode(resolvedSecrets),
+                  let sStr = String(data: sData, encoding: .utf8) {
+            secretsJSON = sStr
+        } else {
+            return GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode resolved secrets"
+            )
+        }
+
+        let rawReply: String = lock.withLock {
+            guard let h = rawHandle else { return "" }
+            return reqJSON.withCString { reqPtr in
+                withOptionalCString(secretsJSON) { secPtr in
+                    takeOwnedString(
+                        steery_guard_egress_seal_card_answer_json(h, reqID, reqPtr, secPtr)
+                    )
+                }
+            }
+        }
+        return decodeEnvelope(rawReply, reqID: reqID, fallbackOp: GuardIpcOp.trustRequestCardAnswer.rawValue)
+    }
+
     public func executeCatalogCall(
         role: GuardTargetRole,
         reqID: UInt64,
@@ -233,15 +351,12 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
         reqID: UInt64,
         workspaceID: String,
         cardID: String,
-        payload: [String: GuardJSONValue],
-        secretHandles: [String] = [],
-        resolvedSecrets: [String: String] = [:]
+        payload: [String: GuardJSONValue]
     ) -> GuardWireEnvelope {
         let reqObj: [String: GuardJSONValue] = [
             "workspace_id": .string(workspaceID),
             "card_id": .string(cardID),
             "payload": .object(payload),
-            "secret_handles": .array(secretHandles.map { .string($0) }),
         ]
         guard let reqData = try? JSONEncoder().encode(reqObj),
               let reqJSON = String(data: reqData, encoding: .utf8) else {
@@ -252,31 +367,15 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
                 message: "failed to encode card answer request"
             )
         }
-        let secretsJSON: String?
-        if resolvedSecrets.isEmpty {
-            secretsJSON = nil
-        } else if let sData = try? JSONEncoder().encode(resolvedSecrets),
-                  let sStr = String(data: sData, encoding: .utf8) {
-            secretsJSON = sStr
-        } else {
-            return GuardWireEnvelope.error(
-                id: reqID,
-                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
-                code: .schemaViolation,
-                message: "failed to encode resolved secrets"
-            )
-        }
 
         let rawReply: String = lock.withLock {
             guard let h = rawHandle else {
                 return ""
             }
             return reqJSON.withCString { reqPtr in
-                withOptionalCString(secretsJSON) { secPtr in
-                    takeOwnedString(
-                        steery_guard_egress_execute_card_answer_json(h, reqID, reqPtr, secPtr)
-                    )
-                }
+                takeOwnedString(
+                    steery_guard_egress_execute_card_answer_json(h, reqID, reqPtr, nil)
+                )
             }
         }
         return decodeEnvelope(rawReply, reqID: reqID, fallbackOp: GuardIpcOp.trustRequestCardAnswer.rawValue)

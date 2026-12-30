@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import SteeryGuardBridge
@@ -99,13 +100,40 @@ public final class GuardPeerConnection: @unchecked Sendable {
 
 /// Signing request passed to the host's hardware Secure Enclave / Touch ID signer when
 /// a locked UI peer submits `trust.request_card_answer`.
+/// `sealedAnswer` and `signingMessage` are produced by Rust `steery-guard-core` AFTER resolving
+/// `secret_handles` and WRK_e-sealing every field so the hardware signature covers the exact
+/// sealed answer bytes sent to `/v1/ops/cards.answer`.
 public struct GuardCardAnswerSignRequest: Sendable {
     public let workspaceID: String
     public let cardID: String
     public let buttonID: String
-    public let values: [String: GuardJSONValue]
+    public let fieldNames: [String]
+    public let secretHandleCount: Int
     public let inThread: Bool?
-    public let pinnedReader: String?
+    public let signingMessage: String
+    public let sealedAnswer: [String: GuardJSONValue]
+    public let unsignedEnvelope: [String: GuardJSONValue]
+}
+
+/// Hardware Touch ID / Secure Enclave card-answer signer configured inside Guard.
+/// Returns a base64url unpadded P-256 ECDSA DER signature over `request.signingMessage`.
+public struct GuardCardAnswerSigner: Sendable {
+    public let signerID: UUID
+    public let publicKeySec1Base64URL: String
+    public let level: String
+    public let sign: @MainActor (GuardCardAnswerSignRequest) async throws -> String
+
+    public init(
+        signerID: UUID,
+        publicKeySec1Base64URL: String,
+        level: String = "member",
+        sign: @escaping @MainActor (GuardCardAnswerSignRequest) async throws -> String
+    ) {
+        self.signerID = signerID
+        self.publicKeySec1Base64URL = publicKeySec1Base64URL
+        self.level = level
+        self.sign = sign
+    }
 }
 
 /// Thread-safe bounded slot counter capping concurrent accepted IPC peer threads.
@@ -161,10 +189,14 @@ public final class GuardDaemonHost {
         }
     }
 
-    /// Optional hardware signer callback producing a Touch ID / Secure Enclave signed
-    /// `AnswerCard.response` object for `trust.request_card_answer`. When unset and the
-    /// incoming request carries no pre-signed `response`, `cards.answer` fails closed.
-    public var cardAnswerSigner: (@MainActor (GuardCardAnswerSignRequest) async throws -> [String: GuardJSONValue])?
+    /// Hardware Touch ID / Secure Enclave signer for `trust.request_card_answer`.
+    /// Untrusted `SteeryUI` peers can NEVER supply pre-signed `response` payloads; when unset,
+    /// `trust.request_card_answer` fails closed before touching the secret vault.
+    public var cardAnswerSigner: GuardCardAnswerSigner? {
+        didSet {
+            _ = egressClient.setTrustedSignerKey(base64URL: cardAnswerSigner?.publicKeySec1Base64URL)
+        }
+    }
 
     /// Real verified `trust_chain` head hash established via Rust `SteeryGuardCoreFFI.verifyChain`.
     /// Required before `os.open_terminal` Touch ID prompts so no fabricated placeholder chain head is shown.
@@ -231,8 +263,9 @@ public final class GuardDaemonHost {
         egressClient.setRootKey(base64URL: base64URL, epoch: epoch)
     }
 
-    /// Verifies a workspace `trust_chain` through Rust `steery-guard-core` and binds its real
-    /// verified head hash for Touch ID confirmation prompts (`os.open_terminal`).
+    /// Verifies a workspace `trust_chain` through Rust `steery-guard-core`, binds it into the
+    /// shared egress gate for `cards.answer` signature authorization, and records its verified
+    /// head hash for Touch ID confirmation prompts.
     @discardableResult
     public func updateVerifiedChain(
         entriesJSON: String,
@@ -240,7 +273,7 @@ public final class GuardDaemonHost {
         pinnedGenesis: String? = nil,
         pinnedHead: String? = nil
     ) throws -> SteeryGuardCoreFFI.ChainVerificationResult {
-        let res = try SteeryGuardCoreFFI.verifyChain(
+        let res = try egressClient.setVerifiedChain(
             entriesJSON: entriesJSON,
             expectedWorkspaceID: expectedWorkspaceID,
             pinnedGenesis: pinnedGenesis,
@@ -610,22 +643,134 @@ public final class GuardDaemonHost {
             )
 
         case .trustRequestCardAnswer:
-            guard let wsID = req.body["workspace_id"]?.stringValue, !wsID.isEmpty,
-                  let cardID = req.body["card_id"]?.stringValue, !cardID.isEmpty else {
+            // Never accept untrusted `response` payloads from a locked SteeryUI peer.
+            if req.body["response"] != nil {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "locked peer cannot supply pre-signed response; Guard seals and hardware-signs card answers"
+                    ),
+                    nil
+                )
+            }
+            let allowedKeys: Set<String> = [
+                "workspace_id",
+                "card_id",
+                "button_id",
+                "values",
+                "payload",
+                "secret_handles",
+                "attachment_ids",
+                "in_thread",
+                "stance",
+                "content_sha256",
+                "action_hash",
+            ]
+            for key in req.body.keys where !allowedKeys.contains(key) {
                 return (
                     GuardWireEnvelope.error(
                         id: req.id,
                         op: req.op,
                         code: .schemaViolation,
-                        message: "trust.request_card_answer requires workspace_id and card_id"
+                        message: "unexpected field `\(key)` in trust.request_card_answer"
                     ),
                     nil
                 )
             }
-            let handles = parseHandleUUIDs(req.body["secret_handles"])
+            guard let wsRaw = req.body["workspace_id"]?.stringValue,
+                  let wsUUID = UUID(uuidString: wsRaw),
+                  let cardRaw = req.body["card_id"]?.stringValue,
+                  let cardUUID = UUID(uuidString: cardRaw) else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .schemaViolation,
+                        message: "trust.request_card_answer requires valid workspace_id and card_id UUIDs"
+                    ),
+                    nil
+                )
+            }
+            guard let rawValues = req.body["values"]?.objectValue else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .schemaViolation,
+                        message: "trust.request_card_answer requires values object"
+                    ),
+                    nil
+                )
+            }
+            let inThread: Bool?
+            if let rawInThread = req.body["in_thread"] {
+                guard case .bool(let b) = rawInThread else {
+                    return (
+                        GuardWireEnvelope.error(
+                            id: req.id,
+                            op: req.op,
+                            code: .schemaViolation,
+                            message: "trust.request_card_answer in_thread must be a boolean"
+                        ),
+                        nil
+                    )
+                }
+                inThread = b
+            } else {
+                inThread = nil
+            }
+            let handles: [UUID]
+            do {
+                handles = try parseStrictHandleUUIDs(req.body["secret_handles"])
+            } catch let err as GuardErrorBody {
+                return (
+                    GuardWireEnvelope(id: req.id, kind: .err, op: .trustRequestCardAnswer, body: err.toJSONBody()),
+                    nil
+                )
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .schemaViolation,
+                        message: "invalid secret_handles array"
+                    ),
+                    nil
+                )
+            }
+            guard let signer = cardAnswerSigner else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "hardware card answer signer is not configured"
+                    ),
+                    nil
+                )
+            }
+
+            let wsID = wsUUID.uuidString.lowercased()
+            let cardID = cardUUID.uuidString.lowercased()
+            let buttonID = req.body["button_id"]?.stringValue ?? ""
+            let stance = req.body["stance"]?.stringValue ?? "neutral"
+            let actionHash = req.body["action_hash"]?.stringValue
+            let rawPayload = req.body["payload"]
+            let contentSha256: String
+            if let providedHash = req.body["content_sha256"]?.stringValue, !providedHash.isEmpty {
+                contentSha256 = providedHash
+            } else {
+                let fallbackCanonical = "{\"button_id\":\"\(buttonID)\",\"card_id\":\"\(cardID)\",\"workspace_id\":\"\(wsID)\"}"
+                let digest = SHA256.hash(data: Data(fallbackCanonical.utf8))
+                contentSha256 = digest.map { String(format: "%02x", $0) }.joined()
+            }
+
+            // Snapshot vault secrets WITHOUT consuming yet so cancelled/failed Touch ID never consumes handles.
             let resolvedSecrets: [String: String]
             do {
-                resolvedSecrets = try takeVaultSecrets(for: handles)
+                resolvedSecrets = try snapshotVaultSecrets(for: handles)
             } catch let err as GuardErrorBody {
                 return (
                     GuardWireEnvelope(id: req.id, kind: .err, op: .trustRequestCardAnswer, body: err.toJSONBody()),
@@ -643,56 +788,98 @@ public final class GuardDaemonHost {
                 )
             }
 
-            // Build canonical hardware-signed `AnswerCard` payload: either use a pre-signed
-            // `response` envelope or invoke the hardware Touch ID / Secure Enclave signer.
-            var answerPayload: [String: GuardJSONValue] = [
-                "id": .string(cardID),
-            ]
-            if let inThread = req.body["in_thread"] {
-                answerPayload["in_thread"] = inThread
-            }
-            if let preSigned = req.body["response"] {
-                answerPayload["response"] = preSigned
-            } else if let signer = cardAnswerSigner {
-                let rawValues = req.body["values"]?.objectValue ?? [:]
-                let signReq = GuardCardAnswerSignRequest(
-                    workspaceID: wsID,
-                    cardID: cardID,
-                    buttonID: req.body["button_id"]?.stringValue ?? "",
-                    values: rawValues,
-                    inThread: req.body["in_thread"]?.boolValue,
-                    pinnedReader: req.body["pinned_reader"]?.stringValue
-                )
-                do {
-                    let signedResponse = try await signer(signReq)
-                    answerPayload["response"] = .object(signedResponse)
-                } catch {
-                    return (
-                        GuardWireEnvelope.error(
-                            id: req.id,
-                            op: req.op,
-                            code: .biometricFailed,
-                            message: "hardware card answer signing failed: \(error.localizedDescription)"
-                        ),
-                        nil
-                    )
-                }
-            }
-            // If no hardware signature was supplied or produced, Rust `executeCardAnswer`
-            // enforces fail-closed POLICY_DENIED (never posting an unsigned card answer).
             let handleStrings = handles.map { $0.uuidString.lowercased() }
+            let chainHead = verifiedChainHeadHash ?? ""
+            let atStamp = Self.formatRFC3339UTC(Date())
             let client = self.egressClient
             let reqID = req.id
+
+            // Stage 1: Resolve secrets & WRK_e-seal EVERY answer field in Rust BEFORE hardware signing.
+            let sealReply = await Task.detached(priority: .userInitiated) {
+                client.sealCardAnswer(
+                    reqID: reqID,
+                    workspaceID: wsID,
+                    cardID: cardID,
+                    signerID: signer.signerID.uuidString.lowercased(),
+                    publicKey: signer.publicKeySec1Base64URL,
+                    level: signer.level,
+                    chainHead: chainHead,
+                    at: atStamp,
+                    contentSha256: contentSha256,
+                    stance: stance,
+                    actionHash: actionHash,
+                    values: rawValues,
+                    payload: rawPayload,
+                    secretHandles: handleStrings,
+                    resolvedSecrets: resolvedSecrets
+                )
+            }.value
+            guard sealReply.kind == .res,
+                  let sealedAnswer = sealReply.body["answer"]?.objectValue,
+                  var unsignedEnvelope = sealReply.body["envelope"]?.objectValue,
+                  let signingMessage = sealReply.body["signing_message"]?.stringValue else {
+                return (sealReply, nil)
+            }
+
+            // Stage 2: Hardware Touch ID / Secure Enclave sign over the sealed answer's steery.trust.v1 message.
+            let signReq = GuardCardAnswerSignRequest(
+                workspaceID: wsID,
+                cardID: cardID,
+                buttonID: buttonID,
+                fieldNames: rawValues.keys.sorted(),
+                secretHandleCount: handles.count,
+                inThread: inThread,
+                signingMessage: signingMessage,
+                sealedAnswer: sealedAnswer,
+                unsignedEnvelope: unsignedEnvelope
+            )
+            let derSignature: String
+            do {
+                derSignature = try await signer.sign(signReq)
+            } catch {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .biometricFailed,
+                        message: "hardware card answer signing failed: \(error.localizedDescription)"
+                    ),
+                    nil
+                )
+            }
+
+            unsignedEnvelope["signatures"] = .array([
+                .object([
+                    "key": .string(signer.publicKeySec1Base64URL),
+                    "signature": .string(derSignature),
+                ]),
+            ])
+            var answerPayload: [String: GuardJSONValue] = [
+                "id": .string(cardID),
+                "response": .object([
+                    "answer": .object(sealedAnswer),
+                    "envelope": .object(unsignedEnvelope),
+                ]),
+            ]
+            if let inThread {
+                answerPayload["in_thread"] = .bool(inThread)
+            }
+
+            // Stage 3: Rust re-verifies strict AnswerCard schema, WRK_e AEAD envelopes, workspace/card
+            // binding, and P-256 ECDSA signature against verified chain / trusted signer key before HTTP egress.
             let reply = await Task.detached(priority: .userInitiated) {
                 client.executeCardAnswer(
                     reqID: reqID,
                     workspaceID: wsID,
                     cardID: cardID,
-                    payload: answerPayload,
-                    secretHandles: handleStrings,
-                    resolvedSecrets: resolvedSecrets
+                    payload: answerPayload
                 )
             }.value
+            if reply.kind == .res {
+                for h in handles {
+                    _ = vault.consume(handle: h)
+                }
+            }
             return (reply, nil)
 
         case .netCatalogCall:
@@ -923,6 +1110,54 @@ public final class GuardDaemonHost {
     private func parseHandleUUIDs(_ value: GuardJSONValue?) -> [UUID] {
         guard let arr = value?.arrayValue else { return [] }
         return arr.compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) }
+    }
+
+    private func parseStrictHandleUUIDs(_ value: GuardJSONValue?) throws -> [UUID] {
+        guard let value else { return [] }
+        guard let arr = value.arrayValue else {
+            throw GuardErrorBody(
+                code: .schemaViolation,
+                message: "secret_handles must be an array of UUID strings"
+            )
+        }
+        var out: [UUID] = []
+        out.reserveCapacity(arr.count)
+        for item in arr {
+            guard let s = item.stringValue, let uuid = UUID(uuidString: s) else {
+                throw GuardErrorBody(
+                    code: .schemaViolation,
+                    message: "secret_handles contains malformed UUID"
+                )
+            }
+            out.append(uuid)
+        }
+        return out
+    }
+
+    private static func formatRFC3339UTC(_ date: Date) -> String {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        return fmt.string(from: date)
+    }
+
+    /// Non-destructively snapshots all declared `secret_handles` from `vault` inside Guard RAM
+    /// so Touch ID cancellation or signature failure never consumes vault secrets.
+    private func snapshotVaultSecrets(for handles: [UUID]) throws -> [String: String] {
+        guard !handles.isEmpty else { return [:] }
+        vault.pruneExpired()
+        var resolved: [String: String] = [:]
+        for h in handles {
+            guard let raw = vault.peek(handle: h) else {
+                throw GuardErrorBody(
+                    code: .notFound,
+                    message: "unknown or expired secret_handle",
+                    shown: "Secret handle expired. Re-enter the secret in Guard."
+                )
+            }
+            resolved[h.uuidString.lowercased()] = raw
+        }
+        return resolved
     }
 
     /// Atomically consumes all declared `secret_handles` from `vault` inside Guard RAM so

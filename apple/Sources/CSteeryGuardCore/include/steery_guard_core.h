@@ -49,6 +49,26 @@ char *steery_guard_egress_set_root_key(
     uint64_t epoch
 );
 
+char *steery_guard_egress_set_trusted_signer_key(
+    GuardEgressHandle *handle,
+    const char *public_key_b64
+);
+
+char *steery_guard_egress_set_verified_chain_json(
+    GuardEgressHandle *handle,
+    const char *entries_json,
+    const char *expected_workspace_id,
+    const char *pinned_genesis,
+    const char *pinned_head
+);
+
+char *steery_guard_egress_seal_card_answer_json(
+    GuardEgressHandle *handle,
+    uint64_t req_id,
+    const char *request_json,
+    const char *resolved_secrets_json
+);
+
 char *steery_guard_egress_execute_catalog_json(
     GuardEgressHandle *handle,
     const char *role,

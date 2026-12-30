@@ -38,6 +38,14 @@ impl SecretHandleStore {
         Some(entry.value)
     }
 
+    pub fn peek(&self, handle: Uuid, now_unix: u64) -> Option<Zeroizing<String>> {
+        let entry = self.entries.get(&handle)?;
+        if now_unix > entry.expires_at_unix {
+            return None;
+        }
+        Some(entry.value.clone())
+    }
+
     pub fn prune_expired(&mut self, now_unix: u64) {
         self.entries.retain(|_, v| now_unix <= v.expires_at_unix);
     }

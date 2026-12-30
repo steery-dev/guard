@@ -92,15 +92,6 @@ pub enum CardResponseLevel {
     Member,
 }
 
-impl CardResponseLevel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Machine => "machine",
-            Self::Member => "member",
-        }
-    }
-}
-
 /// Canonical `card_response` body inside a `steery.trust.v1` envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,14 +133,13 @@ impl CardResponseEnvelope {
     pub fn signing_message(&self, key: &str) -> Result<String, String> {
         let body_val = serde_json::to_value(&self.body).map_err(|e| e.to_string())?;
         let body_sha256 = canonical_sha256(&body_val)?;
+        let level_val = serde_json::to_value(self.level).map_err(|e| e.to_string())?;
+        let level_str = level_val
+            .as_str()
+            .ok_or_else(|| "card response level must serialize as a string".to_string())?;
         Ok(format!(
-            "steery.trust.v{}\n{}\n{body_sha256}\n{key}\n{}\n{}\n{}\n{}\n",
-            self.v,
-            self.kind,
-            self.level.as_str(),
-            self.chain_head,
-            self.at,
-            self.id
+            "steery.trust.v{}\n{}\n{body_sha256}\n{key}\n{level_str}\n{}\n{}\n{}\n",
+            self.v, self.kind, self.chain_head, self.at, self.id
         ))
     }
 }

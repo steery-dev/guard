@@ -22,6 +22,12 @@ public final class TouchIDConfirmationController {
     private var panel: NSPanel?
     private var activeContext: LAContext?
     private var lastTamperHit: OverlappingWindowHit?
+    #if DEBUG
+    /// DEBUG-only test hook allowing headless self-verification to inspect the exact
+    /// `GuardTouchIDApprovalRequest` passed into `TouchIDConfirmationController` and simulate
+    /// approval, cancellation, or overlay tamper without hardware Touch ID prompts.
+    public var debugApprovalHandler: (@MainActor (GuardTouchIDApprovalRequest) async -> TouchIDApprovalOutcome)?
+    #endif
 
     public init() {}
 
@@ -31,6 +37,11 @@ public final class TouchIDConfirmationController {
         _ request: GuardTouchIDApprovalRequest,
         evaluateBiometrics: Bool = true
     ) async -> TouchIDApprovalOutcome {
+        #if DEBUG
+        if let handler = debugApprovalHandler {
+            return await handler(request)
+        }
+        #endif
         lastTamperHit = nil
         let panel = makeNonActivatingPanel(for: request)
         self.panel = panel

@@ -31,6 +31,7 @@ struct HostSelfVerifyReport: Codable {
     var kvDeleteRemovesKeyOK: Bool
     var rustEgressAllowlistAndCardSigningOK: Bool
     var cardAnswerBypassBlockedAndSignedSealedOK: Bool
+    var cardAnswerVerifiedCardAndTouchIDOK: Bool
     var terminalRequiresVerifiedChainHeadOK: Bool
     var verdict: String
 }
@@ -393,6 +394,7 @@ struct SteeryGuardHostMain {
             var kvDeleteOK = false
             var rustEgressOK = false
             var cardAnswerBypassOK = false
+            var cardAnswerVerifiedCardAndTouchIDOK = false
             var terminalChainOK = false
             defer {
                 host.stop()
@@ -481,24 +483,49 @@ struct SteeryGuardHostMain {
                 }
                 rustEgressOK = badOpDenied && traversalDenied && unsignedCardDenied
 
+                // Verify os.open_terminal fails closed without a verified workspace trust_chain head.
+                do {
+                    _ = try await client.request(op: .osOpenTerminal, body: ["command": .string("echo hi")])
+                    terminalChainOK = false
+                } catch GuardTransportError.remoteError(let err) {
+                    terminalChainOK = err.code == .policyDenied
+                }
+
                 // Live loopback HTTP sink proving:
-                // (a) locked UI cannot pass untrusted `response` or non-bool `in_thread` (exact PoC),
-                // (b) failed/rejected requests NEVER consume vault secret_handles without Touch ID,
-                // (c) valid hardware-signed requests seal secrets + values BEFORE signing with 0 plaintext on wire.
+                // (a) locked UI cannot pass untrusted `response`, `content_sha256`, `action_hash`, or `stance`,
+                // (b) missing verified trust_chain head fails closed before touching secrets or egress,
+                // (c) invalid button_id, button smuggling, TouchID cancel, and overlay tamper abort BEFORE signing,
+                // (d) valid requests fetch & verify `/v1/ops/cards.get` in Rust, show Guard-verified title,
+                //     actionSummary, and chainHeadWords in TouchIDConfirmationController, derive content_sha256 /
+                //     action_hash / stance strictly inside Guard, and WRK_e-seal values + secrets before signing.
                 let sink = LoopbackHTTPSink()
                 let sinkStarted = sink.start()
                 var bypassAndSignedOK = false
+                var verifiedCardAndTouchIDOK = false
                 if sinkStarted, let sinkURL = URL(string: "http://127.0.0.1:\(sink.port)") {
                     host.upstreamBaseURL = sinkURL
-                    let wsID = UUID().uuidString.lowercased()
-                    let cardID = UUID().uuidString.lowercased()
+                    let wsUUID = UUID()
+                    let wsID = wsUUID.uuidString.lowercased()
+                    let cardUUID = UUID()
+                    let cardID = cardUUID.uuidString.lowercased()
                     let canaryInThread = "SECRET_CANARY_IN_THREAD_9911"
                     let canaryInAnswer = "SECRET_CANARY_IN_ANSWER_8822"
                     let secretVal = "sk-live-card-answer-secret-7733"
                     let storedSecret = host.vault.store(secret: secretVal, kind: "card_secret")
                     let secretHandleStr = storedSecret.secretHandle.uuidString.lowercased()
+                    let verifiedTitle = "Approve Admin Policy Update"
+                    let actionEnvelopeID = "019a3f00-0000-7000-8000-000000000042"
+                    let cardJSON = """
+                    {"id":"\(cardID)","workspace":"\(wsID)","status":"open","title":"\(verifiedTitle)","body":"Update workspace policy.","payload":{"action":{"v":1,"requirements":[{"quorum":{"exact":1}}],"envelope":{"v":1,"kind":"policy_update","body":{"rule":"require_touch_id"},"level":"member","chain_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","at":"2026-12-31T00:00:00Z","id":"\(actionEnvelopeID)","signatures":[]}}},"view":[],"links":[],"input":[{"kind":"buttons","name":"verdict","options":[{"id":"approve","label":"Approve","stance":"neutral"},{"id":"decline","label":"Decline","stance":"rejection"}]},{"kind":"text","name":"reply"}]}
+                    """
+                    sink.setResponseProvider { reqText in
+                        if reqText.contains("POST /v1/ops/cards.get ") {
+                            return cardJSON
+                        }
+                        return "{\"ok\":true}"
+                    }
 
-                    // (a) Exact PoC: forged `response` + object `in_thread` + `secret_handles` (no root key, no signer).
+                    // (a) Exact PoC: forged `response`, forged `content_sha256`, forged `action_hash`, forged `stance`.
                     let forgedRejected: Bool
                     do {
                         _ = try await client.request(op: .trustRequestCardAnswer, body: [
@@ -515,10 +542,45 @@ struct SteeryGuardHostMain {
                     } catch GuardTransportError.remoteError(let err) {
                         forgedRejected = err.code == .policyDenied
                     }
+
+                    let forgedFieldsCases: [[String: GuardJSONValue]] = [
+                        [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "values": .object(["reply": .string("ok")]),
+                            "content_sha256": .string(String(repeating: "f", count: 64)),
+                        ],
+                        [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "values": .object(["reply": .string("ok")]),
+                            "action_hash": .string(String(repeating: "e", count: 64)),
+                        ],
+                        [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "values": .object(["reply": .string("ok")]),
+                            "stance": .string("neutral"),
+                        ],
+                    ]
+                    var forgedPeerHashesRejected = true
+                    for forgedBody in forgedFieldsCases {
+                        do {
+                            _ = try await client.request(op: .trustRequestCardAnswer, body: forgedBody)
+                            forgedPeerHashesRejected = false
+                        } catch GuardTransportError.remoteError(let err) {
+                            if err.code != .policyDenied { forgedPeerHashesRejected = false }
+                        }
+                    }
+
                     let zeroLeakOnForged = sink.capturedRequests().isEmpty
                     let secretPreservedWithoutTouchID = host.vault.peek(handle: storedSecret.secretHandle) == secretVal
 
-                    // (b) Configure real P-256 hardware-shaped signer + 32-byte RootKey and verify non-bool in_thread fails.
+                    // (b) Configure real P-256 hardware-shaped signer + 32-byte RootKey and verify
+                    // missing verified trust_chain head fails closed BEFORE any card fetch or Touch ID.
                     let privKey = P256.Signing.PrivateKey()
                     let pubSec1 = Data([0x04]) + privKey.publicKey.rawRepresentation
                     let pubB64 = Self.base64URLUnpadded(pubSec1)
@@ -526,14 +588,45 @@ struct SteeryGuardHostMain {
                         base64URL: Self.base64URLUnpadded(Data(repeating: 0x5A, count: 32)),
                         epoch: 1
                     )
+                    var signerCallCount = 0
+                    var lastSignReq: GuardCardAnswerSignRequest?
                     host.cardAnswerSigner = GuardCardAnswerSigner(
                         signerID: UUID(),
                         publicKeySec1Base64URL: pubB64,
                         level: "member"
                     ) { signReq in
+                        signerCallCount += 1
+                        lastSignReq = signReq
                         let sig = try privKey.signature(for: Data(signReq.signingMessage.utf8))
                         return Self.base64URLUnpadded(sig.derRepresentation)
                     }
+
+                    let missingChainRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "values": .object(["reply": .string("ok")]),
+                        ])
+                        missingChainRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        missingChainRejected = err.code == .policyDenied && signerCallCount == 0
+                    }
+
+                    // Establish a real signed genesis workspace trust_chain via Rust SteeryGuardCoreFFI.verifyChain.
+                    let creatorID = UUID().uuidString.lowercased()
+                    let keyID = "member-key-1"
+                    let genesisCanonical = "[1,\"\",{\"kind\":\"genesis\",\"workspace_id\":\"\(wsID)\",\"creator\":\"\(creatorID)\",\"key_id\":\"\(keyID)\",\"public_key_sec1_b64\":\"\(pubB64)\",\"allow_self_built_devices\":true}]"
+                    let chainSignMsg = Data("steery.chain.v1\n\(keyID)\n".utf8) + Data(genesisCanonical.utf8)
+                    let chainSigB64 = Self.base64URLUnpadded((try privKey.signature(for: chainSignMsg)).derRepresentation)
+                    let entriesJSON = "[{\"v\":1,\"prev_head\":\"\",\"body\":{\"kind\":\"genesis\",\"workspace_id\":\"\(wsID)\",\"creator\":\"\(creatorID)\",\"key_id\":\"\(keyID)\",\"public_key_sec1_b64\":\"\(pubB64)\",\"allow_self_built_devices\":true},\"signatures\":[{\"key_id\":\"\(keyID)\",\"sig_der_b64\":\"\(chainSigB64)\"}]}]"
+                    let chainRes = try host.updateVerifiedChain(
+                        entriesJSON: entriesJSON,
+                        expectedWorkspaceID: wsID
+                    )
+                    let chainOK = chainRes.ok && !(host.verifiedChainHeadHash ?? "").isEmpty
+                    let verifiedHead = host.verifiedChainHeadHash ?? ""
 
                     let badInThreadRejected: Bool
                     do {
@@ -549,7 +642,101 @@ struct SteeryGuardHostMain {
                         badInThreadRejected = err.code == .schemaViolation
                     }
 
-                    // (c) Valid sealed + hardware-signed card answer with real secret_handle + boolean in_thread.
+                    // (c) Unknown button_id and smuggled values.verdict fail closed before Touch ID / signing.
+                    var touchIDRequests: [GuardTouchIDApprovalRequest] = []
+                    host.touchID.debugApprovalHandler = { req in
+                        touchIDRequests.append(req)
+                        return .cancelled
+                    }
+                    let badButtonRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("forged_button"),
+                            "values": .object(["reply": .string("ok")]),
+                        ])
+                        badButtonRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        badButtonRejected = err.code == .policyDenied && touchIDRequests.isEmpty && signerCallCount == 0
+                    }
+
+                    let smuggledButtonRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("decline"),
+                            "values": .object(["verdict": .string("approve")]),
+                        ])
+                        smuggledButtonRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        smuggledButtonRejected = err.code == .policyDenied && touchIDRequests.isEmpty && signerCallCount == 0
+                    }
+
+                    // (d) Touch ID cancellation and overlay tamper BOTH abort before signing and preserve secrets.
+                    let touchCancelledRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "secret_handles": .array([.string(secretHandleStr)]),
+                            "values": .object([
+                                "verdict": .string("approve"),
+                                "secret": .object(["$guard_secret_handle": .string(secretHandleStr)]),
+                            ]),
+                        ])
+                        touchCancelledRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        touchCancelledRejected = err.code == .biometricCancelled
+                            && touchIDRequests.count == 1
+                            && signerCallCount == 0
+                            && host.vault.peek(handle: storedSecret.secretHandle) == secretVal
+                    }
+
+                    host.touchID.debugApprovalHandler = { req in
+                        touchIDRequests.append(req)
+                        return .overlayTamperDetected(OverlappingWindowHit(
+                            ownerPID: 9999,
+                            ownerName: "EvilOverlay",
+                            windowNumber: 77,
+                            layer: 1000,
+                            intersectionWidth: 100,
+                            intersectionHeight: 100
+                        ))
+                    }
+                    let overlayTamperRejected: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "secret_handles": .array([.string(secretHandleStr)]),
+                            "values": .object([
+                                "verdict": .string("approve"),
+                                "secret": .object(["$guard_secret_handle": .string(secretHandleStr)]),
+                            ]),
+                        ])
+                        overlayTamperRejected = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        overlayTamperRejected = err.code == .policyDenied
+                            && touchIDRequests.count == 2
+                            && signerCallCount == 0
+                            && host.vault.peek(handle: storedSecret.secretHandle) == secretVal
+                    }
+
+                    let zeroAnswerEgressBeforeTouchApprove = !sink.capturedRequests().contains(where: {
+                        $0.contains("POST /v1/ops/cards.answer ")
+                    })
+
+                    // (e) Approved Touch ID: Guard derives content_sha256, action_hash, stance="neutral",
+                    // displays verified cardTitle + actionSummary + chainHeadWords, seals values + secret,
+                    // signs via hardware signer, and submits to `/v1/ops/cards.answer`.
+                    host.touchID.debugApprovalHandler = { req in
+                        touchIDRequests.append(req)
+                        return .approved
+                    }
                     let signedOK: Bool
                     do {
                         let res = try await client.request(op: .trustRequestCardAnswer, body: [
@@ -559,32 +746,66 @@ struct SteeryGuardHostMain {
                             "in_thread": .bool(true),
                             "secret_handles": .array([.string(secretHandleStr)]),
                             "values": .object([
+                                "verdict": .string("approve"),
                                 "reply": .string(canaryInAnswer),
                                 "secret": .object(["$guard_secret_handle": .string(secretHandleStr)]),
                             ]),
                         ])
                         signedOK = res.envelope.body["ok"]?.boolValue == true
                             && res.envelope.body["audience"]?.stringValue == "workspace_sealed"
-                            && res.envelope.body["sealed_field_count"]?.intValue == 2
+                            && res.envelope.body["sealed_field_count"]?.intValue == 3
                     } catch {
                         signedOK = false
                     }
 
-                    let captured = sink.capturedRequests()
+                    let approvedTouchPromptOK: Bool = {
+                        guard let prompt = touchIDRequests.last, let sr = lastSignReq else { return false }
+                        return prompt.kind == .cardAnswer
+                            && prompt.cardTitle == verifiedTitle
+                            && prompt.exactCommand.contains("policy_update")
+                            && prompt.chainHeadWords == "chain:\(verifiedHead.prefix(16))"
+                            && sr.cardTitle == verifiedTitle
+                            && sr.stance == "neutral"
+                            && sr.actionHash != nil
+                            && sr.contentSha256.count == 64
+                            && sr.chainHeadHash == verifiedHead
+                    }()
+
+                    let answerWires = sink.capturedRequests().filter { $0.contains("POST /v1/ops/cards.answer ") }
                     let wireOK: Bool
-                    if captured.count == 1 {
-                        let wire = captured[0]
-                        wireOK = wire.contains("POST /v1/ops/cards.answer ")
-                            && !wire.contains(canaryInAnswer)
+                    if answerWires.count == 1, let sr = lastSignReq, let derivedActionHash = sr.actionHash {
+                        let wire = answerWires[0]
+                        wireOK = !wire.contains(canaryInAnswer)
                             && !wire.contains(canaryInThread)
                             && !wire.contains(secretVal)
                             && wire.contains("\"$steery_zk\":2")
                             && wire.contains("\"in_thread\":true")
                             && wire.contains("\"kind\":\"card_response\"")
+                            && wire.contains("\"content_sha256\":\"\(sr.contentSha256)\"")
+                            && wire.contains("\"action_hash\":\"\(derivedActionHash)\"")
+                            && wire.contains("\"stance\":\"neutral\"")
+                            && wire.contains("\"chain_head\":\"\(verifiedHead)\"")
                     } else {
                         wireOK = false
                     }
                     let secretConsumedAfterSign = host.vault.peek(handle: storedSecret.secretHandle) == nil
+
+                    // (f) Rejection button derives stance="rejection" and omits action_hash even on action cards.
+                    let rejectOK: Bool
+                    do {
+                        let res = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("decline"),
+                            "values": .object(["verdict": .string("decline")]),
+                        ])
+                        rejectOK = res.envelope.body["ok"]?.boolValue == true
+                            && lastSignReq?.stance == "rejection"
+                            && lastSignReq?.actionHash == nil
+                            && (touchIDRequests.last?.exactCommand.contains("Reject policy_update") == true)
+                    } catch {
+                        rejectOK = false
+                    }
 
                     bypassAndSignedOK = forgedRejected
                         && zeroLeakOnForged
@@ -594,19 +815,23 @@ struct SteeryGuardHostMain {
                         && signedOK
                         && wireOK
                         && secretConsumedAfterSign
+                    verifiedCardAndTouchIDOK = forgedPeerHashesRejected
+                        && missingChainRejected
+                        && chainOK
+                        && badButtonRejected
+                        && smuggledButtonRejected
+                        && touchCancelledRejected
+                        && overlayTamperRejected
+                        && zeroAnswerEgressBeforeTouchApprove
+                        && approvedTouchPromptOK
+                        && rejectOK
+                    host.touchID.debugApprovalHandler = nil
                     host.cardAnswerSigner = nil
                     host.upstreamBaseURL = nil
                 }
                 sink.stop()
                 cardAnswerBypassOK = bypassAndSignedOK
-
-                // Verify os.open_terminal fails closed without a verified workspace trust_chain head.
-                do {
-                    _ = try await client.request(op: .osOpenTerminal, body: ["command": .string("echo hi")])
-                    terminalChainOK = false
-                } catch GuardTransportError.remoteError(let err) {
-                    terminalChainOK = err.code == .policyDenied
-                }
+                cardAnswerVerifiedCardAndTouchIDOK = verifiedCardAndTouchIDOK
 
                 host.pushPasteToPeers(GuardPastePushPayload(textUTF8: "pushed-paste-42"))
                 for _ in 0..<20 {
@@ -624,7 +849,7 @@ struct SteeryGuardHostMain {
                 && audioOK && updOK && sanitizedOK && scmOK && scmDrainAndErrorCleanupOK
                 && socketHardeningOK && unboundStopPreservesForeignPathOK && peerCredOK
                 && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK
-                && cardAnswerBypassOK && terminalChainOK
+                && cardAnswerBypassOK && cardAnswerVerifiedCardAndTouchIDOK && terminalChainOK
 
             let report = HostSelfVerifyReport(
                 concealedPasteBlocked: concealedBlocked,
@@ -650,6 +875,7 @@ struct SteeryGuardHostMain {
                 kvDeleteRemovesKeyOK: kvDeleteOK,
                 rustEgressAllowlistAndCardSigningOK: rustEgressOK,
                 cardAnswerBypassBlockedAndSignedSealedOK: cardAnswerBypassOK,
+                cardAnswerVerifiedCardAndTouchIDOK: cardAnswerVerifiedCardAndTouchIDOK,
                 terminalRequiresVerifiedChainHeadOK: terminalChainOK,
                 verdict: allOK ? "VERIFIED" : "FAILED"
             )
@@ -858,8 +1084,13 @@ struct SteeryGuardHostMain {
 private final class LoopbackHTTPSink: @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [String] = []
+    private var responseProvider: (@Sendable (String) -> String)?
     private var listenFD: Int32 = -1
     private(set) var port: UInt16 = 0
+
+    func setResponseProvider(_ provider: (@Sendable (String) -> String)?) {
+        lock.withLock { responseProvider = provider }
+    }
 
     func start() -> Bool {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -928,10 +1159,15 @@ private final class LoopbackHTTPSink: @unchecked Sendable {
                         break
                     }
                 }
+                var responseBody = "{\"ok\":true}"
                 if let text = String(data: data, encoding: .utf8) {
                     self?.record(text)
+                    if let provider = self?.currentResponseProvider() {
+                        responseBody = provider(text)
+                    }
                 }
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                let bodyBytes = Array(responseBody.utf8)
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n\(responseBody)"
                 resp.withCString { ptr in
                     _ = Darwin.write(conn, ptr, strlen(ptr))
                 }
@@ -942,6 +1178,10 @@ private final class LoopbackHTTPSink: @unchecked Sendable {
 
     private func record(_ text: String) {
         lock.withLock { requests.append(text) }
+    }
+
+    private func currentResponseProvider() -> (@Sendable (String) -> String)? {
+        lock.withLock { responseProvider }
     }
 
     func capturedRequests() -> [String] {

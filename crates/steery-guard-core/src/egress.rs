@@ -515,7 +515,7 @@ fn validate_and_summarize_chain_entry(
         "device_removed" => {
             let member = req_uuid_field(body, "member", "chain_entry.device_removed")?;
             let key = req_nonempty_str(body, "key", "chain_entry.device_removed")?;
-            let key_short = clean_field(&key.chars().take(12).collect::<String>(), 12);
+            let key_short = clean_field(key, 12);
             Ok(format!(
                 "remove device key {key_short} for member:{}",
                 short_uuid(member)
@@ -563,7 +563,7 @@ fn validate_and_summarize_chain_entry(
         "account_suspended" => {
             let owner = req_uuid_field(body, "owner", "chain_entry.account_suspended")?;
             let nonce = req_nonempty_str(body, "nonce", "chain_entry.account_suspended")?;
-            let nonce_short = clean_field(&nonce.chars().take(12).collect::<String>(), 12);
+            let nonce_short = clean_field(nonce, 12);
             Ok(format!(
                 "suspend account {nonce_short} of owner:{}",
                 short_uuid(owner)
@@ -815,7 +815,7 @@ fn validate_and_summarize_action_body(
                             .into(),
                     )
                 })?;
-            let runner_short = clean_field(&runner.chars().take(12).collect::<String>(), 12);
+            let runner_short = clean_field(runner, 12);
             Ok(format!(
                 "lease {mode} ({} acct(s), {first_acc}) for member:{} to runner:{runner_short}",
                 accounts.len(),

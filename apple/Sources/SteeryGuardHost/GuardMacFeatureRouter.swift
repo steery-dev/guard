@@ -140,7 +140,7 @@ public final class GuardMacFeatureRouter {
     public func openURL(
         _ rawURL: String,
         strictMode: Bool,
-        constructedByClosedBox: Bool = false
+        constructedByClosedBox: Bool = true
     ) async -> Bool {
         await urlConsent.confirmAndOpen(
             rawURL: rawURL,

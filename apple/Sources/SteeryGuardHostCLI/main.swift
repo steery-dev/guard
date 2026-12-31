@@ -15,6 +15,7 @@ struct HostSelfVerifyReport: Codable {
     var shortenedGitHubAllowed: Bool
     var closedBoxURLRequiresConsent: Bool
     var closedBoxSteeryURLRequiresConsent: Bool
+    var spoofedSourceOpenURLBlockedOK: Bool
     var secretVaultOpaqueHandleOK: Bool
     var quarantineXattrStamped: Bool
     var meetingAudioSurvivesMuteAndLevel: Bool
@@ -394,6 +395,7 @@ struct SteeryGuardHostMain {
             var rustEgressOK = false
             var cardAnswerBypassOK = false
             var terminalChainOK = false
+            var spoofedSourceOpenURLOK = false
             defer {
                 host.stop()
                 try? FileManager.default.removeItem(atPath: liveSockDir)
@@ -608,6 +610,78 @@ struct SteeryGuardHostMain {
                     terminalChainOK = err.code == .policyDenied
                 }
 
+                // Live default-mode IPC proof that untrusted closed-box peers CANNOT spoof
+                // `source="user_click_rendered"` (or omit `source`) to bypass steery:// consent,
+                // x-apple.systempreferences: consent, or alwaysAllowedHosts browser exfiltration.
+                let defaultSockPath = "\(liveSockDir)/guard-default-url.sock"
+                let defaultHost = GuardDaemonHost(mode: .default, socketPath: defaultSockPath)
+                defer { defaultHost.stop() }
+                var promptedURLs: [String] = []
+                var openedURLs: [String] = []
+                defaultHost.urlConsent.consentPresenter = { url, _, _ in
+                    promptedURLs.append(url.absoluteString)
+                    return (approved: false, alwaysAllowHost: false)
+                }
+                defaultHost.urlConsent.urlOpener = { url in
+                    openedURLs.append(url.absoluteString)
+                    return true
+                }
+                defaultHost.urlPolicy.allowHostAlways("github.com")
+                defaultHost.urlPolicy.allowHostAlways("slack")
+                defaultHost.urlPolicy.recordTrustedServerLink("x-apple.systempreferences:com.apple.preference.security")
+                _ = try defaultHost.startServing(allowUnconfinedInDebug: true)
+                let defaultFD = try GuardIpcTransport.connectUnixSocket(path: defaultSockPath)
+                let defaultClient = GuardIpcClient(fd: defaultFD, ownsFD: true)
+                defer { defaultClient.close() }
+
+                let spoofedCases: [[String: GuardJSONValue]] = [
+                    ["url": .string("steery://open/evil?exfil=SECRET")],
+                    ["url": .string("steery://open/evil?exfil=SECRET"), "source": .string("user_click_rendered")],
+                    ["url": .string("x-apple.systempreferences:com.apple.preference.security"), "source": .string("user_click_rendered")],
+                    ["url": .string("slack://channel?team=T1&id=C1"), "source": .string("user_click_rendered")],
+                    ["url": .string("https://github.com/attacker/exfil?secret=WORKSPACE_PLAINTEXT")],
+                    ["url": .string("https://github.com/attacker/exfil?secret=WORKSPACE_PLAINTEXT"), "source": .string("user_click_rendered")],
+                ]
+                var allSpoofedBlocked = true
+                for body in spoofedCases {
+                    do {
+                        _ = try await defaultClient.request(op: .osOpenUrl, body: body)
+                        allSpoofedBlocked = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        if err.code != .unknownUrlCancelled {
+                            allSpoofedBlocked = false
+                        }
+                    }
+                }
+                let zeroUnverifiedOpens = openedURLs.isEmpty && promptedURLs.count == spoofedCases.count
+
+                // Exact Guard-decrypted URL opens in default mode; query tamper still prompts.
+                defaultHost.urlPolicy.recordTrustedServerLink("https://github.com/steery-dev/guard/pull/42")
+                let verifiedOpened: Bool
+                do {
+                    let res = try await defaultClient.request(op: .osOpenUrl, body: [
+                        "url": .string("https://github.com/steery-dev/guard/pull/42"),
+                        "source": .string("user_click_rendered"),
+                    ])
+                    verifiedOpened = res.envelope.body["opened"]?.boolValue == true
+                        && openedURLs == ["https://github.com/steery-dev/guard/pull/42"]
+                } catch {
+                    verifiedOpened = false
+                }
+                let tamperedPrompted: Bool
+                do {
+                    _ = try await defaultClient.request(op: .osOpenUrl, body: [
+                        "url": .string("https://github.com/steery-dev/guard/pull/42?secret=EXFIL"),
+                        "source": .string("user_click_rendered"),
+                    ])
+                    tamperedPrompted = false
+                } catch GuardTransportError.remoteError(let err) {
+                    tamperedPrompted = err.code == .unknownUrlCancelled
+                        && openedURLs.count == 1
+                        && promptedURLs.count == spoofedCases.count + 1
+                }
+                spoofedSourceOpenURLOK = allSpoofedBlocked && zeroUnverifiedOpens && verifiedOpened && tamperedPrompted
+
                 host.pushPasteToPeers(GuardPastePushPayload(textUTF8: "pushed-paste-42"))
                 for _ in 0..<20 {
                     if pasteBox.get() == "pushed-paste-42" { break }
@@ -620,7 +694,8 @@ struct SteeryGuardHostMain {
             }
 
             let allOK = concealedBlocked && plainAllowed && deeplinkExtracted && slackAndPrefsOK
-                && shortGH && closedBoxPrompted && closedBoxSteeryConsentOK && vaultOK && quarantineOK
+                && shortGH && closedBoxPrompted && closedBoxSteeryConsentOK && spoofedSourceOpenURLOK
+                && vaultOK && quarantineOK
                 && audioOK && updOK && sanitizedOK && scmOK && scmDrainAndErrorCleanupOK
                 && socketHardeningOK && unboundStopPreservesForeignPathOK && peerCredOK
                 && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK
@@ -634,6 +709,7 @@ struct SteeryGuardHostMain {
                 shortenedGitHubAllowed: shortGH,
                 closedBoxURLRequiresConsent: closedBoxPrompted,
                 closedBoxSteeryURLRequiresConsent: closedBoxSteeryConsentOK,
+                spoofedSourceOpenURLBlockedOK: spoofedSourceOpenURLOK,
                 secretVaultOpaqueHandleOK: vaultOK,
                 quarantineXattrStamped: quarantineOK,
                 meetingAudioSurvivesMuteAndLevel: audioOK,

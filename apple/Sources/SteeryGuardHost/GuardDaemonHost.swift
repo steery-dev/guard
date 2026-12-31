@@ -960,11 +960,14 @@ public final class GuardDaemonHost {
                     nil
                 )
             }
-            let source = req.body["source"]?.stringValue ?? "user_click_rendered"
+            // ADV-BOX: Never derive `constructedByClosedBox` from untrusted peer `req.body["source"]`.
+            // Every closed-box `os.open_url` is treated as closed-box-constructed unless Guard itself
+            // verified exact canonical URL membership in Guard-decrypted payloads.
+            let constructedByClosedBox = !urlPolicy.isGuardVerifiedURL(rawURL)
             let opened = await features.openURL(
                 rawURL,
                 strictMode: mode == .strictByok,
-                constructedByClosedBox: source != "user_click_rendered"
+                constructedByClosedBox: constructedByClosedBox
             )
             if opened {
                 return (

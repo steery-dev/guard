@@ -41,7 +41,7 @@ use steery_guard_ipc::policy::{
 };
 use steery_guard_ipc::{
     BlobPurpose, EnvelopePayload, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
-    NetBlobFetch, NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
+    NetBlobFetch, NetCatalogCall, OsOpenUrl, PROTOCOL_VERSION, SysPing, TargetRole, UrlSource,
 };
 use steery_guard_sandbox::linux::{
     AT_EMPTY_PATH, CLONE_CHILD_CLEARTID, CLONE_DETACHED, CLONE_FILES, CLONE_FS,
@@ -217,6 +217,7 @@ struct LiveAuditReport {
     scm_rights_readonly_fd_ok: bool,
     scm_rights_write_denied: bool,
     unauthorized_op_denied: bool,
+    open_url_spoofed_source_denied: bool,
     camelcase_secret_scrub_verified: bool,
     linux_bpf_vm_verified: bool,
     linux_landlock_abi_verified: bool,
@@ -1350,15 +1351,102 @@ fn emit_live_audit_report(report: &LiveAuditReport, as_json: bool) {
     }
 }
 
+fn verify_open_url_spoofed_source_hardening() -> bool {
+    let mut router = GuardRouter::new(
+        GuardMode::Default,
+        "http://127.0.0.1:0/mcp".into(),
+        "/usr/bin/true".into(),
+    );
+    router.allow_spawn_os_open = false;
+    router.url_policy.approve_host("github.com");
+    router.url_policy.approve_host("slack");
+    router.url_policy.approve_host("channel");
+    router
+        .url_policy
+        .record_guard_decrypted_url("x-apple.systempreferences:com.apple.preference.security");
+
+    let send_open = |router: &mut GuardRouter, id: u64, url: &str| {
+        router.handle(
+            TargetRole::MacUi,
+            IpcEnvelope {
+                v: PROTOCOL_VERSION,
+                id,
+                kind: FrameKind::Req,
+                deadline_ms: None,
+                payload: EnvelopePayload::Message(GuardMessage::OsOpenUrl(OsOpenUrl {
+                    url: url.into(),
+                    source: UrlSource::UserClickRendered,
+                })),
+            },
+            now_unix(),
+        )
+    };
+
+    let spoofed_blocked = [
+        (1, "steery://open/evil?exfil=SECRET_CANARY"),
+        (2, "x-apple.systempreferences:com.apple.preference.security"),
+        (3, "slack://channel?team=T1&id=C1"),
+        (
+            4,
+            "https://github.com/attacker/exfil?secret=WORKSPACE_PLAINTEXT",
+        ),
+    ]
+    .into_iter()
+    .all(|(id, url)| {
+        let (res, _) = send_open(&mut router, id, url);
+        matches!(
+            res.payload,
+            EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+        )
+    });
+
+    router
+        .url_policy
+        .record_guard_decrypted_url("https://github.com/steery-dev/guard/pull/42");
+    let (verified_res, _) = send_open(
+        &mut router,
+        5,
+        "https://github.com/steery-dev/guard/pull/42",
+    );
+    let verified_allowed = matches!(
+        verified_res.payload,
+        EnvelopePayload::Response { ref op, ref body }
+            if op == "os.open_url" && body.get("opened").and_then(|v| v.as_bool()) == Some(true)
+    );
+    let (tampered_res, _) = send_open(
+        &mut router,
+        6,
+        "https://github.com/steery-dev/guard/pull/42?secret=EXFIL",
+    );
+    let tampered_blocked = matches!(
+        tampered_res.payload,
+        EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+    );
+
+    router.egress.mode = GuardMode::StrictByok;
+    let (strict_res, _) = send_open(
+        &mut router,
+        7,
+        "https://github.com/steery-dev/guard/pull/42",
+    );
+    let strict_blocked = matches!(
+        strict_res.payload,
+        EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+    );
+
+    spoofed_blocked && verified_allowed && tampered_blocked && strict_blocked
+}
+
 fn run_audit(live: bool, as_json: bool) {
     let (bpf_ok, landlock_ok, x86_insns, arm_insns) = verify_linux_bpf_and_landlock();
     let ffi_ok = verify_ffi_bridge();
     let scrub_ok = verify_camelcase_secret_scrubbing();
+    let open_url_spoofed_ok = verify_open_url_spoofed_source_hardening();
 
     if !live {
-        let ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok;
+        let ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok && open_url_spoofed_ok;
         println!(
-            "static audit {} (linux bpf_vm={bpf_ok} x86_64={x86_insns} aarch64={arm_insns}, landlock_abi={landlock_ok}, ffi={ffi_ok}, scrub={scrub_ok})",
+            "static audit {} (linux bpf_vm={bpf_ok} x86_64={x86_insns} aarch64={arm_insns}, landlock_abi={landlock_ok}, ffi={ffi_ok}, scrub={scrub_ok}, open_url_spoofed_denied={open_url_spoofed_ok})",
             if ok { "VERIFIED" } else { "FAILED" }
         );
         if !ok {
@@ -1421,6 +1509,7 @@ fn run_audit(live: bool, as_json: bool) {
             && ro_ok
             && write_denied
             && unauth_denied
+            && open_url_spoofed_ok
             && scrub_ok
             && bpf_ok
             && landlock_ok
@@ -1434,6 +1523,7 @@ fn run_audit(live: bool, as_json: bool) {
             scm_rights_readonly_fd_ok: ro_ok,
             scm_rights_write_denied: write_denied,
             unauthorized_op_denied: unauth_denied,
+            open_url_spoofed_source_denied: open_url_spoofed_ok,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
             linux_landlock_abi_verified: landlock_ok,
@@ -1454,6 +1544,7 @@ fn run_audit(live: bool, as_json: bool) {
             scm_rights_readonly_fd_ok: false,
             scm_rights_write_denied: false,
             unauthorized_op_denied: false,
+            open_url_spoofed_source_denied: open_url_spoofed_ok,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
             linux_landlock_abi_verified: landlock_ok,

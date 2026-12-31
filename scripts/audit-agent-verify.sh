@@ -169,6 +169,8 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
     || grep -F "URLSession" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "verified-local-chain" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F 'answerPayload["response"] = preSigned' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'source != "user_click_rendered"' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "isGuardVerifiedURL(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "safeUnlinkOwnedSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "Darwin.unlink(socketPath)" "$DAEMON_HOST_SWIFT" >/dev/null \
@@ -199,9 +201,20 @@ if [ -f "$GUARD_BIN_ROUTER" ]; then
     || ! grep -F '"--strict"' "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F "env_clear()" "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F "reap_child" "$GUARD_BIN_ROUTER" >/dev/null \
+    || grep -F "req.source != UrlSource::UserClickRendered" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "is_guard_verified_url(" "$GUARD_BIN_ROUTER" >/dev/null \
     || grep -F 'let launcher = "xdg-open"' "$GUARD_BIN_ROUTER" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-bin router.rs missing strict codesign verification, env_clear/reap_child, or absolute xdg-open path")
+    STATIC_NOTES+=("steery-guard-bin router.rs missing strict codesign verification, env_clear/reap_child, Guard-verified os.open_url enforcement, or absolute xdg-open path")
+  fi
+fi
+GUARD_IPC_URL_POLICY="$ROOT/crates/steery-guard-ipc/src/url_policy.rs"
+if [ -f "$GUARD_IPC_URL_POLICY" ]; then
+  if grep -F '"steery" | "x-apple.systempreferences"' "$GUARD_IPC_URL_POLICY" >/dev/null \
+    || ! grep -F "is_guard_verified_url" "$GUARD_IPC_URL_POLICY" >/dev/null \
+    || ! grep -F 'scheme == "x-apple.systempreferences" || scheme == "slack"' "$GUARD_IPC_URL_POLICY" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-ipc url_policy.rs must require consent for x-apple.systempreferences/slack and enforce bounded Guard-verified URL membership")
   fi
 fi
 GUARD_CORE_EGRESS="$ROOT/crates/steery-guard-core/src/egress.rs"
@@ -370,6 +383,7 @@ required_rust_bools = (
     "scm_rights_readonly_fd_ok",
     "scm_rights_write_denied",
     "unauthorized_op_denied",
+    "open_url_spoofed_source_denied",
     "camelcase_secret_scrub_verified",
     "linux_bpf_vm_verified",
     "linux_landlock_abi_verified",
@@ -397,6 +411,7 @@ for name, payload in (
 if is_macos:
     for key in (
         "closedBoxSteeryURLRequiresConsent",
+        "spoofedSourceOpenURLBlockedOK",
         "scmRightsDrainAndErrorCleanupOK",
         "unboundStopPreservesForeignPathOK",
     ):

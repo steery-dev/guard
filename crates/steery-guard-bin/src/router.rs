@@ -27,7 +27,7 @@ use steery_guard_ipc::signed_message::{WordsBinding, WordsHandleStore};
 use steery_guard_ipc::url_policy::{UrlDecision, UrlPolicy};
 use steery_guard_ipc::{
     BlobPurpose, EnvelopePayload, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
-    NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole, UrlSource,
+    NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
 };
 use steery_guard_sandbox::transport::make_readonly_mem_fd;
 use uuid::Uuid;
@@ -327,8 +327,12 @@ impl GuardRouter {
                 }
             }
             GuardMessage::OsOpenUrl(req) => {
+                // ADV-BOX: Never derive `synthesized_by_box` from untrusted peer `req.source`.
+                // Every closed-box `os.open_url` is treated as synthesized unless Guard itself
+                // verified exact canonical URL membership in Guard-decrypted payloads.
+                let _ = req.source;
                 let synthesized = self.egress.mode == GuardMode::StrictByok
-                    || req.source != UrlSource::UserClickRendered;
+                    || !self.url_policy.is_guard_verified_url(&req.url);
                 match self.url_policy.evaluate(&req.url, synthesized) {
                     UrlDecision::Allow { normalized_url } => {
                         if self.allow_spawn_os_open
@@ -753,4 +757,112 @@ fn spawn_os_open_url(normalized_url: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to open URL via `{launcher}`: {e}"))?;
     reap_child(child);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steery_guard_ipc::{OsOpenUrl, UrlSource};
+
+    fn open_url_envelope(id: u64, url: &str, source: UrlSource) -> IpcEnvelope {
+        IpcEnvelope {
+            v: PROTOCOL_VERSION,
+            id,
+            kind: FrameKind::Req,
+            deadline_ms: None,
+            payload: EnvelopePayload::Message(GuardMessage::OsOpenUrl(OsOpenUrl {
+                url: url.into(),
+                source,
+            })),
+        }
+    }
+
+    #[test]
+    fn os_open_url_ignores_spoofed_user_click_rendered_source() {
+        let mut router = GuardRouter::new(
+            GuardMode::Default,
+            "http://127.0.0.1:0/mcp".into(),
+            "/usr/bin/true".into(),
+        );
+        router.allow_spawn_os_open = false;
+        router.url_policy.approve_host("github.com");
+        router.url_policy.approve_host("slack");
+        router.url_policy.approve_host("channel");
+        router
+            .url_policy
+            .record_guard_decrypted_url("x-apple.systempreferences:com.apple.preference.security");
+
+        for (id, url) in [
+            (1, "steery://open/evil?exfil=SECRET_CANARY"),
+            (2, "x-apple.systempreferences:com.apple.preference.security"),
+            (3, "slack://channel?team=T1&id=C1"),
+            (
+                4,
+                "https://github.com/attacker/exfil?secret=WORKSPACE_PLAINTEXT",
+            ),
+        ] {
+            let (res, _) = router.handle(
+                TargetRole::MacUi,
+                open_url_envelope(id, url, UrlSource::UserClickRendered),
+                1_700_000_000,
+            );
+            assert!(
+                matches!(
+                    res.payload,
+                    EnvelopePayload::Error { ref body, .. }
+                        if body.code == ErrorCode::UnknownUrlCancelled
+                ),
+                "expected UnknownUrlCancelled for spoofed source on {url}, got {res:?}"
+            );
+        }
+
+        // Exact Guard-decrypted URL is allowed in default mode when host is approved,
+        // while any query/fragment tamper or StrictByok mode still requires consent.
+        router
+            .url_policy
+            .record_guard_decrypted_url("https://github.com/steery-dev/guard/pull/42");
+        let (ok, _) = router.handle(
+            TargetRole::MacUi,
+            open_url_envelope(
+                5,
+                "https://github.com/steery-dev/guard/pull/42",
+                UrlSource::UserClickRendered,
+            ),
+            1_700_000_000,
+        );
+        assert!(matches!(
+            ok.payload,
+            EnvelopePayload::Response { ref op, ref body }
+                if op == "os.open_url" && body.get("opened").and_then(|v| v.as_bool()) == Some(true)
+        ));
+
+        let (tampered, _) = router.handle(
+            TargetRole::MacUi,
+            open_url_envelope(
+                6,
+                "https://github.com/steery-dev/guard/pull/42?secret=EXFIL",
+                UrlSource::UserClickRendered,
+            ),
+            1_700_000_000,
+        );
+        assert!(matches!(
+            tampered.payload,
+            EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+        ));
+
+        router.egress.mode = GuardMode::StrictByok;
+        let (strict_blocked, _) = router.handle(
+            TargetRole::MacUi,
+            open_url_envelope(
+                7,
+                "https://github.com/steery-dev/guard/pull/42",
+                UrlSource::UserClickRendered,
+            ),
+            1_700_000_000,
+        );
+        assert!(matches!(
+            strict_blocked.payload,
+            EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+        ));
+    }
 }

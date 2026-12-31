@@ -11,7 +11,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 
-use steery_guard_core::confinement::{ExternalConfinementReport, verify_peer_confinement};
+use steery_guard_core::confinement::{
+    ExternalConfinementReport, PeerIdentityPin, verify_peer_socket_confinement,
+};
 use steery_guard_ipc::{
     EnvelopePayload, FrameKind, GuardMessage, PROTOCOL_VERSION, SandboxMode, SysLauncherReady,
     TargetRole,
@@ -81,6 +83,16 @@ pub fn spawn_locked_headless(
     engine_bin: &Path,
     engine_args: &[&str],
 ) -> Result<LockedChildMac, MacSandboxError> {
+    let mut allowed_peers = vec![
+        PeerIdentityPin::from_binary_path(launcher_bin)
+            .map_err(|e| MacSandboxError::ExternalCheck(e.to_string()))?,
+    ];
+    let engine_pin = PeerIdentityPin::from_binary_path(engine_bin)
+        .map_err(|e| MacSandboxError::ExternalCheck(e.to_string()))?;
+    if !allowed_peers.contains(&engine_pin) {
+        allowed_peers.push(engine_pin);
+    }
+
     let (guard_fd, child_fd) = create_socketpair()?;
     let g_raw = guard_fd.as_raw_fd();
     let c_raw = child_fd.as_raw_fd();
@@ -217,9 +229,17 @@ pub fn spawn_locked_headless(
         }
     }
 
-    // External kernel verification (never trust child self-reporting!).
-    let confinement = match verify_peer_confinement(pid as u32) {
-        Ok(c) => c,
+    // External kernel confinement + pinned binary identity bound to the socketpair's audit_token
+    // (never trust child self-reporting!).
+    let confinement = match verify_peer_socket_confinement(g_raw, &allowed_peers) {
+        Ok(c) if c.pid == pid as u32 => c,
+        Ok(c) => {
+            reap_mac_child(pid);
+            return Err(MacSandboxError::ExternalCheck(format!(
+                "socketpair peer PID {} did not match spawned child PID {pid}",
+                c.pid
+            )));
+        }
         Err(e) => {
             reap_mac_child(pid);
             return Err(MacSandboxError::ExternalCheck(e.to_string()));

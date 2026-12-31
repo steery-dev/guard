@@ -212,6 +212,9 @@ public final class GuardDaemonHost {
     /// Required before `os.open_terminal` Touch ID prompts so no fabricated placeholder chain head is shown.
     public private(set) var verifiedChainHeadHash: String?
 
+    /// Allowed peer binary/code-signature pins required on `guard.sock` (empty fails closed).
+    public var allowedPeerPins: [SteeryGuardCoreFFI.PeerIdentityPin]
+
     public let vault: GuardSecretVault
     public let urlPolicy: GuardURLPolicyStore
     public let touchID: TouchIDConfirmationController
@@ -237,7 +240,8 @@ public final class GuardDaemonHost {
         guardVersion: String = "guard-v1.0.0",
         webHostSocketPath: String? = nil,
         upstreamBaseURL: URL? = nil,
-        upstreamBearerToken: String? = nil
+        upstreamBearerToken: String? = nil,
+        allowedPeerPins: [SteeryGuardCoreFFI.PeerIdentityPin] = []
     ) {
         self.mode = mode
         self.socketPath = socketPath
@@ -245,6 +249,7 @@ public final class GuardDaemonHost {
         self.webHostSocketPath = webHostSocketPath
         self.upstreamBaseURL = upstreamBaseURL
         self.upstreamBearerToken = upstreamBearerToken
+        self.allowedPeerPins = allowedPeerPins
         self.egressClient = SteeryGuardEgressClient(mode: mode)
         self.egressClient.setUpstream(baseURL: upstreamBaseURL, bearerToken: upstreamBearerToken)
         let vault = GuardSecretVault()
@@ -1370,8 +1375,9 @@ public final class GuardDaemonHost {
         )
     }
 
-    /// Verifies external kernel confinement and same-user UID of a connected `SteeryUI` peer via
-    /// `LOCAL_PEERCRED` + `LOCAL_PEERPID` + Rust `steery_guard_verify_peer_confinement_json`
+    /// Verifies external kernel confinement, same-user UID, and pinned executable/SecCode identity
+    /// of a connected `SteeryUI` peer atomically via `LOCAL_PEERCRED` + `LOCAL_PEERTOKEN`
+    /// (`audit_token_t`) + Rust `steery_guard_verify_peer_socket_confinement_json`
     /// (never trusting self-reported health!).
     public func verifyPeerAndBuildReadyEnvelope(
         peerFD: Int32,
@@ -1381,16 +1387,24 @@ public final class GuardDaemonHost {
         try Self.validatePeerUID(peerUID)
 
         let pid = try GuardIpcTransport.peerPID(of: peerFD)
-        let conf = try SteeryGuardCoreFFI.verifyPeerConfinement(pid: pid)
+        let conf = try SteeryGuardCoreFFI.verifyPeerSocketConfinement(
+            peerFD: peerFD,
+            allowedPeers: allowedPeerPins
+        )
         let allowUnconfined: Bool
         #if DEBUG
         allowUnconfined = allowUnconfinedInDebug
         #else
         allowUnconfined = false
         #endif
-        if !(conf.ok && conf.networkBlockedByKernel == true) && !allowUnconfined {
+        let fullyVerified = conf.ok
+            && conf.networkBlockedByKernel == true
+            && conf.confinementVerified == true
+            && conf.peerIdentityVerified == true
+            && conf.pid == pid
+        if !fullyVerified && !allowUnconfined {
             throw GuardTransportError.invalidEnvelope(
-                conf.error ?? "peer PID \(pid) failed external kernel sandbox_check"
+                conf.error ?? "peer PID \(pid) failed external kernel confinement or identity check"
             )
         }
 

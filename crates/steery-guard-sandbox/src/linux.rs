@@ -794,11 +794,21 @@ pub fn spawn_locked_headless(
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
 
-    use steery_guard_core::confinement::verify_peer_confinement;
+    use steery_guard_core::confinement::{PeerIdentityPin, verify_peer_socket_confinement};
     use steery_guard_ipc::{EnvelopePayload, GuardMessage, SandboxMode, TargetRole};
 
     use crate::linux_seccomp_allowlist_sha256;
     use crate::transport::{create_socketpair, recv_envelope};
+
+    let mut allowed_peers = vec![
+        PeerIdentityPin::from_binary_path(launcher_bin)
+            .map_err(|e| format!("pin launcher binary failed: {e}"))?,
+    ];
+    let engine_pin = PeerIdentityPin::from_binary_path(engine_bin)
+        .map_err(|e| format!("pin engine binary failed: {e}"))?;
+    if !allowed_peers.contains(&engine_pin) {
+        allowed_peers.push(engine_pin);
+    }
 
     let (guard_fd, child_fd) = create_socketpair().map_err(|e| e.to_string())?;
     let engine_c = CString::new(engine_bin.as_os_str().as_bytes())
@@ -967,8 +977,15 @@ pub fn spawn_locked_headless(
         }
     }
 
-    let confinement = match verify_peer_confinement(pid as u32) {
-        Ok(c) => c,
+    let confinement = match verify_peer_socket_confinement(guard_fd.as_raw_fd(), &allowed_peers) {
+        Ok(c) if c.pid == pid as u32 => c,
+        Ok(c) => {
+            reap_linux_child(pid);
+            return Err(format!(
+                "socketpair peer PID {} did not match spawned child PID {pid}",
+                c.pid
+            ));
+        }
         Err(e) => {
             reap_linux_child(pid);
             return Err(format!("external linux confinement check failed: {e}"));

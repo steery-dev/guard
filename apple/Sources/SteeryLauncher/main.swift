@@ -67,12 +67,17 @@ struct SteeryLauncherMain {
         // Close all inherited FDs >= 4 via `/dev/fd` (with RLIMIT_NOFILE fallback) BEFORE Seatbelt.
         GuardIpcTransport.closeFDs(from: 4)
 
+        // Canonicalize paths so Seatbelt literal/subpath rules match resolved `/private/...` paths.
+        let canonPath: (String) -> String = { p in
+            URL(fileURLWithPath: p).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+
         // Apply Seatbelt `gui-windowserver.sb` BEFORE entering closed `SteeryUI`.
         applySeatbelt(
             profile: profileText,
-            homeDir: realHome,
-            bundleDir: bundleDir,
-            childBin: targetBin
+            homeDir: canonPath(realHome),
+            bundleDir: canonPath(bundleDir),
+            childBin: canonPath(targetBin)
         )
 
         // Redirect stdin/stdout/stderr to `/dev/null` and re-sweep any stray FDs >= 4.

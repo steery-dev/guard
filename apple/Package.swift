@@ -24,7 +24,12 @@ let package = Package(
         ),
         .target(
             name: "SteeryGuardBridge",
-            dependencies: ["CSteeryGuardCore", "SteeryGuardIPC"]
+            dependencies: ["CSteeryGuardCore", "SteeryGuardIPC"],
+            linkerSettings: [
+                .linkedFramework("Security", .when(platforms: [.macOS])),
+                .linkedFramework("CoreFoundation", .when(platforms: [.macOS])),
+                .linkedLibrary("bsm", .when(platforms: [.macOS])),
+            ]
         ),
         .target(
             name: "SteeryGuardUI",

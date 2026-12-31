@@ -275,7 +275,10 @@ struct ParsedCardAction {
     body_summary: String,
 }
 
-fn is_valid_rfc3339_timestamp(s: &str) -> bool {
+const MAX_ACTION_BODY_SUMMARY_CHARS: usize = 3600;
+const MAX_ACTION_SUMMARY_CHARS: usize = 4096;
+
+pub(crate) fn is_valid_rfc3339_timestamp(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 20 || b.len() > 64 {
         return false;
@@ -347,713 +350,6 @@ fn short_uuid(id: Uuid) -> String {
 fn clean_field(raw: &str, max: usize) -> String {
     let s = sanitize_biometric_reason(raw, max);
     if s.is_empty() { "?".to_owned() } else { s }
-}
-
-fn req_uuid_field(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    field: &str,
-    ctx: &str,
-) -> Result<Uuid, (ErrorCode, String)> {
-    obj.get(field)
-        .and_then(|v| v.as_str())
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .filter(|u| !u.is_nil())
-        .ok_or_else(|| {
-            (
-                ErrorCode::PolicyDenied,
-                format!("verified card {ctx} missing valid UUID `{field}`"),
-            )
-        })
-}
-
-fn req_nonempty_str<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    field: &str,
-    ctx: &str,
-) -> Result<&'a str, (ErrorCode, String)> {
-    obj.get(field)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            (
-                ErrorCode::PolicyDenied,
-                format!("verified card {ctx} missing non-empty string `{field}`"),
-            )
-        })
-}
-
-fn require_biometric_action(
-    kind: &str,
-    envelope_level: CardResponseLevel,
-    requires_touch: bool,
-) -> Result<(), (ErrorCode, String)> {
-    if envelope_level != CardResponseLevel::Member || !requires_touch {
-        return Err((
-            ErrorCode::PolicyDenied,
-            format!(
-                "verified card payload.action `{kind}` requires biometric (`member`) requirements and envelope level"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_and_summarize_chain_entry(
-    body: &serde_json::Map<String, serde_json::Value>,
-) -> Result<String, (ErrorCode, String)> {
-    let entry = req_nonempty_str(body, "entry", "chain_entry")?;
-    match entry {
-        "genesis" | "joined_control_set" | "workspace_key" => Err((
-            ErrorCode::PolicyDenied,
-            format!("verified card chain_entry `{entry}` is forbidden on approval cards"),
-        )),
-        "role_granted" => {
-            let member = req_uuid_field(body, "member", "chain_entry.role_granted")?;
-            let role = clean_field(
-                req_nonempty_str(body, "role", "chain_entry.role_granted")?,
-                32,
-            );
-            Ok(format!(
-                "grant role \"{role}\" to member:{}",
-                short_uuid(member)
-            ))
-        }
-        "role_removed" => {
-            let member = req_uuid_field(body, "member", "chain_entry.role_removed")?;
-            let role = clean_field(
-                req_nonempty_str(body, "role", "chain_entry.role_removed")?,
-                32,
-            );
-            Ok(format!(
-                "revoke role \"{role}\" from member:{}",
-                short_uuid(member)
-            ))
-        }
-        "member_added" => {
-            let member = req_uuid_field(body, "member", "chain_entry.member_added")?;
-            let keys = body
-                .get("keys")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.member_added missing non-empty `keys`".into(),
-                    )
-                })?;
-            Ok(format!(
-                "add member:{} ({} key(s))",
-                short_uuid(member),
-                keys.len()
-            ))
-        }
-        "member_removed" => {
-            let members = body
-                .get("members")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.member_removed missing non-empty `members`"
-                            .into(),
-                    )
-                })?;
-            let first = members[0]
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .filter(|u| !u.is_nil())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.member_removed contains invalid member UUID"
-                            .into(),
-                    )
-                })?;
-            for m in members.iter().skip(1) {
-                if m.as_str()
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .filter(|u| !u.is_nil())
-                    .is_none()
-                {
-                    return Err((
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.member_removed contains invalid member UUID"
-                            .into(),
-                    ));
-                }
-            }
-            if members.len() == 1 {
-                Ok(format!("remove member:{}", short_uuid(first)))
-            } else {
-                Ok(format!(
-                    "remove {} members ({}, ...)",
-                    members.len(),
-                    short_uuid(first)
-                ))
-            }
-        }
-        "device_added" => {
-            let member = req_uuid_field(body, "member", "chain_entry.device_added")?;
-            let keys = body
-                .get("keys")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.device_added missing non-empty `keys`".into(),
-                    )
-                })?;
-            Ok(format!(
-                "enroll {} device key(s) for member:{}",
-                keys.len(),
-                short_uuid(member)
-            ))
-        }
-        "device_removed" => {
-            let member = req_uuid_field(body, "member", "chain_entry.device_removed")?;
-            let key = req_nonempty_str(body, "key", "chain_entry.device_removed")?;
-            let key_short = clean_field(key, 12);
-            Ok(format!(
-                "remove device key {key_short} for member:{}",
-                short_uuid(member)
-            ))
-        }
-        "device_seal_set" => {
-            let member = req_uuid_field(body, "member", "chain_entry.device_seal_set")?;
-            let signer = req_uuid_field(body, "signer", "chain_entry.device_seal_set")?;
-            Ok(format!(
-                "set seal key on signer:{} for member:{}",
-                short_uuid(signer),
-                short_uuid(member)
-            ))
-        }
-        "holder_enrolled" | "holder_rotated" => {
-            let holder = req_uuid_field(body, "holder", "chain_entry.holder")?;
-            let member = req_uuid_field(body, "member", "chain_entry.holder")?;
-            let _ = req_nonempty_str(body, "key", "chain_entry.holder")?;
-            let _ = req_nonempty_str(body, "reader", "chain_entry.holder")?;
-            let verb = if entry == "holder_enrolled" {
-                "enroll"
-            } else {
-                "rotate"
-            };
-            Ok(format!(
-                "{verb} holder:{} for member:{}",
-                short_uuid(holder),
-                short_uuid(member)
-            ))
-        }
-        "holder_retired" => {
-            let holder = req_uuid_field(body, "holder", "chain_entry.holder_retired")?;
-            Ok(format!("retire holder:{}", short_uuid(holder)))
-        }
-        "rule_set" => {
-            let kind = clean_field(req_nonempty_str(body, "kind", "chain_entry.rule_set")?, 32);
-            if !body.get("rule").is_some_and(|v| v.is_object()) {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card chain_entry.rule_set missing object `rule`".into(),
-                ));
-            }
-            Ok(format!("change chain signing rule for {kind}"))
-        }
-        "account_suspended" => {
-            let owner = req_uuid_field(body, "owner", "chain_entry.account_suspended")?;
-            let nonce = req_nonempty_str(body, "nonce", "chain_entry.account_suspended")?;
-            let nonce_short = clean_field(nonce, 12);
-            Ok(format!(
-                "suspend account {nonce_short} of owner:{}",
-                short_uuid(owner)
-            ))
-        }
-        "policy_set" => {
-            let sha = req_nonempty_str(body, "policy_sha256", "chain_entry.policy_set")?;
-            if !is_hex_sha256(sha) {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card chain_entry.policy_set policy_sha256 must be 64 lowercase hex"
-                        .into(),
-                ));
-            }
-            if let Some(bundle_sha) = body.get("bundle_sha256").and_then(|v| v.as_str())
-                && !is_hex_sha256(bundle_sha)
-            {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card chain_entry.policy_set bundle_sha256 must be 64 lowercase hex"
-                        .into(),
-                ));
-            }
-            Ok(format!("update workspace policy (sha:{})", &sha[..12]))
-        }
-        "chat_linked" => {
-            let member = req_uuid_field(body, "member", "chain_entry.chat_linked")?;
-            let provider = clean_field(
-                req_nonempty_str(body, "provider", "chain_entry.chat_linked")?,
-                24,
-            );
-            let team = clean_field(
-                req_nonempty_str(body, "team", "chain_entry.chat_linked")?,
-                24,
-            );
-            let account = clean_field(
-                req_nonempty_str(body, "account", "chain_entry.chat_linked")?,
-                24,
-            );
-            Ok(format!(
-                "link {provider} {team}/{account} to member:{}",
-                short_uuid(member)
-            ))
-        }
-        "chat_unlinked" => {
-            let provider = clean_field(
-                req_nonempty_str(body, "provider", "chain_entry.chat_unlinked")?,
-                24,
-            );
-            let team = clean_field(
-                req_nonempty_str(body, "team", "chain_entry.chat_unlinked")?,
-                24,
-            );
-            let account = clean_field(
-                req_nonempty_str(body, "account", "chain_entry.chat_unlinked")?,
-                24,
-            );
-            Ok(format!("unlink {provider} {team}/{account}"))
-        }
-        "harnesses_set" => {
-            let drivers = body
-                .get("drivers")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.harnesses_set missing array `drivers`".into(),
-                    )
-                })?;
-            let mut names = Vec::new();
-            for d in drivers.iter().take(4) {
-                let Some(s) = d.as_str() else {
-                    return Err((
-                        ErrorCode::PolicyDenied,
-                        "verified card chain_entry.harnesses_set drivers must be strings".into(),
-                    ));
-                };
-                names.push(clean_field(s, 24));
-            }
-            let suffix = if drivers.len() > 4 { ", ..." } else { "" };
-            Ok(format!(
-                "set workspace harnesses [{}{suffix}]",
-                names.join(", ")
-            ))
-        }
-        other => Err((
-            ErrorCode::PolicyDenied,
-            format!(
-                "verified card chain_entry variant `{}` is not allowlisted",
-                clean_field(other, 32)
-            ),
-        )),
-    }
-}
-
-fn validate_and_summarize_action_body(
-    kind: &str,
-    body: &serde_json::Map<String, serde_json::Value>,
-    envelope_level: CardResponseLevel,
-    requires_touch: bool,
-    workspace_id: Uuid,
-    card_id: Uuid,
-) -> Result<String, (ErrorCode, String)> {
-    match kind {
-        "chain_entry" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            validate_and_summarize_chain_entry(body)
-        }
-        "account_record" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            let account = clean_field(req_nonempty_str(body, "account", "account_record")?, 40);
-            let owner = req_uuid_field(body, "owner", "account_record")?;
-            let version = body
-                .get("version")
-                .and_then(|v| v.as_u64())
-                .filter(|v| *v >= 1)
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card account_record missing positive integer `version`".into(),
-                    )
-                })?;
-            let audience = req_nonempty_str(body, "audience", "account_record")?;
-            if !matches!(audience, "workspace" | "personal") {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card account_record `audience` must be workspace or personal".into(),
-                ));
-            }
-            Ok(format!(
-                "update account \"{account}\" v{version} (audience:{audience}, owner:{})",
-                short_uuid(owner)
-            ))
-        }
-        "go" => {
-            let bound_card = req_nonempty_str(body, "card", "go")?;
-            if bound_card != card_id.to_string() {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card go.card does not match requested card_id".into(),
-                ));
-            }
-            let payload = body
-                .get("payload")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card go missing object `payload`".into(),
-                    )
-                })?;
-            let until = req_nonempty_str(payload, "until", "go.payload")?;
-            if !is_valid_rfc3339_timestamp(until) {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card go.payload.until must be a valid RFC 3339 timestamp".into(),
-                ));
-            }
-            if let Some(items) = payload.get("items").and_then(|v| v.as_array()) {
-                if items.is_empty() || items.len() > 32 {
-                    return Err((
-                        ErrorCode::PolicyDenied,
-                        "verified card go.payload.items must contain 1..=32 calls".into(),
-                    ));
-                }
-                let first = items[0].as_object().ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card go.payload.items[0] must be an object".into(),
-                    )
-                })?;
-                let account = clean_field(req_nonempty_str(first, "account", "go.batch")?, 32);
-                let tool = clean_field(req_nonempty_str(first, "tool", "go.batch")?, 32);
-                let _ = req_uuid_field(first, "holder", "go.batch")?;
-                for item in items.iter().skip(1) {
-                    let Some(io) = item.as_object() else {
-                        return Err((
-                            ErrorCode::PolicyDenied,
-                            "verified card go.payload.items entry must be an object".into(),
-                        ));
-                    };
-                    let _ = req_nonempty_str(io, "account", "go.batch")?;
-                    let _ = req_nonempty_str(io, "tool", "go.batch")?;
-                    let _ = req_uuid_field(io, "holder", "go.batch")?;
-                }
-                Ok(format!(
-                    "batch {} call(s) ({tool} on {account})",
-                    items.len()
-                ))
-            } else if let Some(uses) = payload.get("uses").and_then(|v| v.as_u64()) {
-                if uses == 0 {
-                    return Err((
-                        ErrorCode::PolicyDenied,
-                        "verified card standing go.payload.uses must be >= 1".into(),
-                    ));
-                }
-                let account = clean_field(req_nonempty_str(payload, "account", "go.standing")?, 32);
-                let tool = clean_field(req_nonempty_str(payload, "tool", "go.standing")?, 32);
-                Ok(format!("allow {tool} on {account} (up to {uses} uses)"))
-            } else {
-                let account = clean_field(req_nonempty_str(payload, "account", "go.once")?, 32);
-                let tool = clean_field(req_nonempty_str(payload, "tool", "go.once")?, 32);
-                let holder = req_uuid_field(payload, "holder", "go.once")?;
-                Ok(format!(
-                    "run {tool} on {account} (once, holder:{})",
-                    short_uuid(holder)
-                ))
-            }
-        }
-        "session_lease" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            let member = req_uuid_field(body, "member", "session_lease")?;
-            let _session = req_uuid_field(body, "session", "session_lease")?;
-            let runner = req_nonempty_str(body, "runner_key", "session_lease")?;
-            let accounts = body
-                .get("allowed_accounts")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card session_lease missing non-empty `allowed_accounts`".into(),
-                    )
-                })?;
-            let read_only = body
-                .get("read_only")
-                .and_then(|v| v.as_bool())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card session_lease missing boolean `read_only`".into(),
-                    )
-                })?;
-            let until = req_nonempty_str(body, "until", "session_lease")?;
-            if !is_valid_rfc3339_timestamp(until) {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card session_lease.until must be a valid RFC 3339 timestamp".into(),
-                ));
-            }
-            let mode = if read_only { "read-only" } else { "read/write" };
-            let first_acc = accounts[0]
-                .as_str()
-                .map(|s| clean_field(s, 24))
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card session_lease allowed_accounts entries must be strings"
-                            .into(),
-                    )
-                })?;
-            let runner_short = clean_field(runner, 12);
-            Ok(format!(
-                "lease {mode} ({} acct(s), {first_acc}) for member:{} to runner:{runner_short}",
-                accounts.len(),
-                short_uuid(member)
-            ))
-        }
-        "channel_config_patch" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            let body_ws = req_uuid_field(body, "workspace_id", "channel_config_patch")?;
-            if body_ws != workspace_id {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card channel_config_patch.workspace_id does not match workspace"
-                        .into(),
-                ));
-            }
-            let _ch_id = req_uuid_field(body, "channel_id", "channel_config_patch")?;
-            let ch_kind = clean_field(req_nonempty_str(body, "kind", "channel_config_patch")?, 24);
-            let label = clean_field(
-                req_nonempty_str(body, "channel_label", "channel_config_patch")?,
-                32,
-            );
-            let base_v = body
-                .get("base_version")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card channel_config_patch missing integer `base_version`".into(),
-                    )
-                })?;
-            let patch = body
-                .get("patch")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card channel_config_patch missing object `patch`".into(),
-                    )
-                })?;
-            let patch_op = clean_field(
-                req_nonempty_str(patch, "op", "channel_config_patch.patch")?,
-                32,
-            );
-            Ok(format!(
-                "patch {ch_kind} channel \"{label}\" op={patch_op} (v{base_v})"
-            ))
-        }
-        "secret_unlock_grant" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            let body_ws = req_uuid_field(body, "workspace_id", "secret_unlock_grant")?;
-            if body_ws != workspace_id {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card secret_unlock_grant.workspace_id does not match workspace"
-                        .into(),
-                ));
-            }
-            let slug = clean_field(req_nonempty_str(body, "slug", "secret_unlock_grant")?, 32);
-            let label = clean_field(req_nonempty_str(body, "label", "secret_unlock_grant")?, 32);
-            let _owner = req_uuid_field(body, "owner_user_id", "secret_unlock_grant")?;
-            let runner = req_uuid_field(body, "runner_key", "secret_unlock_grant")?;
-            let _reader = req_nonempty_str(body, "runner_reader", "secret_unlock_grant")?;
-            let ttl = body
-                .get("ttl_secs")
-                .and_then(|v| v.as_u64())
-                .filter(|t| (1..=900).contains(t))
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card secret_unlock_grant.ttl_secs must be 1..=900".into(),
-                    )
-                })?;
-            Ok(format!(
-                "unlock secret \"{label}\" ({slug}) for runner:{} ({ttl}s)",
-                short_uuid(runner)
-            ))
-        }
-        "bundle_share" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            let body_ws = req_uuid_field(body, "workspace_id", "bundle_share")?;
-            if body_ws != workspace_id {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card bundle_share.workspace_id does not match workspace".into(),
-                ));
-            }
-            let _bundle_id = req_uuid_field(body, "bundle_id", "bundle_share")?;
-            let slug = clean_field(req_nonempty_str(body, "slug", "bundle_share")?, 32);
-            let label = clean_field(req_nonempty_str(body, "label", "bundle_share")?, 32);
-            let _owner = req_uuid_field(body, "owner_user_id", "bundle_share")?;
-            let _base_v = body
-                .get("base_version")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card bundle_share missing integer `base_version`".into(),
-                    )
-                })?;
-            let tier = clean_field(req_nonempty_str(body, "target_tier", "bundle_share")?, 24);
-            let bio = body
-                .get("require_biometric")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            Ok(format!(
-                "share bundle \"{label}\" ({slug}) tier={tier} bio={bio}"
-            ))
-        }
-        "machine_command" => {
-            let body_ws = req_uuid_field(body, "workspace_id", "machine_command")?;
-            if body_ws != workspace_id {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card machine_command.workspace_id does not match workspace".into(),
-                ));
-            }
-            let target = req_uuid_field(body, "target_machine_id", "machine_command")?;
-            let expires = req_nonempty_str(body, "expires_at", "machine_command")?;
-            if !is_valid_rfc3339_timestamp(expires) {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card machine_command.expires_at must be a valid RFC 3339 timestamp"
-                        .into(),
-                ));
-            }
-            let action_obj = body
-                .get("action")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::PolicyDenied,
-                        "verified card machine_command missing object `action`".into(),
-                    )
-                })?;
-            let op = clean_field(
-                req_nonempty_str(action_obj, "op", "machine_command.action")?,
-                32,
-            );
-            let detail = action_obj
-                .get("driver")
-                .or_else(|| action_obj.get("slug"))
-                .or_else(|| action_obj.get("program"))
-                .or_else(|| action_obj.get("chat"))
-                .and_then(|v| v.as_str())
-                .map(|s| format!(" target={}", clean_field(s, 32)))
-                .unwrap_or_default();
-            Ok(format!("machine:{} op={op}{detail}", short_uuid(target)))
-        }
-        "machine_maintenance" => {
-            require_biometric_action(kind, envelope_level, requires_touch)?;
-            let body_ws = req_uuid_field(body, "workspace_id", "machine_maintenance")?;
-            if body_ws != workspace_id {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card machine_maintenance.workspace_id does not match workspace"
-                        .into(),
-                ));
-            }
-            let body_card = req_uuid_field(body, "card_id", "machine_maintenance")?;
-            if body_card != card_id {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card machine_maintenance.card_id does not match card_id".into(),
-                ));
-            }
-            let _owner = req_uuid_field(body, "owner_user_id", "machine_maintenance")?;
-            let expires = req_nonempty_str(body, "expires_at", "machine_maintenance")?;
-            if !is_valid_rfc3339_timestamp(expires) {
-                return Err((
-                    ErrorCode::PolicyDenied,
-                    "verified card machine_maintenance.expires_at must be a valid RFC 3339 timestamp"
-                        .into(),
-                ));
-            }
-            let op_obj = body.get("op").and_then(|v| v.as_object()).ok_or_else(|| {
-                (
-                    ErrorCode::PolicyDenied,
-                    "verified card machine_maintenance missing object `op`".into(),
-                )
-            })?;
-            let op_name = req_nonempty_str(op_obj, "op", "machine_maintenance.op")?;
-            match op_name {
-                "rollback_runtime" => {
-                    let targets = op_obj
-                        .get("targets")
-                        .and_then(|v| v.as_array())
-                        .filter(|a| !a.is_empty() && a.len() <= 64)
-                        .ok_or_else(|| {
-                            (
-                                ErrorCode::PolicyDenied,
-                                "verified card machine_maintenance.rollback_runtime missing non-empty `targets`"
-                                    .into(),
-                            )
-                        })?;
-                    Ok(format!("rollback runtime on {} machine(s)", targets.len()))
-                }
-                "pool_onboarding" => {
-                    let machine_id = req_uuid_field(
-                        op_obj,
-                        "machine_id",
-                        "machine_maintenance.pool_onboarding",
-                    )?;
-                    let component = clean_field(
-                        req_nonempty_str(
-                            op_obj,
-                            "component",
-                            "machine_maintenance.pool_onboarding",
-                        )?,
-                        24,
-                    );
-                    let harness = op_obj
-                        .get("harness")
-                        .and_then(|v| v.as_str())
-                        .map(|h| format!(" harness={}", clean_field(h, 24)))
-                        .unwrap_or_default();
-                    Ok(format!(
-                        "pool {component} on machine:{}{harness}",
-                        short_uuid(machine_id)
-                    ))
-                }
-                other => Err((
-                    ErrorCode::PolicyDenied,
-                    format!(
-                        "verified card machine_maintenance op `{}` is not allowlisted",
-                        clean_field(other, 32)
-                    ),
-                )),
-            }
-        }
-        other => Err((
-            ErrorCode::PolicyDenied,
-            format!(
-                "verified card payload.action.envelope.kind `{}` is not allowlisted",
-                clean_field(other, 32)
-            ),
-        )),
-    }
 }
 
 fn validate_and_summarize_card_action(
@@ -1190,15 +486,15 @@ fn validate_and_summarize_card_action(
                 .into(),
         ));
     }
-    let Some(body_obj) = env.body.as_object() else {
+    if !env.body.is_object() {
         return Err((
             ErrorCode::PolicyDenied,
             "verified card payload.action.envelope.body must be a JSON object".into(),
         ));
-    };
-    let body_summary = validate_and_summarize_action_body(
+    }
+    let body_summary = crate::action_body::validate_and_summarize_action_body(
         &env.kind,
-        body_obj,
+        &env.body,
         env.level,
         requires_touch,
         workspace_id,
@@ -1616,7 +912,8 @@ pub fn verify_card_for_answer(
     let (action_hash, action_kind, action_level, raw_summary) = match parsed_action {
         Some(action) => {
             let clean_kind = sanitize_biometric_reason(&action.kind, 48);
-            let clean_body = sanitize_biometric_reason(&action.body_summary, 120);
+            let clean_body =
+                sanitize_biometric_reason(&action.body_summary, MAX_ACTION_BODY_SUMMARY_CHARS);
             match stance {
                 CardResponseStance::Rejection => (
                     None,
@@ -1657,7 +954,7 @@ pub fn verify_card_for_answer(
 
     let (display_title, title_unverified_sealed) =
         resolve_card_title_for_display(title_raw, workspace_id, card_id, root);
-    let action_summary = sanitize_biometric_reason(&raw_summary, 240);
+    let action_summary = sanitize_biometric_reason(&raw_summary, MAX_ACTION_SUMMARY_CHARS);
 
     Ok(VerifiedCardForAnswer {
         workspace_id,
@@ -2776,7 +2073,7 @@ pub fn parse_uncompressed_sec1_p256(encoded: &str) -> Result<VerifyingKey, Strin
         .map_err(|_| "public key is not a valid P-256 curve point".to_string())
 }
 
-fn is_hex_sha256(s: &str) -> bool {
+pub(crate) fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -3689,6 +2986,15 @@ mod verify_card_tests {
         }])
     }
 
+    fn test_p256_key(seed: u8) -> (String, String) {
+        let sk = p256::ecdsa::SigningKey::from_bytes(&[seed; 32].into()).unwrap();
+        let sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+        let b64 = URL_SAFE_NO_PAD.encode(&sec1);
+        let mut fp = hex::encode(Sha256::digest(&sec1));
+        fp.truncate(16);
+        (b64, fp)
+    }
+
     #[test]
     fn verify_card_covers_all_allowlisted_action_kinds_and_wysiwys_summaries() {
         let ws = Uuid::now_v7();
@@ -3696,6 +3002,11 @@ mod verify_card_tests {
         let actor = Uuid::now_v7();
         let holder = Uuid::now_v7();
         let empty = serde_json::Map::new();
+        let (runner_pk, runner_fp) = test_p256_key(0x11);
+        let (reader_pk, reader_fp) = test_p256_key(0x22);
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let acct_id =
+            hex::encode(Sha256::digest(format!("{actor}:{nonce}").as_bytes()))[..32].to_owned();
 
         let cases: Vec<(&str, serde_json::Value, &str, serde_json::Value, &str)> = vec![
             (
@@ -3707,35 +3018,50 @@ mod verify_card_tests {
             ),
             (
                 "account_record",
-                serde_json::json!({"account": "gh-prod", "nonce": "0123456789abcdef0123456789abcdef", "version": 3, "min_token_version": 1, "owner": actor.to_string(), "audience": "workspace"}),
+                serde_json::json!({
+                    "account": acct_id,
+                    "nonce": nonce,
+                    "version": 3,
+                    "min_token_version": 2,
+                    "owner": actor.to_string(),
+                    "audience": "workspace",
+                    "holders": [holder.to_string()],
+                    "upstream": "https://api.github.com/mcp",
+                    "hosts": ["api.github.com"],
+                    "tools": {
+                        "read_pr": {"sha256": HEAD, "rule": "allow", "ask": [], "callers": []}
+                    },
+                    "limits": [],
+                    "expires_at": "2027-01-01T00:00:00Z"
+                }),
                 "member",
                 member_req(),
-                "update account \"gh-prod\" v3",
+                "min_tok=2",
             ),
             (
                 "go",
-                serde_json::json!({"card": card_id.to_string(), "payload": {"account": "linear", "tool": "issues.delete", "args": {}, "holder": holder.to_string(), "until": "2026-12-31T01:00:00Z"}}),
+                serde_json::json!({"card": card_id.to_string(), "payload": {"account": "linear", "tool": "issues.delete", "args": {"id": "ENG-1"}, "holder": holder.to_string(), "until": "2026-12-31T01:00:00Z"}}),
                 "member",
                 member_req(),
-                "run issues.delete on linear",
+                "run issues.delete on linear args={id=ENG-1}",
             ),
             (
                 "session_lease",
-                serde_json::json!({"member": actor.to_string(), "session": Uuid::now_v7().to_string(), "runner_key": "BRunnerPubKey123", "allowed_accounts": ["github"], "read_only": true, "until": "2026-12-31T01:00:00Z"}),
+                serde_json::json!({"member": actor.to_string(), "session": Uuid::now_v7().to_string(), "runner_key": runner_pk, "allowed_accounts": ["github", "billing"], "read_only": true, "until": "2026-12-31T01:00:00Z"}),
                 "member",
                 member_req(),
-                "lease read-only (1 acct(s), github)",
+                "accounts=[github, billing]",
             ),
             (
                 "channel_config_patch",
-                serde_json::json!({"workspace_id": ws.to_string(), "channel_id": Uuid::now_v7().to_string(), "kind": "slack", "channel_label": "ops-alerts", "base_version": 2, "patch": {"op": "slack_held_channels", "add": ["C123"]}}),
+                serde_json::json!({"workspace_id": ws.to_string(), "channel_id": Uuid::now_v7().to_string(), "kind": "slack", "channel_label": "ops-alerts", "base_version": 2, "patch": {"op": "slack_held_channels", "add": ["C0123456789"]}}),
                 "member",
                 member_req(),
-                "patch slack channel \"ops-alerts\" op=slack_held_channels",
+                "slack_held_channels add=[C0123456789]",
             ),
             (
                 "secret_unlock_grant",
-                serde_json::json!({"workspace_id": ws.to_string(), "slug": "prod-db", "label": "Prod DB", "version": 1, "lock_policy_sha256": HEAD, "owner_user_id": actor.to_string(), "runner_key": holder.to_string(), "runner_reader": "BReader", "ttl_secs": 120}),
+                serde_json::json!({"workspace_id": ws.to_string(), "slug": "prod-db", "label": "Prod DB", "version": 1, "lock_policy_sha256": HEAD, "owner_user_id": actor.to_string(), "runner_key": holder.to_string(), "runner_reader": reader_pk, "ttl_secs": 120}),
                 "member",
                 member_req(),
                 "unlock secret \"Prod DB\" (prod-db)",
@@ -3745,14 +3071,14 @@ mod verify_card_tests {
                 serde_json::json!({"workspace_id": ws.to_string(), "bundle_id": Uuid::now_v7().to_string(), "slug": "aws-prod", "label": "AWS Prod", "owner_user_id": actor.to_string(), "base_version": 4, "target_tier": "touch", "require_biometric": true}),
                 "member",
                 member_req(),
-                "share bundle \"AWS Prod\" (aws-prod) tier=touch bio=true",
+                "share bundle \"AWS Prod\" (aws-prod) v4 tier=touch bio=true",
             ),
             (
                 "machine_command",
-                serde_json::json!({"workspace_id": ws.to_string(), "target_machine_id": holder.to_string(), "action": {"op": "harness_install", "driver": "claude-code"}, "expires_at": "2026-12-31T01:00:00Z"}),
+                serde_json::json!({"workspace_id": ws.to_string(), "target_machine_id": holder.to_string(), "action": {"op": "harness_install", "driver": "claude-code", "version": "1.2.3", "pinned_sha256": HEAD, "auto_update": false}, "expires_at": "2026-12-31T01:00:00Z"}),
                 "machine",
                 machine_req(),
-                "op=harness_install target=claude-code",
+                "harness_install driver=claude-code ver=1.2.3",
             ),
             (
                 "machine_maintenance",
@@ -3763,6 +3089,7 @@ mod verify_card_tests {
             ),
         ];
 
+        assert!(!runner_fp.is_empty() && !reader_fp.is_empty());
         for (kind, body, level, reqs, expected_substr) in cases {
             let card = base_card(ws, card_id, kind, body, level, reqs);
             let verified = verify_card_for_answer(&card, ws, card_id, HEAD, "go", &empty, None)
@@ -3774,6 +3101,130 @@ mod verify_card_tests {
                 verified.action_summary
             );
         }
+    }
+
+    #[test]
+    fn verify_card_surfaces_multi_target_governance_and_fails_closed_on_smuggling() {
+        let ws = Uuid::now_v7();
+        let card_id = Uuid::now_v7();
+        let actor = Uuid::now_v7();
+        let h1 = Uuid::now_v7();
+        let h2 = Uuid::now_v7();
+        let empty = serde_json::Map::new();
+        let (pk_member, fp_member) = test_p256_key(0x33);
+        let (pk_machine, fp_machine) = test_p256_key(0x44);
+
+        // 1. PolicySet chain_rules surfaced; unknown field rejected.
+        let pol = base_card(
+            ws,
+            card_id,
+            "chain_entry",
+            serde_json::json!({
+                "entry": "policy_set",
+                "policy_sha256": HEAD,
+                "chain_rules": {
+                    "rule_set": {"role": "admin", "count": 1},
+                    "member_added": {"role": "member", "count": "all"}
+                }
+            }),
+            "member",
+            member_req(),
+        );
+        let v = verify_card_for_answer(&pol, ws, card_id, HEAD, "go", &empty, None).unwrap();
+        assert!(v.action_summary.contains("rule_set:1 of role:admin"));
+        assert!(v.action_summary.contains("member_added:all of role:member"));
+        let mut pol_extra = pol.clone();
+        pol_extra["payload"]["action"]["envelope"]["body"]["unknown"] = serde_json::json!(true);
+        assert!(verify_card_for_answer(&pol_extra, ws, card_id, HEAD, "go", &empty, None).is_err());
+
+        // 2. device_added surfaces key levels & fingerprints; invalid key rejected.
+        let dev = base_card(
+            ws,
+            card_id,
+            "chain_entry",
+            serde_json::json!({
+                "entry": "device_added",
+                "member": actor.to_string(),
+                "keys": [
+                    {"signer": Uuid::now_v7().to_string(), "key": pk_member, "level": "member"},
+                    {"signer": Uuid::now_v7().to_string(), "key": pk_machine, "level": "machine"}
+                ]
+            }),
+            "member",
+            member_req(),
+        );
+        let v = verify_card_for_answer(&dev, ws, card_id, HEAD, "go", &empty, None).unwrap();
+        assert!(v.action_summary.contains(&format!("member:fp:{fp_member}")));
+        assert!(
+            v.action_summary
+                .contains(&format!("machine:fp:{fp_machine}"))
+        );
+
+        // 3. go batch renders ALL items including item[1..] args and until.
+        let batch = base_card(
+            ws,
+            card_id,
+            "go",
+            serde_json::json!({
+                "card": card_id.to_string(),
+                "payload": {
+                    "items": [
+                        {"account": "ro", "tool": "get", "args": {}, "holder": h1.to_string(), "until": "2026-12-31T01:00:00Z"},
+                        {"account": "prod", "tool": "nuke_db", "args": {"force": true}, "holder": h2.to_string(), "until": "2026-12-31T01:05:00Z"}
+                    ],
+                    "until": "2026-12-31T01:10:00Z"
+                }
+            }),
+            "member",
+            member_req(),
+        );
+        let v = verify_card_for_answer(&batch, ws, card_id, HEAD, "go", &empty, None).unwrap();
+        assert!(v.action_summary.contains("nuke_db@prod"));
+        assert!(v.action_summary.contains("force=true"));
+        assert!(v.action_summary.contains("until=2026-12-31T01:10:00Z"));
+
+        // 4. un-allowlisted machine_command op fails closed.
+        let bad_mc = base_card(
+            ws,
+            card_id,
+            "machine_command",
+            serde_json::json!({
+                "workspace_id": ws.to_string(),
+                "target_machine_id": h1.to_string(),
+                "action": {"op": "exec_shell", "cmd": "id"},
+                "expires_at": "2026-12-31T01:00:00Z"
+            }),
+            "member",
+            member_req(),
+        );
+        assert!(verify_card_for_answer(&bad_mc, ws, card_id, HEAD, "go", &empty, None).is_err());
+
+        // 5. FFI fetch_verified_card fails closed when active_verified_chain is None.
+        let handle = crate::ffi::steery_guard_egress_new(false);
+        let req_c = std::ffi::CString::new(
+            serde_json::json!({
+                "workspace_id": ws.to_string(),
+                "card_id": card_id.to_string(),
+                "expected_chain_head": HEAD,
+                "button_id": "go",
+                "values": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resp_ptr = unsafe {
+            crate::ffi::steery_guard_egress_fetch_verified_card_json(handle, 1, req_c.as_ptr())
+        };
+        let resp = unsafe { std::ffi::CStr::from_ptr(resp_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe {
+            crate::ffi::steery_guard_string_free(resp_ptr);
+            crate::ffi::steery_guard_egress_free(handle);
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["kind"], "err");
+        assert_eq!(parsed["body"]["code"], "POLICY_DENIED");
     }
 
     #[test]

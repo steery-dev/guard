@@ -4,6 +4,7 @@
 //! repository (`github.com/steery-dev/guard`) and bind into Swift via C-ABI so macOS,
 //! Linux, and iOS share one single cryptographic and trust verification engine.
 
+mod action_body;
 pub mod chain;
 pub mod confinement;
 pub mod crypto;

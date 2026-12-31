@@ -23,11 +23,35 @@ public final class GuardURLPolicyStore: @unchecked Sendable {
         "x-apple.systempreferences",
     ]
 
+    public static let maxVerifiedURLs = 1024
+
     private let lock = NSLock()
     private var alwaysAllowedHosts: Set<String> = []
+    private var verifiedURLs: Set<String> = []
+    private var verifiedURLOrder: [String] = []
     private var knownGitHubLinearPaths: [(host: String, path: String)] = []
 
     public init() {}
+
+    private static func hasControlCharacters(_ raw: String) -> Bool {
+        raw.utf8.contains { $0 < 0x20 || $0 == 0x7F }
+    }
+
+    private static func canonicalizeURL(_ rawURL: String) -> (normalized: String, url: URL, scheme: String)? {
+        guard !hasControlCharacters(rawURL),
+              let url = URL(string: rawURL),
+              let scheme = url.scheme?.lowercased(),
+              allowedSchemes.contains(scheme),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.scheme = scheme
+        if let host = components.host {
+            components.host = host.lowercased()
+        }
+        guard let normalized = components.string else { return nil }
+        return (normalized, url, scheme)
+    }
 
     public func allowHostAlways(_ host: String) {
         lock.lock()
@@ -35,26 +59,65 @@ public final class GuardURLPolicyStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Records a URL extracted by Guard itself from a Guard-decrypted payload into Guard's bounded
+    /// verified URL set (and shortened GitHub/Linear prefix cache when applicable).
+    /// Schemes that always require explicit consent (`x-apple.systempreferences`, `slack`) are never recorded.
     public func recordTrustedServerLink(_ rawURL: String) {
-        guard let url = URL(string: rawURL),
-              let host = url.host?.lowercased(),
-              host == "github.com" || host == "linear.app" else {
+        guard let (normalized, url, scheme) = Self.canonicalizeURL(rawURL),
+              scheme != "x-apple.systempreferences",
+              scheme != "slack" else {
             return
         }
-        let cleanPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !cleanPath.isEmpty else { return }
         lock.lock()
-        knownGitHubLinearPaths.append((host: host, path: cleanPath))
+        if !verifiedURLs.contains(normalized) {
+            if verifiedURLOrder.count >= Self.maxVerifiedURLs {
+                let evicted = verifiedURLOrder.removeFirst()
+                verifiedURLs.remove(evicted)
+            }
+            verifiedURLOrder.append(normalized)
+            verifiedURLs.insert(normalized)
+        }
+        if (scheme == "https" || scheme == "http"),
+           url.user == nil,
+           url.password == nil,
+           let host = url.host?.lowercased(),
+           host == "github.com" || host == "linear.app" {
+            let cleanPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !cleanPath.isEmpty {
+                if knownGitHubLinearPaths.count >= Self.maxVerifiedURLs {
+                    knownGitHubLinearPaths.removeFirst()
+                }
+                knownGitHubLinearPaths.append((host: host, path: cleanPath))
+            }
+        }
         lock.unlock()
     }
 
+    /// Returns `true` strictly if `rawURL` matches an exact canonical URL previously recorded by
+    /// Guard itself from a Guard-decrypted payload.
+    public func isGuardVerifiedURL(_ rawURL: String) -> Bool {
+        guard let (normalized, _, scheme) = Self.canonicalizeURL(rawURL),
+              scheme != "x-apple.systempreferences",
+              scheme != "slack" else {
+            return false
+        }
+        lock.lock()
+        let ok = verifiedURLs.contains(normalized)
+        lock.unlock()
+        return ok
+    }
+
     /// Evaluates whether `rawURL` can open immediately or requires Guard's verbatim Full-URL Consent Sheet.
-    /// URLs constructed by the closed box (`constructedByClosedBox == true`) NEVER auto-open via shortened-path match.
+    /// Defaults to fail-closed (`constructedByClosedBox == true`): URLs constructed by the closed box
+    /// NEVER auto-open via `steery://`, `alwaysAllowedHosts`, or shortened-path match.
     public func evaluate(
         _ rawURL: String,
         strictMode: Bool,
-        constructedByClosedBox: Bool = false
+        constructedByClosedBox: Bool = true
     ) -> GuardURLDecision {
+        guard !Self.hasControlCharacters(rawURL) else {
+            return .deny("URL contains control characters")
+        }
         guard let url = URL(string: rawURL),
               let scheme = url.scheme?.lowercased() else {
             return .deny("Malformed URL")
@@ -83,10 +146,13 @@ public final class GuardURLPolicyStore: @unchecked Sendable {
             return .allow(url)
         }
 
-        // Shortened GitHub/Linear path with zero query string opens cleanly without re-prompting.
+        // Shortened GitHub/Linear path with zero query, fragment, or userinfo opens cleanly without re-prompting.
         if !constructedByClosedBox,
            (host == "github.com" || host == "linear.app"),
-           (url.query == nil || url.query?.isEmpty == true) {
+           (url.query == nil || url.query?.isEmpty == true),
+           (url.fragment == nil || url.fragment?.isEmpty == true),
+           url.user == nil,
+           url.password == nil {
             let candidate = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if !candidate.isEmpty,
                knownPaths.contains(where: { $0.host == host && ($0.path == candidate || $0.path.hasPrefix(candidate + "/")) }) {
@@ -104,6 +170,11 @@ public final class GuardURLConsentController {
     private let watchdog = WindowOverlapWatchdog()
     private var panel: NSPanel?
 
+    /// Optional hooks used solely by non-interactive self-verification harnesses; production
+    /// leaves both `nil` so real consent sheets and `NSWorkspace.shared.open` run.
+    public var consentPresenter: (@MainActor (URL, String, Bool) async -> (approved: Bool, alwaysAllowHost: Bool))?
+    public var urlOpener: (@MainActor (URL) -> Bool)?
+
     public init(policy: GuardURLPolicyStore) {
         self.policy = policy
     }
@@ -111,20 +182,30 @@ public final class GuardURLConsentController {
     public func confirmAndOpen(
         rawURL: String,
         strictMode: Bool,
-        constructedByClosedBox: Bool = false
+        constructedByClosedBox: Bool = true
     ) async -> Bool {
         switch policy.evaluate(rawURL, strictMode: strictMode, constructedByClosedBox: constructedByClosedBox) {
         case .allow(let url):
-            return NSWorkspace.shared.open(url)
+            return urlOpener?(url) ?? NSWorkspace.shared.open(url)
         case .deny:
             return false
         case .prompt(let url, let host):
-            let decision = await presentSheet(url: url, host: host, allowAlwaysOption: !strictMode)
+            let scheme = url.scheme?.lowercased() ?? ""
+            let allowAlwaysOption = !strictMode
+                && scheme != "steery"
+                && scheme != "slack"
+                && scheme != "x-apple.systempreferences"
+            let decision: (approved: Bool, alwaysAllowHost: Bool)
+            if let presenter = consentPresenter {
+                decision = await presenter(url, host, allowAlwaysOption)
+            } else {
+                decision = await presentSheet(url: url, host: host, allowAlwaysOption: allowAlwaysOption)
+            }
             guard decision.approved else { return false }
-            if decision.alwaysAllowHost {
+            if decision.alwaysAllowHost && allowAlwaysOption {
                 policy.allowHostAlways(host)
             }
-            return NSWorkspace.shared.open(url)
+            return urlOpener?(url) ?? NSWorkspace.shared.open(url)
         }
     }
 

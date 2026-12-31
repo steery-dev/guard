@@ -11,6 +11,22 @@ public struct OverlappingWindowHit: Sendable, Equatable {
     public let layer: Int
     public let intersectionWidth: Double
     public let intersectionHeight: Double
+
+    public init(
+        ownerPID: pid_t,
+        ownerName: String,
+        windowNumber: Int,
+        layer: Int,
+        intersectionWidth: Double,
+        intersectionHeight: Double
+    ) {
+        self.ownerPID = ownerPID
+        self.ownerName = ownerName
+        self.windowNumber = windowNumber
+        self.layer = layer
+        self.intersectionWidth = intersectionWidth
+        self.intersectionHeight = intersectionHeight
+    }
 }
 
 /// 3-moment overlay tamper detector protecting Guard's Touch ID, Secret Entry, and URL Consent sheets

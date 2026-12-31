@@ -22,7 +22,7 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use steery_guard_ipc::policy::{
-    AudienceClass, CatalogOpId, PlainJudgeBudget, scrub_response_secrets,
+    AudienceClass, CatalogOpId, PlainJudgeBudget, sanitize_biometric_reason, scrub_response_secrets,
 };
 use steery_guard_ipc::{
     EnvelopePayload, ErrorBody, ErrorCode, FrameKind, GuardMode, IpcEnvelope, NetCatalogCall,
@@ -176,6 +176,467 @@ pub struct PreparedCardAnswerForSigning {
     pub envelope: CardResponseEnvelope,
     pub signing_message: String,
     pub sealed_field_count: usize,
+}
+
+/// Guard-verified card metadata and cryptographically derived signing fields obtained directly
+/// from Guard's own `/v1/ops/cards.get` egress (never from untrusted locked-box peer claims).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedCardForAnswer {
+    pub workspace_id: Uuid,
+    pub card_id: Uuid,
+    pub title: String,
+    pub button_id: String,
+    pub button_label: String,
+    pub content_sha256: String,
+    pub stance: CardResponseStance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_kind: Option<String>,
+    pub action_summary: String,
+}
+
+/// Verifies a raw `Card` JSON object fetched by Guard from `/v1/ops/cards.get` and strictly
+/// derives `content_sha256`, `stance`, optional `action_hash`, and sanitized display metadata
+/// inside Guard without trusting any peer-supplied hashes or stance.
+pub fn verify_card_for_answer(
+    card_val: &serde_json::Value,
+    workspace_id: Uuid,
+    card_id: Uuid,
+    button_id: &str,
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> Result<VerifiedCardForAnswer, (ErrorCode, String)> {
+    let Some(card_obj) = card_val.as_object() else {
+        return Err((
+            ErrorCode::Upstream,
+            "verified cards.get response must be a JSON object".into(),
+        ));
+    };
+
+    let actual_id = card_obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| {
+            (
+                ErrorCode::Upstream,
+                "verified card missing valid UUID `id`".into(),
+            )
+        })?;
+    if actual_id != card_id {
+        return Err((
+            ErrorCode::PolicyDenied,
+            "verified card id does not match requested card_id".into(),
+        ));
+    }
+
+    let actual_ws = card_obj
+        .get("workspace")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| {
+            (
+                ErrorCode::PolicyDenied,
+                "verified card missing workspace binding".into(),
+            )
+        })?;
+    if actual_ws != workspace_id {
+        return Err((
+            ErrorCode::PolicyDenied,
+            "verified card workspace does not match requested workspace_id".into(),
+        ));
+    }
+
+    if let Some(status) = card_obj.get("status") {
+        let Some(status_str) = status.as_str() else {
+            return Err((
+                ErrorCode::Upstream,
+                "verified card status must be a string".into(),
+            ));
+        };
+        if status_str != "open" {
+            return Err((
+                ErrorCode::PolicyDenied,
+                format!("cannot sign answer for card in status `{status_str}`"),
+            ));
+        }
+    }
+
+    let title_raw = card_obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            (
+                ErrorCode::Upstream,
+                "verified card missing string `title`".into(),
+            )
+        })?;
+    let body_raw = card_obj
+        .get("body")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            (
+                ErrorCode::Upstream,
+                "verified card missing string `body`".into(),
+            )
+        })?;
+    let view_arr = card_obj
+        .get("view")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            (
+                ErrorCode::Upstream,
+                "verified card missing array `view`".into(),
+            )
+        })?;
+    let links_arr = match card_obj.get("links") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_array().ok_or_else(|| {
+            (
+                ErrorCode::Upstream,
+                "verified card `links` must be an array".into(),
+            )
+        })?),
+    };
+    let input_arr = match card_obj.get("input") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Upstream,
+                    "verified card `input` must be an array".into(),
+                )
+            })?
+            .clone(),
+    };
+
+    // Canonical card content hash matching `steery_types::signature::content_sha256` and
+    // `SteeryKit::Request.content`: `{title, body, payload?, view, links?, input}`.
+    let mut content = serde_json::Map::new();
+    content.insert(
+        "title".into(),
+        serde_json::Value::String(title_raw.to_owned()),
+    );
+    content.insert(
+        "body".into(),
+        serde_json::Value::String(body_raw.to_owned()),
+    );
+    if let Some(payload) = card_obj.get("payload")
+        && !payload.is_null()
+    {
+        content.insert("payload".into(), payload.clone());
+    }
+    content.insert("view".into(), serde_json::Value::Array(view_arr.clone()));
+    if let Some(links) = links_arr
+        && !links.is_empty()
+    {
+        content.insert("links".into(), serde_json::Value::Array(links.clone()));
+    }
+    content.insert("input".into(), serde_json::Value::Array(input_arr.clone()));
+    let content_sha256 = canonical_sha256(&serde_json::Value::Object(content)).map_err(|e| {
+        (
+            ErrorCode::Upstream,
+            format!("canonical card content hash failed: {e}"),
+        )
+    })?;
+
+    // Inspect optional immutable `payload.action` (CardAction) fail-closed.
+    let parsed_action: Option<(String, String)> = match card_obj.get("payload") {
+        Some(serde_json::Value::Object(payload_obj)) => match payload_obj.get("action") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(action_val) => {
+                let Some(action_obj) = action_val.as_object() else {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        "verified card payload.action must be an object".into(),
+                    ));
+                };
+                if action_obj.get("v").and_then(|v| v.as_u64()) != Some(1) {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        "verified card payload.action.v must be 1".into(),
+                    ));
+                }
+                let Some(env_obj) = action_obj.get("envelope").and_then(|v| v.as_object()) else {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        "verified card payload.action missing envelope object".into(),
+                    ));
+                };
+                if env_obj.get("v").and_then(|v| v.as_u64()) != Some(1) {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        "verified card payload.action.envelope.v must be 1".into(),
+                    ));
+                }
+                let Some(action_kind) = env_obj
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        "verified card payload.action.envelope missing kind".into(),
+                    ));
+                };
+                if env_obj.get("level").and_then(|v| v.as_str()) == Some("steery") {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        "verified card payload.action.envelope.level cannot be steery".into(),
+                    ));
+                }
+                if let Some(sigs) = env_obj.get("signatures") {
+                    let Some(arr) = sigs.as_array() else {
+                        return Err((
+                            ErrorCode::PolicyDenied,
+                            "verified card payload.action.envelope.signatures must be an array"
+                                .into(),
+                        ));
+                    };
+                    if !arr.is_empty() {
+                        return Err((
+                            ErrorCode::PolicyDenied,
+                            "verified card payload.action.envelope.signatures must be empty".into(),
+                        ));
+                    }
+                }
+                let mut hash_obj = env_obj.clone();
+                hash_obj.remove("signatures");
+                let env_hash =
+                    canonical_sha256(&serde_json::Value::Object(hash_obj)).map_err(|e| {
+                        (
+                            ErrorCode::PolicyDenied,
+                            format!("canonical action envelope hash failed: {e}"),
+                        )
+                    })?;
+                Some((action_kind.to_owned(), env_hash))
+            }
+        },
+        _ => None,
+    };
+
+    // Derive button match and stance strictly from the verified card's `input` controls.
+    let mut button_controls: Vec<(&str, &Vec<serde_json::Value>)> = Vec::new();
+    let mut has_non_button_controls = false;
+    for ctrl in &input_arr {
+        let Some(ctrl_obj) = ctrl.as_object() else {
+            continue;
+        };
+        if ctrl_obj.get("kind").and_then(|v| v.as_str()) == Some("buttons") {
+            let name = ctrl_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::Upstream,
+                        "verified card buttons control missing name".into(),
+                    )
+                })?;
+            let options = ctrl_obj
+                .get("options")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::Upstream,
+                        "verified card buttons control missing options".into(),
+                    )
+                })?;
+            button_controls.push((name, options));
+        } else {
+            has_non_button_controls = true;
+        }
+    }
+
+    // Prevent cross-field smuggling where peer claims one `button_id` while placing another
+    // button ID inside `values[button_control_name]`.
+    for (ctrl_name, _) in &button_controls {
+        if let Some(val) = values.get(*ctrl_name) {
+            let Some(val_str) = val.as_str() else {
+                return Err((
+                    ErrorCode::PolicyDenied,
+                    format!("card answer values.{ctrl_name} must be a string matching button_id"),
+                ));
+            };
+            if button_id.is_empty() || val_str != button_id {
+                return Err((
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "card answer values.{ctrl_name} (`{val_str}`) does not match button_id (`{button_id}`)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let (stance, button_label) = if !button_id.is_empty() {
+        let mut matched: Option<(CardResponseStance, String)> = None;
+        for (_, options) in &button_controls {
+            for opt in *options {
+                let Some(opt_obj) = opt.as_object() else {
+                    continue;
+                };
+                if opt_obj.get("id").and_then(|v| v.as_str()) != Some(button_id) {
+                    continue;
+                }
+                let opt_stance = match opt_obj.get("stance").and_then(|v| v.as_str()) {
+                    Some("neutral") => CardResponseStance::Neutral,
+                    Some("rejection") => CardResponseStance::Rejection,
+                    _ => {
+                        return Err((
+                            ErrorCode::Upstream,
+                            format!("verified card button `{button_id}` has invalid stance"),
+                        ));
+                    }
+                };
+                let raw_label = opt_obj
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(button_id);
+                let clean_label = sanitize_biometric_reason(raw_label, 48);
+                let effective_label = if clean_label.is_empty() {
+                    sanitize_biometric_reason(button_id, 48)
+                } else {
+                    clean_label
+                };
+                if let Some((prev_stance, _)) = &matched
+                    && *prev_stance != opt_stance
+                {
+                    return Err((
+                        ErrorCode::PolicyDenied,
+                        format!("verified card button `{button_id}` has conflicting stances"),
+                    ));
+                }
+                matched = Some((opt_stance, effective_label));
+            }
+        }
+        matched.ok_or_else(|| {
+            (
+                ErrorCode::PolicyDenied,
+                format!("button_id `{button_id}` is not a valid button on the verified card"),
+            )
+        })?
+    } else {
+        if parsed_action.is_some() {
+            return Err((
+                ErrorCode::PolicyDenied,
+                "action card requires selecting an explicit verified button_id".into(),
+            ));
+        }
+        if !button_controls.is_empty() && !has_non_button_controls {
+            return Err((
+                ErrorCode::PolicyDenied,
+                "card requires selecting an explicit verified button_id".into(),
+            ));
+        }
+        (CardResponseStance::Neutral, "Submit".to_string())
+    };
+
+    let (action_hash, action_kind, raw_summary) = match parsed_action {
+        Some((kind, env_hash)) => {
+            let clean_kind = sanitize_biometric_reason(&kind, 48);
+            match stance {
+                CardResponseStance::Rejection => (
+                    None,
+                    Some(clean_kind.clone()),
+                    format!(
+                        "Reject {clean_kind} via \"{button_label}\" (content:{})",
+                        &content_sha256[..16]
+                    ),
+                ),
+                CardResponseStance::Neutral => (
+                    Some(env_hash.clone()),
+                    Some(clean_kind.clone()),
+                    format!(
+                        "Approve {clean_kind} via \"{button_label}\" (action:{})",
+                        &env_hash[..16]
+                    ),
+                ),
+            }
+        }
+        None => {
+            let stance_word = match stance {
+                CardResponseStance::Neutral => "neutral",
+                CardResponseStance::Rejection => "rejection",
+            };
+            (
+                None,
+                None,
+                format!(
+                    "{button_label} [{stance_word}] (content:{})",
+                    &content_sha256[..16]
+                ),
+            )
+        }
+    };
+
+    let clean_title = sanitize_biometric_reason(title_raw, 120);
+    let display_title = if clean_title.is_empty() {
+        format!("Card {}", &card_id.to_string()[..8])
+    } else {
+        clean_title
+    };
+    let action_summary = sanitize_biometric_reason(&raw_summary, 140);
+
+    Ok(VerifiedCardForAnswer {
+        workspace_id,
+        card_id,
+        title: display_title,
+        button_id: button_id.to_owned(),
+        button_label,
+        content_sha256,
+        stance,
+        action_hash,
+        action_kind,
+        action_summary,
+    })
+}
+
+/// Fetches the target card directly through Guard's own hardened `/v1/ops/cards.get` egress
+/// and derives `content_sha256`, `stance`, optional `action_hash`, and display metadata strictly
+/// inside Guard. Never trusts peer-supplied hashes, stance, or titles.
+pub fn fetch_and_verify_card_for_answer(
+    id: u64,
+    workspace_id: Uuid,
+    card_id: Uuid,
+    button_id: &str,
+    values: &serde_json::Map<String, serde_json::Value>,
+    upstream_base_url: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Result<VerifiedCardForAnswer, IpcEnvelope> {
+    let op = "trust.request_card_answer";
+    let mut args = serde_json::Map::new();
+    args.insert("id".into(), serde_json::Value::String(card_id.to_string()));
+    let prepared = PreparedEgress {
+        op: "cards.get".into(),
+        path: "/v1/ops/cards.get".into(),
+        audience: "read_only_metadata",
+        workspace_id: Some(workspace_id),
+        sealed_field_count: 0,
+        arguments: args,
+    };
+    let resp = dispatch_http_egress(id, op, &prepared, upstream_base_url, bearer_token);
+    match resp.payload {
+        EnvelopePayload::Response { body, .. } => {
+            let Some(card_val) = body.get("result") else {
+                return Err(err_env(
+                    id,
+                    op,
+                    ErrorCode::Upstream,
+                    "cards.get response missing result object",
+                ));
+            };
+            verify_card_for_answer(card_val, workspace_id, card_id, button_id, values)
+                .map_err(|(code, msg)| err_env(id, op, code, &msg))
+        }
+        EnvelopePayload::Error { .. } => Err(resp),
+        _ => Err(err_env(
+            id,
+            op,
+            ErrorCode::Upstream,
+            "unexpected cards.get reply frame",
+        )),
+    }
 }
 
 /// Parameters for Stage-1 pre-sign secret resolution and WRK_e sealing of a card answer.

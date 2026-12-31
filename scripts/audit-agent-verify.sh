@@ -169,6 +169,14 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
     || grep -F "URLSession" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "verified-local-chain" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F 'answerPayload["response"] = preSigned' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'req.body["content_sha256"]?.stringValue' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'req.body["action_hash"]?.stringValue' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'req.body["stance"]?.stringValue' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'fallbackCanonical' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'source != "user_click_rendered"' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "fetchVerifiedCard(" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "self.touchID.requestApproval(" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "isGuardVerifiedURL(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "safeUnlinkOwnedSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "Darwin.unlink(socketPath)" "$DAEMON_HOST_SWIFT" >/dev/null \
@@ -197,11 +205,35 @@ GUARD_BIN_ROUTER="$ROOT/crates/steery-guard-bin/src/router.rs"
 if [ -f "$GUARD_BIN_ROUTER" ]; then
   if ! grep -F '"--verify"' "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F '"--strict"' "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "anchor apple generic" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "subject.OU" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "O_NOFOLLOW_ANY" "$GUARD_BIN_ROUTER" >/dev/null \
+    || grep -F "TeamIdentifier=" "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F "env_clear()" "$GUARD_BIN_ROUTER" >/dev/null \
     || ! grep -F "reap_child" "$GUARD_BIN_ROUTER" >/dev/null \
+    || grep -F "req.source != UrlSource::UserClickRendered" "$GUARD_BIN_ROUTER" >/dev/null \
+    || ! grep -F "is_guard_verified_url(" "$GUARD_BIN_ROUTER" >/dev/null \
     || grep -F 'let launcher = "xdg-open"' "$GUARD_BIN_ROUTER" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-bin router.rs missing strict codesign verification, env_clear/reap_child, or absolute xdg-open path")
+    STATIC_NOTES+=("steery-guard-bin router.rs missing Apple root + subject.OU codesign requirement, O_NOFOLLOW_ANY, env_clear/reap_child, Guard-verified os.open_url enforcement, or absolute xdg-open path")
+  fi
+fi
+GUARD_IPC_URL_POLICY="$ROOT/crates/steery-guard-ipc/src/url_policy.rs"
+if [ -f "$GUARD_IPC_URL_POLICY" ]; then
+  if grep -F '"steery" | "x-apple.systempreferences"' "$GUARD_IPC_URL_POLICY" >/dev/null \
+    || ! grep -F "is_guard_verified_url" "$GUARD_IPC_URL_POLICY" >/dev/null \
+    || ! grep -F 'scheme == "x-apple.systempreferences" || scheme == "slack"' "$GUARD_IPC_URL_POLICY" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-ipc url_policy.rs must require consent for x-apple.systempreferences/slack and enforce bounded Guard-verified URL membership")
+  fi
+fi
+VERIFY_MACHO_SH="$ROOT/scripts/verify-macos-macho.sh"
+if [ -f "$VERIFY_MACHO_SH" ]; then
+  if ! grep -F "anchor apple generic" "$VERIFY_MACHO_SH" >/dev/null \
+    || ! grep -F "subject.OU" "$VERIFY_MACHO_SH" >/dev/null \
+    || ! grep -F '^[A-Z0-9]{10}$' "$VERIFY_MACHO_SH" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("verify-macos-macho.sh missing strict [A-Z0-9]{10} Team ID validation or Apple root + leaf subject.OU codesign requirement")
   fi
 fi
 GUARD_CORE_CRYPTO="$ROOT/crates/steery-guard-core/src/crypto.rs"
@@ -380,6 +412,7 @@ required_rust_bools = (
     "scm_rights_readonly_fd_ok",
     "scm_rights_write_denied",
     "unauthorized_op_denied",
+    "open_url_spoofed_source_denied",
     "camelcase_secret_scrub_verified",
     "linux_bpf_vm_verified",
     "linux_landlock_abi_verified",
@@ -407,8 +440,11 @@ for name, payload in (
 if is_macos:
     for key in (
         "closedBoxSteeryURLRequiresConsent",
+        "spoofedSourceOpenURLBlockedOK",
         "scmRightsDrainAndErrorCleanupOK",
         "unboundStopPreservesForeignPathOK",
+        "cardAnswerBypassBlockedAndSignedSealedOK",
+        "cardAnswerVerifiedCardAndTouchIDOK",
     ):
         if s3_host.get(key) is not True:
             step3_notes.append(f"step3.mac_guard_host.{key}={s3_host.get(key)}")

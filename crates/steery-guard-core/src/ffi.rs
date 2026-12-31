@@ -22,7 +22,7 @@ use crate::confinement::verify_peer_confinement;
 use crate::crypto::RootKey;
 use crate::egress::{
     CardResponseLevel, CardResponseStance, GuardEgressGate, SealCardAnswerRequest, err_env,
-    parse_uncompressed_sec1_p256,
+    fetch_and_verify_card_for_answer, parse_uncompressed_sec1_p256,
 };
 use crate::update::{
     GuardUpdatePolicy, SignedGuardManifest, TrustedRootKeySet, current_target_triple,
@@ -470,6 +470,89 @@ pub unsafe extern "C" fn steery_guard_egress_set_verified_chain_json(
         Ok(v) => v.to_string(),
         Err(e) => json!({ "ok": false, "error": e }).to_string(),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FfiFetchVerifiedCardRequest {
+    workspace_id: Uuid,
+    card_id: Uuid,
+    #[serde(default)]
+    button_id: String,
+    #[serde(default)]
+    values: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Fetches the target card directly through Guard's own hardened `/v1/ops/cards.get` egress
+/// and derives `content_sha256`, `stance`, optional `action_hash`, and sanitized confirmation
+/// metadata strictly inside Guard without holding the egress mutex across network I/O.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `steery_guard_egress_new`; `request_json` must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn steery_guard_egress_fetch_verified_card_json(
+    handle: *mut GuardEgressHandle,
+    req_id: u64,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let env = (|| -> steery_guard_ipc::IpcEnvelope {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return err_env(
+                req_id,
+                "trust.request_card_answer",
+                ErrorCode::Upstream,
+                "egress handle is null",
+            );
+        };
+        let req_raw = match cstr_req(request_json, "request_json") {
+            Ok(s) => s,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &e,
+                );
+            }
+        };
+        let parsed: FfiFetchVerifiedCardRequest = match serde_json::from_str(&req_raw) {
+            Ok(c) => c,
+            Err(e) => {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::SchemaViolation,
+                    &format!("invalid fetch verified card request: {e}"),
+                );
+            }
+        };
+        let (base_url, bearer) = {
+            let gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
+            (gate.upstream_base_url.clone(), gate.bearer_token.clone())
+        };
+        match fetch_and_verify_card_for_answer(
+            req_id,
+            parsed.workspace_id,
+            parsed.card_id,
+            &parsed.button_id,
+            &parsed.values,
+            base_url.as_deref(),
+            bearer.as_deref().map(String::as_str),
+        ) {
+            Ok(verified) => crate::egress::ok_res(
+                req_id,
+                "trust.request_card_answer",
+                json!({
+                    "ok": true,
+                    "card": verified,
+                }),
+            ),
+            Err(env) => env,
+        }
+    })();
+    into_c_string(serde_json::to_string(&env).unwrap_or_else(|_| {
+        "{\"v\":1,\"id\":0,\"kind\":\"err\",\"op\":\"trust.request_card_answer\",\"body\":{\"code\":\"UPSTREAM\",\"message\":\"serialize failed\",\"retryable\":false}}".into()
+    }))
 }
 
 #[derive(Deserialize)]

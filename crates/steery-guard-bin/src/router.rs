@@ -27,7 +27,7 @@ use steery_guard_ipc::signed_message::{WordsBinding, WordsHandleStore};
 use steery_guard_ipc::url_policy::{UrlDecision, UrlPolicy};
 use steery_guard_ipc::{
     BlobPurpose, EnvelopePayload, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
-    NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole, UrlSource,
+    NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
 };
 use steery_guard_sandbox::transport::make_readonly_mem_fd;
 use uuid::Uuid;
@@ -327,8 +327,12 @@ impl GuardRouter {
                 }
             }
             GuardMessage::OsOpenUrl(req) => {
+                // ADV-BOX: Never derive `synthesized_by_box` from untrusted peer `req.source`.
+                // Every closed-box `os.open_url` is treated as synthesized unless Guard itself
+                // verified exact canonical URL membership in Guard-decrypted payloads.
+                let _ = req.source;
                 let synthesized = self.egress.mode == GuardMode::StrictByok
-                    || req.source != UrlSource::UserClickRendered;
+                    || !self.url_policy.is_guard_verified_url(&req.url);
                 match self.url_policy.evaluate(&req.url, synthesized) {
                     UrlDecision::Allow { normalized_url } => {
                         if self.allow_spawn_os_open
@@ -589,8 +593,35 @@ pub(crate) fn harness_allowlisted_env() -> Vec<(String, String)> {
     env
 }
 
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
+
+/// On macOS, XNU rejects `O_NOFOLLOW | O_NOFOLLOW_ANY` with `EINVAL`; `O_NOFOLLOW_ANY` alone
+/// strictly rejects symlinks at every path component including the final component.
+#[cfg(target_os = "macos")]
+const REGULAR_FILE_OPEN_FLAGS: libc::c_int = O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+
+#[cfg(not(target_os = "macos"))]
+const REGULAR_FILE_OPEN_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+fn validate_apple_team_id(team_id: &str) -> Result<&str, String> {
+    if team_id.len() == 10
+        && team_id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        Ok(team_id)
+    } else {
+        Err(
+            "harness Apple Team ID must be exactly 10 uppercase ASCII alphanumeric characters ([A-Z0-9]{10})"
+                .into(),
+        )
+    }
+}
+
 /// Verified regular binary pinned by SHA-256 or macOS verified code signature, holding an open
-/// `O_NOFOLLOW` descriptor and `(st_dev, st_ino)` identity until immediately before `exec`.
+/// `O_NOFOLLOW` (and `O_NOFOLLOW_ANY` on macOS) descriptor and `(st_dev, st_ino)` identity until
+/// immediately before `exec`.
 pub(crate) struct VerifiedBinary {
     pub(crate) path: PathBuf,
     _fd: File,
@@ -600,12 +631,8 @@ pub(crate) struct VerifiedBinary {
 
 impl VerifiedBinary {
     pub(crate) fn verify_unchanged(&self) -> Result<(), String> {
-        let meta = std::fs::symlink_metadata(&self.path)
-            .map_err(|e| format!("re-stat pinned harness failed: {e}"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("pinned harness changed to symlink or non-regular file".into());
-        }
-        if meta.dev() != self.dev || meta.ino() != self.ino {
+        let (_reopened, dev, ino) = open_verified_regular_file(&self.path)?;
+        if dev != self.dev || ino != self.ino {
             return Err("pinned harness inode changed between verification and spawn".into());
         }
         Ok(())
@@ -613,8 +640,15 @@ impl VerifiedBinary {
 }
 
 fn open_verified_regular_file(path: &Path) -> Result<(File, u64, u64), String> {
-    if !path.is_absolute() {
-        return Err("pinned harness path must be absolute".into());
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err("pinned harness path must be an absolute canonical path".into());
     }
     let lmeta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("pinned harness path unavailable: {e}"))?;
@@ -623,7 +657,7 @@ fn open_verified_regular_file(path: &Path) -> Result<(File, u64, u64), String> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(REGULAR_FILE_OPEN_FLAGS)
         .open(path)
         .map_err(|e| format!("cannot open pinned harness: {e}"))?;
     let fmeta = file
@@ -669,13 +703,10 @@ pub(crate) fn verify_binary_pin(pin: &BinaryPin) -> Result<VerifiedBinary, Strin
             Ok(verified)
         }
         BinaryPin::MacPathAndTeamId { path, team_id } => {
-            let trimmed_team = team_id.trim();
-            if trimmed_team.is_empty() || trimmed_team.eq_ignore_ascii_case("not set") {
-                return Err("harness Apple Team ID must be a non-empty team identifier".into());
-            }
+            let valid_team = validate_apple_team_id(team_id)?;
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = path;
+                let _ = (path, valid_team);
                 Err(
                     "MacPathAndTeamId binary pin is only supported on macOS; use PathAndSha256 on non-macOS"
                         .into(),
@@ -684,28 +715,19 @@ pub(crate) fn verify_binary_pin(pin: &BinaryPin) -> Result<VerifiedBinary, Strin
             #[cfg(target_os = "macos")]
             {
                 let (file, dev, ino) = open_verified_regular_file(path)?;
+                let requirement = format!(
+                    "-R=anchor apple generic and certificate leaf[subject.OU] = \"{valid_team}\""
+                );
                 let verify_out = Command::new("/usr/bin/codesign")
                     .env_clear()
-                    .args(["--verify", "--strict", "--deep", "--"])
+                    .args(["--verify", "--strict", "--deep", &requirement, "--"])
                     .arg(path)
                     .stdin(Stdio::null())
                     .output()
                     .map_err(|e| format!("codesign verification failed: {e}"))?;
                 if !verify_out.status.success() {
-                    return Err("harness Apple code signature verification failed".into());
-                }
-                let display_out = Command::new("/usr/bin/codesign")
-                    .env_clear()
-                    .args(["--display", "--verbose=4", "--"])
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("codesign inspection failed: {e}"))?;
-                let stderr = String::from_utf8_lossy(&display_out.stderr);
-                let expected = format!("TeamIdentifier={trimmed_team}");
-                if !display_out.status.success() || !stderr.lines().any(|l| l.trim() == expected) {
                     return Err(format!(
-                        "harness Apple Team ID mismatch (expected {trimmed_team})"
+                        "harness Apple code signature or Team ID verification failed (expected {valid_team})"
                     ));
                 }
                 let verified = VerifiedBinary {

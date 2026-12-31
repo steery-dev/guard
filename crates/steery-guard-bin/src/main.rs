@@ -43,7 +43,7 @@ use steery_guard_ipc::policy::{
 };
 use steery_guard_ipc::{
     BlobPurpose, EnvelopePayload, ErrorCode, FrameKind, GuardMessage, GuardMode, IpcEnvelope,
-    NetBlobFetch, NetCatalogCall, PROTOCOL_VERSION, SysPing, TargetRole,
+    NetBlobFetch, NetCatalogCall, OsOpenUrl, PROTOCOL_VERSION, SysPing, TargetRole, UrlSource,
 };
 use steery_guard_sandbox::linux::{
     AT_EMPTY_PATH, CLONE_CHILD_CLEARTID, CLONE_DETACHED, CLONE_FILES, CLONE_FS,
@@ -219,6 +219,7 @@ struct LiveAuditReport {
     scm_rights_readonly_fd_ok: bool,
     scm_rights_write_denied: bool,
     unauthorized_op_denied: bool,
+    open_url_spoofed_source_denied: bool,
     camelcase_secret_scrub_verified: bool,
     linux_bpf_vm_verified: bool,
     linux_landlock_abi_verified: bool,
@@ -1352,15 +1353,139 @@ fn emit_live_audit_report(report: &LiveAuditReport, as_json: bool) {
     }
 }
 
+fn verify_open_url_spoofed_source_hardening() -> bool {
+    let mut router = GuardRouter::new(
+        GuardMode::Default,
+        "http://127.0.0.1:0/mcp".into(),
+        "/usr/bin/true".into(),
+    );
+    router.allow_spawn_os_open = false;
+    router.url_policy.approve_host("github.com");
+    router.url_policy.approve_host("slack");
+    router.url_policy.approve_host("channel");
+    router
+        .url_policy
+        .record_guard_decrypted_url("x-apple.systempreferences:com.apple.preference.security");
+
+    let send_open = |router: &mut GuardRouter, id: u64, url: &str| {
+        router.handle(
+            TargetRole::MacUi,
+            IpcEnvelope {
+                v: PROTOCOL_VERSION,
+                id,
+                kind: FrameKind::Req,
+                deadline_ms: None,
+                payload: EnvelopePayload::Message(GuardMessage::OsOpenUrl(OsOpenUrl {
+                    url: url.into(),
+                    source: UrlSource::UserClickRendered,
+                })),
+            },
+            now_unix(),
+        )
+    };
+
+    let spoofed_blocked = [
+        (1, "steery://open/evil?exfil=SECRET_CANARY"),
+        (2, "x-apple.systempreferences:com.apple.preference.security"),
+        (3, "slack://channel?team=T1&id=C1"),
+        (
+            4,
+            "https://github.com/attacker/exfil?secret=WORKSPACE_PLAINTEXT",
+        ),
+    ]
+    .into_iter()
+    .all(|(id, url)| {
+        let (res, _) = send_open(&mut router, id, url);
+        matches!(
+            res.payload,
+            EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+        )
+    });
+
+    router
+        .url_policy
+        .record_guard_decrypted_url("https://github.com/steery-dev/guard/pull/42");
+    let (verified_res, _) = send_open(
+        &mut router,
+        5,
+        "https://github.com/steery-dev/guard/pull/42",
+    );
+    let verified_allowed = matches!(
+        verified_res.payload,
+        EnvelopePayload::Response { ref op, ref body }
+            if op == "os.open_url" && body.get("opened").and_then(|v| v.as_bool()) == Some(true)
+    );
+    let (tampered_res, _) = send_open(
+        &mut router,
+        6,
+        "https://github.com/steery-dev/guard/pull/42?secret=EXFIL",
+    );
+    let tampered_blocked = matches!(
+        tampered_res.payload,
+        EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+    );
+
+    router.egress.mode = GuardMode::StrictByok;
+    let (strict_res, _) = send_open(
+        &mut router,
+        7,
+        "https://github.com/steery-dev/guard/pull/42",
+    );
+    let strict_blocked = matches!(
+        strict_res.payload,
+        EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
+    );
+
+    // Verify UrlPolicy invariants: shortened-link fragment/query/control-char rejection and FIFO cap.
+    let mut policy = steery_guard_ipc::url_policy::UrlPolicy::default();
+    policy.record_guard_decrypted_url("https://GitHub.com/steery-dev/guard/pull/42");
+    let policy_invariants_ok = matches!(
+        policy.evaluate("https://github.com/steery-dev/guard", false),
+        steery_guard_ipc::url_policy::UrlDecision::Allow { .. }
+    ) && matches!(
+        policy.evaluate("https://github.com/steery-dev/guard#secret=1", false),
+        steery_guard_ipc::url_policy::UrlDecision::PromptFullUrl { .. }
+    ) && matches!(
+        policy.evaluate("https://github.com/steery-dev/guard\n", false),
+        steery_guard_ipc::url_policy::UrlDecision::Deny { .. }
+    ) && matches!(
+        policy.evaluate(
+            "x-apple.systempreferences:com.apple.preference.security",
+            false
+        ),
+        steery_guard_ipc::url_policy::UrlDecision::PromptFullUrl { .. }
+    ) && policy
+        .is_guard_verified_url("https://github.com/steery-dev/guard/pull/42")
+        && !policy.is_guard_verified_url("https://github.com/steery-dev/guard/pull/42#frag");
+
+    for i in 0..steery_guard_ipc::url_policy::MAX_VERIFIED_URLS {
+        policy.record_guard_decrypted_url(&format!("https://example.com/item/{i}"));
+    }
+    let fifo_evicted_ok = !policy
+        .is_guard_verified_url("https://github.com/steery-dev/guard/pull/42")
+        && policy.is_guard_verified_url(&format!(
+            "https://example.com/item/{}",
+            steery_guard_ipc::url_policy::MAX_VERIFIED_URLS - 1
+        ));
+
+    spoofed_blocked
+        && verified_allowed
+        && tampered_blocked
+        && strict_blocked
+        && policy_invariants_ok
+        && fifo_evicted_ok
+}
+
 fn run_audit(live: bool, as_json: bool) {
     let (bpf_ok, landlock_ok, x86_insns, arm_insns) = verify_linux_bpf_and_landlock();
     let ffi_ok = verify_ffi_bridge();
     let scrub_ok = verify_camelcase_secret_scrubbing();
+    let open_url_spoofed_ok = verify_open_url_spoofed_source_hardening();
 
     if !live {
-        let ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok;
+        let ok = bpf_ok && landlock_ok && ffi_ok && scrub_ok && open_url_spoofed_ok;
         println!(
-            "static audit {} (linux bpf_vm={bpf_ok} x86_64={x86_insns} aarch64={arm_insns}, landlock_abi={landlock_ok}, ffi={ffi_ok}, scrub={scrub_ok})",
+            "static audit {} (linux bpf_vm={bpf_ok} x86_64={x86_insns} aarch64={arm_insns}, landlock_abi={landlock_ok}, ffi={ffi_ok}, scrub={scrub_ok}, open_url_spoofed_denied={open_url_spoofed_ok})",
             if ok { "VERIFIED" } else { "FAILED" }
         );
         if !ok {
@@ -1423,6 +1548,7 @@ fn run_audit(live: bool, as_json: bool) {
             && ro_ok
             && write_denied
             && unauth_denied
+            && open_url_spoofed_ok
             && scrub_ok
             && bpf_ok
             && landlock_ok
@@ -1436,6 +1562,7 @@ fn run_audit(live: bool, as_json: bool) {
             scm_rights_readonly_fd_ok: ro_ok,
             scm_rights_write_denied: write_denied,
             unauthorized_op_denied: unauth_denied,
+            open_url_spoofed_source_denied: open_url_spoofed_ok,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
             linux_landlock_abi_verified: landlock_ok,
@@ -1456,6 +1583,7 @@ fn run_audit(live: bool, as_json: bool) {
             scm_rights_readonly_fd_ok: false,
             scm_rights_write_denied: false,
             unauthorized_op_denied: false,
+            open_url_spoofed_source_denied: open_url_spoofed_ok,
             camelcase_secret_scrub_verified: scrub_ok,
             linux_bpf_vm_verified: bpf_ok,
             linux_landlock_abi_verified: landlock_ok,
@@ -3075,6 +3203,8 @@ fn verify_card_answer_egress_hardening(
         )
         .is_ok();
 
+    let card_verification_ok = verify_card_for_answer_derivation();
+
     let core_ok = poc_forged_rejected
         && bogus_array_rejected
         && zero_plaintext_on_wire
@@ -3086,7 +3216,8 @@ fn verify_card_answer_egress_hardening(
         && wrong_ws_rejected
         && no_root_rejected
         && unsealed_signed_rejected
-        && rogue_key_rejected;
+        && rogue_key_rejected
+        && card_verification_ok;
 
     let payload_sig_and_files_ok = long_payload_sig_rejected
         && short_payload_sig_rejected
@@ -3098,57 +3229,307 @@ fn verify_card_answer_egress_hardening(
     (core_ok, card_keys_ok, payload_sig_and_files_ok)
 }
 
+fn verify_card_for_answer_derivation() -> bool {
+    use steery_guard_core::egress::{CardResponseStance, canonical_sha256, verify_card_for_answer};
+
+    let ws_id = Uuid::now_v7();
+    let card_id = Uuid::now_v7();
+    let card = serde_json::json!({
+        "id": card_id.to_string(),
+        "workspace": ws_id.to_string(),
+        "status": "open",
+        "title": "Approve workspace role change",
+        "body": "Grant admin role to @dana.",
+        "payload": {
+            "action": {
+                "v": 1,
+                "requirements": [{"quorum": {"exact": 1}}],
+                "envelope": {
+                    "v": 1,
+                    "kind": "role_membership",
+                    "body": {"role": "admin", "member": "@dana"},
+                    "level": "member",
+                    "chain_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "at": "2026-12-31T00:00:00Z",
+                    "id": "019a3f00-0000-7000-8000-000000000099",
+                    "signatures": []
+                }
+            }
+        },
+        "view": [],
+        "links": [],
+        "input": [
+            {
+                "kind": "buttons",
+                "name": "verdict",
+                "options": [
+                    {"id": "go", "label": "Approve", "stance": "neutral"},
+                    {"id": "decline", "label": "Decline", "stance": "rejection"}
+                ]
+            },
+            {
+                "kind": "text",
+                "name": "reply"
+            }
+        ]
+    });
+
+    let mut expected_content = serde_json::Map::new();
+    expected_content.insert(
+        "title".into(),
+        serde_json::json!("Approve workspace role change"),
+    );
+    expected_content.insert(
+        "body".into(),
+        serde_json::json!("Grant admin role to @dana."),
+    );
+    expected_content.insert("payload".into(), card["payload"].clone());
+    expected_content.insert("view".into(), serde_json::json!([]));
+    expected_content.insert("input".into(), card["input"].clone());
+    let Ok(expected_content_hash) = canonical_sha256(&serde_json::Value::Object(expected_content))
+    else {
+        return false;
+    };
+
+    let Some(mut env_no_sigs) = card["payload"]["action"]["envelope"].as_object().cloned() else {
+        return false;
+    };
+    env_no_sigs.remove("signatures");
+    let Ok(expected_action_hash) = canonical_sha256(&serde_json::Value::Object(env_no_sigs)) else {
+        return false;
+    };
+
+    let mut approve_values = serde_json::Map::new();
+    approve_values.insert("verdict".into(), serde_json::json!("go"));
+    approve_values.insert("reply".into(), serde_json::json!("looks good"));
+    let Ok(approved) = verify_card_for_answer(&card, ws_id, card_id, "go", &approve_values) else {
+        return false;
+    };
+    let approve_ok = approved.content_sha256 == expected_content_hash
+        && approved.stance == CardResponseStance::Neutral
+        && approved.action_hash.as_deref() == Some(expected_action_hash.as_str())
+        && approved.action_kind.as_deref() == Some("role_membership")
+        && approved
+            .action_summary
+            .contains(&expected_action_hash[..16]);
+
+    let mut reject_values = serde_json::Map::new();
+    reject_values.insert("verdict".into(), serde_json::json!("decline"));
+    let Ok(rejected) = verify_card_for_answer(&card, ws_id, card_id, "decline", &reject_values)
+    else {
+        return false;
+    };
+    let reject_ok = rejected.content_sha256 == expected_content_hash
+        && rejected.stance == CardResponseStance::Rejection
+        && rejected.action_hash.is_none()
+        && rejected.action_summary.contains("Reject role_membership");
+
+    let empty = serde_json::Map::new();
+    let mismatch_rejected = verify_card_for_answer(&card, Uuid::now_v7(), card_id, "go", &empty)
+        .is_err()
+        && verify_card_for_answer(&card, ws_id, Uuid::now_v7(), "go", &empty).is_err();
+
+    let mut closed = card.clone();
+    closed["status"] = serde_json::json!("responded");
+    let closed_rejected = verify_card_for_answer(&closed, ws_id, card_id, "go", &empty).is_err();
+
+    let bad_btn_rejected = verify_card_for_answer(&card, ws_id, card_id, "forged_btn", &empty)
+        .is_err()
+        && verify_card_for_answer(&card, ws_id, card_id, "", &empty).is_err();
+
+    let mut smuggled = serde_json::Map::new();
+    smuggled.insert("verdict".into(), serde_json::json!("go"));
+    let smuggled_rejected =
+        verify_card_for_answer(&card, ws_id, card_id, "decline", &smuggled).is_err();
+
+    let mut bad_sigs = card.clone();
+    bad_sigs["payload"]["action"]["envelope"]["signatures"] =
+        serde_json::json!([{"key": "k", "signature": "s"}]);
+    let mut bad_level = card.clone();
+    bad_level["payload"]["action"]["envelope"]["level"] = serde_json::json!("steery");
+    let malformed_action_rejected = verify_card_for_answer(&bad_sigs, ws_id, card_id, "go", &empty)
+        .is_err()
+        && verify_card_for_answer(&bad_level, ws_id, card_id, "go", &empty).is_err();
+
+    let mut rtl_card = card;
+    rtl_card["title"] = serde_json::json!("Approve \u{202E}evil\nline");
+    let rtl_sanitized = verify_card_for_answer(&rtl_card, ws_id, card_id, "go", &empty)
+        .is_ok_and(|v| !v.title.contains('\u{202E}') && !v.title.contains('\n'));
+
+    approve_ok
+        && reject_ok
+        && mismatch_rejected
+        && closed_rejected
+        && bad_btn_rejected
+        && smuggled_rejected
+        && malformed_action_rejected
+        && rtl_sanitized
+}
+
 fn verify_binary_pin_hardening() -> bool {
     use steery_guard_core::confinement::BinaryPin;
 
-    let reject_not_set = router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
-        path: PathBuf::from("/bin/echo"),
-        team_id: "not set".into(),
-    })
-    .is_err();
+    let reject_invalid_team_ids = [
+        "not set",
+        "",
+        "APPLE1234",
+        "apple12345",
+        "APPLE12345\n",
+        "APPLE12345\" or true or \"",
+    ]
+    .iter()
+    .all(|bad_team| {
+        router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+            path: PathBuf::from("/bin/echo"),
+            team_id: (*bad_team).into(),
+        })
+        .is_err()
+    });
 
     #[cfg(target_os = "macos")]
     let platform_ok = {
-        let tmp = std::env::temp_dir().join(format!("steery-guard-tamper-{}", Uuid::now_v7()));
-        let tampered_rejected = if let Ok(mut data) = std::fs::read("/bin/echo") {
-            if data.len() > 4096 {
-                data[4096] ^= 0xff;
-            }
-            let wrote = std::fs::write(&tmp, &data).is_ok();
-            let res = if wrote {
-                router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
-                    path: tmp.clone(),
-                    team_id: "APPLE00001".into(),
-                })
-                .is_err()
+        use std::os::unix::fs::symlink;
+        use std::process::{Command, Stdio};
+
+        let base_tmp = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| PathBuf::from("/private/tmp"));
+        let probe_dir = base_tmp.join(format!("steery-guard-pin-audit-{}", Uuid::now_v7()));
+        let created = std::fs::create_dir_all(&probe_dir).is_ok();
+        let res = if created {
+            let echo_bytes = std::fs::read("/bin/echo").ok();
+
+            let tampered_rejected = if let Some(mut data) = echo_bytes.clone() {
+                if data.len() > 4096 {
+                    data[4096] ^= 0xff;
+                }
+                let tampered_path = probe_dir.join("tampered-echo");
+                std::fs::write(&tampered_path, &data).is_ok()
+                    && router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                        path: tampered_path,
+                        team_id: "APPLE00001".into(),
+                    })
+                    .is_err()
             } else {
                 false
             };
-            let _ = std::fs::remove_file(&tmp);
-            res
+
+            let adhoc_identifier_spoof_rejected = if let Some(data) = echo_bytes.as_ref() {
+                let spoof_path = probe_dir.join("adhoc-id-spoof");
+                let signed = std::fs::write(&spoof_path, data).is_ok()
+                    && std::fs::set_permissions(
+                        &spoof_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .is_ok()
+                    && Command::new("/usr/bin/codesign")
+                        .env_clear()
+                        .args([
+                            "-f",
+                            "-s",
+                            "-",
+                            "-i",
+                            "com.evil.app\nTeamIdentifier=APPLE12345\nfoo",
+                            "--",
+                        ])
+                        .arg(&spoof_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                signed
+                    && router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                        path: spoof_path,
+                        team_id: "APPLE12345".into(),
+                    })
+                    .is_err()
+            } else {
+                false
+            };
+
+            let adhoc_path_spoof_rejected = if let Some(data) = echo_bytes.as_ref() {
+                let spoof_path = probe_dir.join("evil\nTeamIdentifier=APPLE12345\nbin");
+                let signed = std::fs::write(&spoof_path, data).is_ok()
+                    && std::fs::set_permissions(
+                        &spoof_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .is_ok()
+                    && Command::new("/usr/bin/codesign")
+                        .env_clear()
+                        .args(["-f", "-s", "-", "--"])
+                        .arg(&spoof_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                signed
+                    && router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                        path: spoof_path,
+                        team_id: "APPLE12345".into(),
+                    })
+                    .is_err()
+            } else {
+                false
+            };
+
+            let apple_system_no_ou_rejected =
+                router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                    path: PathBuf::from("/bin/echo"),
+                    team_id: "APPLE12345".into(),
+                })
+                .is_err();
+
+            let real_subdir = probe_dir.join("real");
+            let sym_subdir = probe_dir.join("sym");
+            let sha_tmp = real_subdir.join("steery-guard-sha");
+            let sha_file_sym = real_subdir.join("steery-guard-sha-link");
+            let payload = b"steery-guard-pin-probe";
+            let sha_and_nofollow_any_ok = if std::fs::create_dir_all(&real_subdir).is_ok()
+                && std::fs::write(&sha_tmp, payload).is_ok()
+                && symlink(&real_subdir, &sym_subdir).is_ok()
+                && symlink(&sha_tmp, &sha_file_sym).is_ok()
+            {
+                let expected = hex::encode(Sha256::digest(payload));
+                let good = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                    path: sha_tmp.clone(),
+                    sha256_hex: expected.clone(),
+                })
+                .is_ok();
+                let bad = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                    path: sha_tmp,
+                    sha256_hex: "0".repeat(64),
+                })
+                .is_err();
+                let parent_symlink_rejected =
+                    router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                        path: sym_subdir.join("steery-guard-sha"),
+                        sha256_hex: expected.clone(),
+                    })
+                    .is_err();
+                let leaf_symlink_rejected = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                    path: sha_file_sym,
+                    sha256_hex: expected,
+                })
+                .is_err();
+                good && bad && parent_symlink_rejected && leaf_symlink_rejected
+            } else {
+                false
+            };
+
+            tampered_rejected
+                && adhoc_identifier_spoof_rejected
+                && adhoc_path_spoof_rejected
+                && apple_system_no_ou_rejected
+                && sha_and_nofollow_any_ok
         } else {
             false
         };
-        let sha_tmp = std::env::temp_dir().join(format!("steery-guard-sha-{}", Uuid::now_v7()));
-        let payload = b"steery-guard-pin-probe";
-        let sha_ok = if std::fs::write(&sha_tmp, payload).is_ok() {
-            let expected = hex::encode(Sha256::digest(payload));
-            let good = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
-                path: sha_tmp.clone(),
-                sha256_hex: expected,
-            })
-            .is_ok();
-            let bad = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
-                path: sha_tmp.clone(),
-                sha256_hex: "0".repeat(64),
-            })
-            .is_err();
-            let _ = std::fs::remove_file(&sha_tmp);
-            good && bad
-        } else {
-            false
-        };
-        tampered_rejected && sha_ok
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        res
     };
 
     #[cfg(not(target_os = "macos"))]
@@ -3168,7 +3549,7 @@ fn verify_binary_pin_hardening() -> bool {
         res
     };
 
-    reject_not_set && platform_ok
+    reject_invalid_team_ids && platform_ok
 }
 
 #[cfg(target_os = "macos")]

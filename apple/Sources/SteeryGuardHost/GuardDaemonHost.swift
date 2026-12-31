@@ -100,13 +100,23 @@ public final class GuardPeerConnection: @unchecked Sendable {
 
 /// Signing request passed to the host's hardware Secure Enclave / Touch ID signer when
 /// a locked UI peer submits `trust.request_card_answer`.
+/// `cardTitle`, `buttonLabel`, `contentSha256`, `stance`, `actionHash`, `actionSummary`, and
+/// `chainHeadHash` are derived strictly inside Guard from `/v1/ops/cards.get` and the verified
+/// workspace `trust_chain`, and confirmed via `TouchIDConfirmationController` BEFORE signing.
 /// `sealedAnswer` and `signingMessage` are produced by Rust `steery-guard-core` AFTER resolving
 /// `secret_handles` and WRK_e-sealing every field so the hardware signature covers the exact
 /// sealed answer bytes sent to `/v1/ops/cards.answer`.
 public struct GuardCardAnswerSignRequest: Sendable {
     public let workspaceID: String
     public let cardID: String
+    public let cardTitle: String
     public let buttonID: String
+    public let buttonLabel: String
+    public let contentSha256: String
+    public let stance: String
+    public let actionHash: String?
+    public let actionSummary: String
+    public let chainHeadHash: String
     public let fieldNames: [String]
     public let secretHandleCount: Int
     public let inThread: Bool?
@@ -651,7 +661,9 @@ public final class GuardDaemonHost {
             )
 
         case .trustRequestCardAnswer:
-            // Never accept untrusted `response` payloads from a locked SteeryUI peer.
+            // Never accept untrusted `response` payloads or peer-controlled signing hashes/stance
+            // from a locked SteeryUI peer. Guard fetches & verifies the card directly and derives
+            // content_sha256, action_hash, and stance strictly inside Guard.
             if req.body["response"] != nil {
                 return (
                     GuardWireEnvelope.error(
@@ -659,6 +671,19 @@ public final class GuardDaemonHost {
                         op: req.op,
                         code: .policyDenied,
                         message: "locked peer cannot supply pre-signed response; Guard seals and hardware-signs card answers"
+                    ),
+                    nil
+                )
+            }
+            if req.body["content_sha256"] != nil
+                || req.body["action_hash"] != nil
+                || req.body["stance"] != nil {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "locked peer cannot supply content_sha256, action_hash, or stance; Guard derives them from the verified card"
                     ),
                     nil
                 )
@@ -672,9 +697,6 @@ public final class GuardDaemonHost {
                 "secret_handles",
                 "attachment_ids",
                 "in_thread",
-                "stance",
-                "content_sha256",
-                "action_hash",
             ]
             for key in req.body.keys where !allowedKeys.contains(key) {
                 return (
@@ -711,6 +733,23 @@ public final class GuardDaemonHost {
                     ),
                     nil
                 )
+            }
+            let buttonID: String
+            if let rawButton = req.body["button_id"] {
+                guard let btn = rawButton.stringValue else {
+                    return (
+                        GuardWireEnvelope.error(
+                            id: req.id,
+                            op: req.op,
+                            code: .schemaViolation,
+                            message: "trust.request_card_answer button_id must be a string"
+                        ),
+                        nil
+                    )
+                }
+                buttonID = btn
+            } else {
+                buttonID = ""
             }
             let inThread: Bool?
             if let rawInThread = req.body["in_thread"] {
@@ -759,23 +798,24 @@ public final class GuardDaemonHost {
                     nil
                 )
             }
+            guard let chainHead = verifiedChainHeadHash, !chainHead.isEmpty else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "verified workspace trust_chain head required before signing card answer"
+                    ),
+                    nil
+                )
+            }
 
             let wsID = wsUUID.uuidString.lowercased()
             let cardID = cardUUID.uuidString.lowercased()
-            let buttonID = req.body["button_id"]?.stringValue ?? ""
-            let stance = req.body["stance"]?.stringValue ?? "neutral"
-            let actionHash = req.body["action_hash"]?.stringValue
             let rawPayload = req.body["payload"]
-            let contentSha256: String
-            if let providedHash = req.body["content_sha256"]?.stringValue, !providedHash.isEmpty {
-                contentSha256 = providedHash
-            } else {
-                let fallbackCanonical = "{\"button_id\":\"\(buttonID)\",\"card_id\":\"\(cardID)\",\"workspace_id\":\"\(wsID)\"}"
-                let digest = SHA256.hash(data: Data(fallbackCanonical.utf8))
-                contentSha256 = digest.map { String(format: "%02x", $0) }.joined()
-            }
 
-            // Snapshot vault secrets WITHOUT consuming yet so cancelled/failed Touch ID never consumes handles.
+            // Snapshot vault secrets WITHOUT consuming yet so failed verification, cancelled
+            // Touch ID, or overlay tamper never consumes handles.
             let resolvedSecrets: [String: String]
             do {
                 resolvedSecrets = try snapshotVaultSecrets(for: handles)
@@ -797,12 +837,30 @@ public final class GuardDaemonHost {
             }
 
             let handleStrings = handles.map { $0.uuidString.lowercased() }
-            let chainHead = verifiedChainHeadHash ?? ""
             let atStamp = Self.formatRFC3339UTC(Date())
             let client = self.egressClient
             let reqID = req.id
 
-            // Stage 1: Resolve secrets & WRK_e-seal EVERY answer field in Rust BEFORE hardware signing.
+            // Stage 0: Resolve & verify the target card directly through Guard's Rust egress client
+            // so content_sha256, action_hash, stance, title, and actionSummary are Guard-derived.
+            let verifiedCardResult = await Task.detached(priority: .userInitiated) {
+                client.fetchVerifiedCard(
+                    reqID: reqID,
+                    workspaceID: wsID,
+                    cardID: cardID,
+                    buttonID: buttonID,
+                    values: rawValues
+                )
+            }.value
+            let verifiedCard: SteeryGuardEgressClient.VerifiedCardForAnswer
+            switch verifiedCardResult {
+            case .verified(let card):
+                verifiedCard = card
+            case .error(let errEnv):
+                return (errEnv, nil)
+            }
+
+            // Stage 1: Resolve secrets & WRK_e-seal EVERY answer field in Rust BEFORE Touch ID & signing.
             let sealReply = await Task.detached(priority: .userInitiated) {
                 client.sealCardAnswer(
                     reqID: reqID,
@@ -813,9 +871,9 @@ public final class GuardDaemonHost {
                     level: signer.level,
                     chainHead: chainHead,
                     at: atStamp,
-                    contentSha256: contentSha256,
-                    stance: stance,
-                    actionHash: actionHash,
+                    contentSha256: verifiedCard.contentSha256,
+                    stance: verifiedCard.stance,
+                    actionHash: verifiedCard.actionHash,
                     values: rawValues,
                     payload: rawPayload,
                     secretHandles: handleStrings,
@@ -829,11 +887,65 @@ public final class GuardDaemonHost {
                 return (sealReply, nil)
             }
 
-            // Stage 2: Hardware Touch ID / Secure Enclave sign over the sealed answer's steery.trust.v1 message.
+            // Stage 2a: Mandatory overlay-protected Guard TouchIDConfirmationController WYSIWYS prompt
+            // showing Guard-verified card title, derived action summary, and verified trust_chain head.
+            let approvalReq = GuardTouchIDApprovalRequest(
+                kind: .cardAnswer,
+                cardTitle: verifiedCard.title,
+                requester: "SteeryUI",
+                reason: "Sign card answer (\(verifiedCard.buttonLabel) · \(verifiedCard.stance)).",
+                exactCommand: verifiedCard.actionSummary,
+                scope: "workspace:\(wsID.prefix(8)) card:\(cardID.prefix(8))",
+                chainHeadWords: "chain:\(chainHead.prefix(16))"
+            )
+            let approvalOutcome = await self.touchID.requestApproval(approvalReq)
+            switch approvalOutcome {
+            case .approved:
+                break
+            case .cancelled:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .biometricCancelled,
+                        message: "card answer Touch ID cancelled"
+                    ),
+                    nil
+                )
+            case .failed(let msg):
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .biometricFailed,
+                        message: "card answer Touch ID failed: \(msg)"
+                    ),
+                    nil
+                )
+            case .overlayTamperDetected(let hit):
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "overlay tamper detected above Guard Touch ID confirmation (owner=\(hit.ownerName), pid=\(hit.ownerPID))"
+                    ),
+                    nil
+                )
+            }
+
+            // Stage 2b: Hardware Touch ID / Secure Enclave sign over the sealed answer's steery.trust.v1 message.
             let signReq = GuardCardAnswerSignRequest(
                 workspaceID: wsID,
                 cardID: cardID,
-                buttonID: buttonID,
+                cardTitle: verifiedCard.title,
+                buttonID: verifiedCard.buttonID,
+                buttonLabel: verifiedCard.buttonLabel,
+                contentSha256: verifiedCard.contentSha256,
+                stance: verifiedCard.stance,
+                actionHash: verifiedCard.actionHash,
+                actionSummary: verifiedCard.actionSummary,
+                chainHeadHash: chainHead,
                 fieldNames: rawValues.keys.sorted(),
                 secretHandleCount: handles.count,
                 inThread: inThread,
@@ -960,11 +1072,14 @@ public final class GuardDaemonHost {
                     nil
                 )
             }
-            let source = req.body["source"]?.stringValue ?? "user_click_rendered"
+            // ADV-BOX: Never derive `constructedByClosedBox` from untrusted peer `req.body["source"]`.
+            // Every closed-box `os.open_url` is treated as closed-box-constructed unless Guard itself
+            // verified exact canonical URL membership in Guard-decrypted payloads.
+            let constructedByClosedBox = !urlPolicy.isGuardVerifiedURL(rawURL)
             let opened = await features.openURL(
                 rawURL,
                 strictMode: mode == .strictByok,
-                constructedByClosedBox: source != "user_click_rendered"
+                constructedByClosedBox: constructedByClosedBox
             )
             if opened {
                 return (

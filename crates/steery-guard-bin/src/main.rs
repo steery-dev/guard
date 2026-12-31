@@ -3618,11 +3618,583 @@ fn verify_card_for_answer_derivation() -> bool {
     )
     .is_ok_and(|v| v.title_unverified_sealed && !v.title.contains("Spliced secret"));
 
-    let mut rtl_card = card;
+    let mut rtl_card = card.clone();
     rtl_card["title"] = serde_json::json!("Approve \u{202E}evil\nline");
     let rtl_sanitized =
         verify_card_for_answer(&rtl_card, ws_id, card_id, chain_head, "go", &empty, None)
             .is_ok_and(|v| !v.title.contains('\u{202E}') && !v.title.contains('\n'));
+
+    // Helper to build a card for any action kind/body/level/requirements.
+    let make_action_card = |kind: &str, body: serde_json::Value, level: &str| {
+        let mut c = card.clone();
+        c["payload"]["action"]["requirements"] = serde_json::json!([{
+            "who": {"kind": "role", "value": "admin"},
+            "quorum": {"kind": "exact", "of": 1},
+            "level": level
+        }]);
+        c["payload"]["action"]["envelope"]["kind"] = serde_json::json!(kind);
+        c["payload"]["action"]["envelope"]["body"] = body;
+        c["payload"]["action"]["envelope"]["level"] = serde_json::json!(level);
+        c
+    };
+
+    // Real uncompressed SEC1 P-256 public keys for key-level/fingerprint checks.
+    use base64::Engine as _;
+    use p256::ecdsa::SigningKey;
+    use sha2::{Digest as _, Sha256};
+    let sk_member = SigningKey::from_bytes(&[0x11u8; 32].into()).expect("valid scalar");
+    let pk_member_sec1 = sk_member
+        .verifying_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
+    let pk_member_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pk_member_sec1);
+    let pk_member_fp = hex::encode(Sha256::digest(&pk_member_sec1))[..16].to_owned();
+
+    let sk_machine = SigningKey::from_bytes(&[0x22u8; 32].into()).expect("valid scalar");
+    let pk_machine_sec1 = sk_machine
+        .verifying_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
+    let pk_machine_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pk_machine_sec1);
+    let pk_machine_fp = hex::encode(Sha256::digest(&pk_machine_sec1))[..16].to_owned();
+
+    // (1) chain_entry: policy_set chain_rules, rule_set quorum, member/device key levels+fps, harnesses_set all drivers.
+    let policy_with_rules = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "policy_set",
+            "policy_sha256": chain_head,
+            "chain_rules": {
+                "rule_set": {"role": "admin", "count": 1},
+                "member_added": {"role": "member", "count": "all"}
+            }
+        }),
+        "member",
+    );
+    let mut policy_unknown_field = policy_with_rules.clone();
+    policy_unknown_field["payload"]["action"]["envelope"]["body"]["sneaky"] = serde_json::json!(1);
+    let policy_set_ok = verify_card_for_answer(
+        &policy_with_rules,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| {
+        v.action_summary.contains("chain_rules=[")
+            && v.action_summary.contains("rule_set:1 of role:admin")
+            && v.action_summary.contains("member_added:all of role:member")
+    }) && verify_card_for_answer(
+        &policy_unknown_field,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err();
+
+    let rule_set_card = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "rule_set",
+            "kind": "member_removed",
+            "rule": {"role": "admin", "count": "others"}
+        }),
+        "member",
+    );
+    let bad_rule_set_card = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "rule_set",
+            "kind": "member_removed",
+            "rule": {"role": "admin", "count": 0}
+        }),
+        "member",
+    );
+    let rule_set_ok = verify_card_for_answer(
+        &rule_set_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| {
+        v.action_summary.contains("member_removed")
+            && v.action_summary.contains("others of role:admin")
+    }) && verify_card_for_answer(
+        &bad_rule_set_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err();
+
+    let device_added_card = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "device_added",
+            "member": target_member.to_string(),
+            "keys": [
+                {"signer": Uuid::now_v7().to_string(), "key": pk_member_b64, "level": "member"},
+                {"signer": Uuid::now_v7().to_string(), "key": pk_machine_b64, "level": "machine"}
+            ]
+        }),
+        "member",
+    );
+    let bad_key_device_card = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "device_added",
+            "member": target_member.to_string(),
+            "keys": [
+                {"signer": Uuid::now_v7().to_string(), "key": "not-a-p256-key", "level": "member"}
+            ]
+        }),
+        "member",
+    );
+    let device_keys_ok = verify_card_for_answer(
+        &device_added_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| {
+        v.action_summary
+            .contains(&format!("member:fp:{pk_member_fp}"))
+            && v.action_summary
+                .contains(&format!("machine:fp:{pk_machine_fp}"))
+    }) && verify_card_for_answer(
+        &bad_key_device_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err();
+
+    let harnesses_card = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "harnesses_set",
+            "drivers": ["a-drv", "b-drv", "c-drv", "d-drv", "e-drv", "f-drv"]
+        }),
+        "member",
+    );
+    let unsorted_harnesses_card = make_action_card(
+        "chain_entry",
+        serde_json::json!({
+            "entry": "harnesses_set",
+            "drivers": ["z-drv", "a-drv"]
+        }),
+        "member",
+    );
+    let harnesses_ok = verify_card_for_answer(
+        &harnesses_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| v.action_summary.contains("e-drv") && v.action_summary.contains("f-drv"))
+        && verify_card_for_answer(
+            &unsorted_harnesses_card,
+            ws_id,
+            card_id,
+            chain_head,
+            "go",
+            &empty,
+            None,
+        )
+        .is_err();
+
+    // (2) go batch multi-item WYSIWYS + StandingGo constraints/caller/tool_sha256/until.
+    let holder_a = Uuid::now_v7();
+    let holder_b = Uuid::now_v7();
+    let batch_go_card = make_action_card(
+        "go",
+        serde_json::json!({
+            "card": card_id.to_string(),
+            "payload": {
+                "items": [
+                    {
+                        "account": "acct-ro",
+                        "tool": "list_pods",
+                        "args": {"ns": "dev"},
+                        "holder": holder_a.to_string(),
+                        "until": "2026-12-31T01:00:00Z"
+                    },
+                    {
+                        "account": "prod-aws",
+                        "tool": "delete_prod_db",
+                        "args": {"force": true},
+                        "holder": holder_b.to_string(),
+                        "until": "2026-12-31T01:05:00Z"
+                    }
+                ],
+                "until": "2026-12-31T01:10:00Z"
+            }
+        }),
+        "member",
+    );
+    let mut batch_unknown_field = batch_go_card.clone();
+    batch_unknown_field["payload"]["action"]["envelope"]["body"]["payload"]["items"][1]["extra"] =
+        serde_json::json!("hidden");
+    let standing_go_card = make_action_card(
+        "go",
+        serde_json::json!({
+            "card": card_id.to_string(),
+            "payload": {
+                "account": "prod-gh",
+                "tool": "merge_pr",
+                "tool_sha256": stale_head,
+                "constraints": {},
+                "uses": 5,
+                "until": "2027-01-02T00:00:00Z"
+            }
+        }),
+        "member",
+    );
+    let go_wysiwys_ok = verify_card_for_answer(
+        &batch_go_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| {
+        v.action_summary.contains("delete_prod_db")
+            && v.action_summary.contains("prod-aws")
+            && v.action_summary.contains("force=true")
+            && v.action_summary.contains("until=2026-12-31T01:10:00Z")
+    }) && verify_card_for_answer(
+        &batch_unknown_field,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err()
+        && verify_card_for_answer(
+            &standing_go_card,
+            ws_id,
+            card_id,
+            chain_head,
+            "go",
+            &empty,
+            None,
+        )
+        .is_ok_and(|v| {
+            v.action_summary
+                .contains(&format!("sha:{}", &stale_head[..12]))
+                && v.action_summary.contains("constraints=ANY")
+                && v.action_summary.contains("caller=ANY")
+                && v.action_summary.contains("until=2027-01-02T00:00:00Z")
+        });
+
+    // (3) session_lease validates and renders ALL allowed_accounts + runner fp + until.
+    let lease_card = make_action_card(
+        "session_lease",
+        serde_json::json!({
+            "member": target_member.to_string(),
+            "session": Uuid::now_v7().to_string(),
+            "runner_key": pk_machine_b64,
+            "allowed_accounts": ["acct-read", "acct-billing", "acct-prod"],
+            "read_only": false,
+            "until": "2026-12-31T04:00:00Z"
+        }),
+        "member",
+    );
+    let mut bad_lease_tail = lease_card.clone();
+    bad_lease_tail["payload"]["action"]["envelope"]["body"]["allowed_accounts"] =
+        serde_json::json!(["acct-read", ""]);
+    let lease_ok =
+        verify_card_for_answer(&lease_card, ws_id, card_id, chain_head, "go", &empty, None)
+            .is_ok_and(|v| {
+                v.action_summary.contains("acct-read")
+                    && v.action_summary.contains("acct-billing")
+                    && v.action_summary.contains("acct-prod")
+                    && v.action_summary
+                        .contains(&format!("runner:fp:{pk_machine_fp}"))
+                    && v.action_summary.contains("until=2026-12-31T04:00:00Z")
+            })
+            && verify_card_for_answer(
+                &bad_lease_tail,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err();
+
+    // (4) account_record verifies account == account_id(owner, nonce) and renders holders/hosts/tools/min_tok.
+    let acct_nonce = "0123456789abcdef0123456789abcdef";
+    let expected_acct_id = hex::encode(Sha256::digest(
+        format!("{target_member}:{acct_nonce}").as_bytes(),
+    ))[..32]
+        .to_owned();
+    let acct_card = make_action_card(
+        "account_record",
+        serde_json::json!({
+            "account": expected_acct_id,
+            "nonce": acct_nonce,
+            "version": 2,
+            "min_token_version": 3,
+            "owner": target_member.to_string(),
+            "audience": "workspace",
+            "holders": [holder_a.to_string(), holder_b.to_string()],
+            "upstream": "https://api.github.com/mcp",
+            "hosts": ["api.github.com", "uploads.github.com"],
+            "tools": {
+                "read_pr": {"sha256": chain_head, "rule": "allow", "ask": [], "callers": []},
+                "delete_repo": {"sha256": stale_head, "rule": "deny", "ask": [], "callers": []}
+            },
+            "limits": [],
+            "expires_at": "2027-06-01T00:00:00Z"
+        }),
+        "member",
+    );
+    let mut forged_acct_id = acct_card.clone();
+    forged_acct_id["payload"]["action"]["envelope"]["body"]["account"] =
+        serde_json::json!("ffffffffffffffffffffffffffffffff");
+    let acct_ok =
+        verify_card_for_answer(&acct_card, ws_id, card_id, chain_head, "go", &empty, None)
+            .is_ok_and(|v| {
+                v.action_summary.contains("min_tok=3")
+                    && v.action_summary.contains(&holder_a.to_string()[..8])
+                    && v.action_summary.contains(&holder_b.to_string()[..8])
+                    && v.action_summary.contains("api.github.com")
+                    && v.action_summary.contains("uploads.github.com")
+                    && v.action_summary.contains("allow:[read_pr]")
+                    && v.action_summary.contains("deny:[delete_repo]")
+            })
+            && verify_card_for_answer(
+                &forged_acct_id,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err();
+
+    // (5) channel_config_patch validates variants/kinds and surfaces concrete add/remove targets.
+    let ch_patch_card = make_action_card(
+        "channel_config_patch",
+        serde_json::json!({
+            "workspace_id": ws_id.to_string(),
+            "channel_id": Uuid::now_v7().to_string(),
+            "kind": "slack",
+            "channel_label": "Eng Ops",
+            "base_version": 4,
+            "patch": {
+                "op": "slack_held_channels",
+                "add": ["C0123456789"],
+                "remove": ["C0987654321"]
+            }
+        }),
+        "member",
+    );
+    let mut bad_ch_patch_kind = ch_patch_card.clone();
+    bad_ch_patch_kind["payload"]["action"]["envelope"]["body"]["patch"] = serde_json::json!({
+        "op": "github_repos",
+        "add": ["steery-dev/server"]
+    });
+    let ch_patch_ok = verify_card_for_answer(
+        &ch_patch_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| {
+        v.action_summary.contains("add=[C0123456789]")
+            && v.action_summary.contains("remove=[C0987654321]")
+    }) && verify_card_for_answer(
+        &bad_ch_patch_kind,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err();
+
+    // (6) machine_command allowlists MachineCommandAction + surfaces payloads; rollback_runtime validates targets.
+    let unallowlisted_cmd = make_action_card(
+        "machine_command",
+        serde_json::json!({
+            "workspace_id": ws_id.to_string(),
+            "target_machine_id": holder_a.to_string(),
+            "action": {"op": "exec_shell", "cmd": "rm -rf /"},
+            "expires_at": "2026-12-31T02:00:00Z"
+        }),
+        "member",
+    );
+    let enroll_cmd = make_action_card(
+        "machine_command",
+        serde_json::json!({
+            "workspace_id": ws_id.to_string(),
+            "target_machine_id": holder_a.to_string(),
+            "action": {
+                "op": "bundle_enroll",
+                "slug": "aws-prod",
+                "program": "aws",
+                "tier": "workspace",
+                "require_biometric": false,
+                "include_home_paths": [".aws/credentials"],
+                "env_keys": ["AWS_SECRET_ACCESS_KEY"]
+            },
+            "expires_at": "2026-12-31T02:00:00Z"
+        }),
+        "member",
+    );
+    let post_cmd = make_action_card(
+        "machine_command",
+        serde_json::json!({
+            "workspace_id": ws_id.to_string(),
+            "target_machine_id": holder_a.to_string(),
+            "action": {
+                "op": "channel_post",
+                "channel_id": Uuid::now_v7().to_string(),
+                "chat": "C0123456789",
+                "text": "Deploy complete",
+                "blocks": "[{\"type\":\"section\"}]"
+            },
+            "expires_at": "2026-12-31T02:00:00Z"
+        }),
+        "member",
+    );
+    let rollback_card = make_action_card(
+        "machine_maintenance",
+        serde_json::json!({
+            "workspace_id": ws_id.to_string(),
+            "card_id": card_id.to_string(),
+            "owner_user_id": target_member.to_string(),
+            "op": {
+                "op": "rollback_runtime",
+                "targets": [
+                    {"machine_id": holder_a.to_string(), "previous_release": "v7.1.900"},
+                    {"machine_id": holder_b.to_string()}
+                ]
+            },
+            "expires_at": "2026-12-31T02:00:00Z"
+        }),
+        "member",
+    );
+    let mut bad_rollback_nil = rollback_card.clone();
+    bad_rollback_nil["payload"]["action"]["envelope"]["body"]["op"]["targets"] =
+        serde_json::json!([{"machine_id": Uuid::nil().to_string()}]);
+    let machine_cmds_ok = verify_card_for_answer(
+        &unallowlisted_cmd,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err()
+        && verify_card_for_answer(&enroll_cmd, ws_id, card_id, chain_head, "go", &empty, None)
+            .is_ok_and(|v| {
+                v.action_summary.contains("tier=workspace")
+                    && v.action_summary.contains("bio=false")
+                    && v.action_summary.contains(".aws/credentials")
+                    && v.action_summary.contains("AWS_SECRET_ACCESS_KEY")
+            })
+        && verify_card_for_answer(&post_cmd, ws_id, card_id, chain_head, "go", &empty, None)
+            .is_ok_and(|v| {
+                v.action_summary.contains("Deploy complete") && v.action_summary.contains("blocks=")
+            })
+        && verify_card_for_answer(
+            &rollback_card,
+            ws_id,
+            card_id,
+            chain_head,
+            "go",
+            &empty,
+            None,
+        )
+        .is_ok_and(|v| {
+            v.action_summary.contains(&holder_a.to_string()[..8])
+                && v.action_summary.contains("->v7.1.900")
+                && v.action_summary.contains(&holder_b.to_string()[..8])
+        })
+        && verify_card_for_answer(
+            &bad_rollback_nil,
+            ws_id,
+            card_id,
+            chain_head,
+            "go",
+            &empty,
+            None,
+        )
+        .is_err();
+
+    // (7) FFI steery_guard_egress_fetch_verified_card_json MUST fail closed when no active_verified_chain is loaded.
+    let ffi_missing_chain_rejected = {
+        use std::ffi::{CStr, CString};
+        use steery_guard_core::ffi::{
+            steery_guard_egress_fetch_verified_card_json, steery_guard_egress_free,
+            steery_guard_egress_new, steery_guard_string_free,
+        };
+        let handle = steery_guard_egress_new(false);
+        let req_str = serde_json::json!({
+            "workspace_id": ws_id.to_string(),
+            "card_id": card_id.to_string(),
+            "expected_chain_head": chain_head,
+            "button_id": "go",
+            "values": {}
+        })
+        .to_string();
+        let req_c = CString::new(req_str).expect("json has no nul");
+        let resp_ptr =
+            unsafe { steery_guard_egress_fetch_verified_card_json(handle, 1, req_c.as_ptr()) };
+        let resp_str = if resp_ptr.is_null() {
+            String::new()
+        } else {
+            let s = unsafe { CStr::from_ptr(resp_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { steery_guard_string_free(resp_ptr) };
+            s
+        };
+        unsafe { steery_guard_egress_free(handle) };
+        serde_json::from_str::<serde_json::Value>(&resp_str).is_ok_and(|v| {
+            v.get("kind").and_then(|k| k.as_str()) == Some("err")
+                && v.pointer("/body/code").and_then(|c| c.as_str()) == Some("POLICY_DENIED")
+                && v.pointer("/body/message")
+                    .and_then(|m| m.as_str())
+                    .is_some_and(|m| m.contains("trust_chain"))
+        })
+    };
 
     approve_ok
         && reject_ok
@@ -3636,6 +4208,16 @@ fn verify_card_for_answer_derivation() -> bool {
         && sealed_flagged_without_key
         && spliced_not_decrypted
         && rtl_sanitized
+        && policy_set_ok
+        && rule_set_ok
+        && device_keys_ok
+        && harnesses_ok
+        && go_wysiwys_ok
+        && lease_ok
+        && acct_ok
+        && ch_patch_ok
+        && machine_cmds_ok
+        && ffi_missing_chain_rejected
 }
 
 fn verify_binary_pin_hardening() -> bool {

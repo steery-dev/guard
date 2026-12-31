@@ -529,23 +529,29 @@ pub unsafe extern "C" fn steery_guard_egress_fetch_verified_card_json(
         };
         let (base_url, bearer, root_opt) = {
             let gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref chain) = gate.active_verified_chain {
-                if chain.workspace_id != parsed.workspace_id {
-                    return err_env(
-                        req_id,
-                        "trust.request_card_answer",
-                        ErrorCode::PolicyDenied,
-                        "verified workspace trust_chain does not match workspace_id",
-                    );
-                }
-                if chain.head_hash != parsed.expected_chain_head {
-                    return err_env(
-                        req_id,
-                        "trust.request_card_answer",
-                        ErrorCode::PolicyDenied,
-                        "expected_chain_head does not match Guard's verified workspace trust_chain head",
-                    );
-                }
+            let Some(ref chain) = gate.active_verified_chain else {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::PolicyDenied,
+                    "verified workspace trust_chain is not loaded in Guard",
+                );
+            };
+            if chain.workspace_id != parsed.workspace_id {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::PolicyDenied,
+                    "verified workspace trust_chain does not match workspace_id",
+                );
+            }
+            if chain.head_hash != parsed.expected_chain_head {
+                return err_env(
+                    req_id,
+                    "trust.request_card_answer",
+                    ErrorCode::PolicyDenied,
+                    "expected_chain_head does not match Guard's verified workspace trust_chain head",
+                );
             }
             (
                 gate.upstream_base_url.clone(),

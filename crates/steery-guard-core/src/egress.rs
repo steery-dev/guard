@@ -33,10 +33,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::chain::{KeyLevel, VerifiedChain};
-use crate::crypto::{CryptoError, GuardEnvelope, RootKey, seal_unknown_fields_default};
+use crate::crypto::{
+    CryptoError, GuardEnvelope, MAX_SEALED_OBJECT_KEYS, RootKey, seal_unknown_fields_default,
+    validate_field_key,
+};
 use crate::secrets::SecretHandleStore;
 
 pub const MAX_CATALOG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CARD_ANSWER_FILES: usize = 32;
+pub const MAX_P256_DER_SIG_B64_LEN: usize = 128;
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_LINES: usize = 256;
@@ -475,7 +480,9 @@ impl GuardEgressGate {
                 )
                 .map_err(|e| {
                     let code = match e {
-                        CryptoError::PlainFieldViolation(_) => ErrorCode::SchemaViolation,
+                        CryptoError::PlainFieldViolation(_)
+                        | CryptoError::InvalidFieldKey { .. }
+                        | CryptoError::TooManyFields { .. } => ErrorCode::SchemaViolation,
                         _ => ErrorCode::Upstream,
                     };
                     err_env(id, op, code, &e.to_string())
@@ -619,7 +626,15 @@ impl GuardEgressGate {
             epoch,
             "cards.answer",
         )
-        .map_err(|e| err_env(id, op, ErrorCode::Upstream, &e.to_string()))?;
+        .map_err(|e| {
+            let code = match e {
+                CryptoError::PlainFieldViolation(_)
+                | CryptoError::InvalidFieldKey { .. }
+                | CryptoError::TooManyFields { .. } => ErrorCode::SchemaViolation,
+                _ => ErrorCode::Upstream,
+            };
+            err_env(id, op, code, &e.to_string())
+        })?;
 
         let sealed_payload = match req.payload {
             Some(p) => {
@@ -773,8 +788,21 @@ impl GuardEgressGate {
             ));
         };
 
+        if parsed.response.answer.values.len() > MAX_SEALED_OBJECT_KEYS {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::SchemaViolation,
+                &format!(
+                    "card answer values exceeds {MAX_SEALED_OBJECT_KEYS}-key cap ({} keys)",
+                    parsed.response.answer.values.len()
+                ),
+            ));
+        }
         let mut sealed_field_count = 0usize;
         for (k, v) in &parsed.response.answer.values {
+            validate_field_key(k)
+                .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e.to_string()))?;
             let expected_kind = format!("guard_field:cards.answer:{k}");
             validate_sealed_zk_field(v, root_key, workspace_id, epoch, &expected_kind).map_err(
                 |e| {
@@ -808,9 +836,38 @@ impl GuardEgressGate {
             })?;
             sealed_field_count += 1;
         }
+        if parsed.response.answer.files.len() > MAX_CARD_ANSWER_FILES {
+            return Err(err_env(
+                id,
+                op,
+                ErrorCode::SchemaViolation,
+                &format!(
+                    "card answer files exceeds {MAX_CARD_ANSWER_FILES}-item cap ({} files)",
+                    parsed.response.answer.files.len()
+                ),
+            ));
+        }
         for file in &parsed.response.answer.files {
             validate_card_answer_file(file)
                 .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e))?;
+        }
+        if let Some(ref payload_sig) = parsed.response.answer.payload_signature {
+            if parsed.response.envelope.level != CardResponseLevel::Member {
+                return Err(err_env(
+                    id,
+                    op,
+                    ErrorCode::PolicyDenied,
+                    "cards.answer payload_signature requires member biometric level",
+                ));
+            }
+            validate_p256_der_signature_b64(payload_sig).map_err(|e| {
+                err_env(
+                    id,
+                    op,
+                    ErrorCode::SchemaViolation,
+                    &format!("cards.answer payload_signature invalid: {e}"),
+                )
+            })?;
         }
 
         let env = &parsed.response.envelope;
@@ -881,22 +938,12 @@ impl GuardEgressGate {
         let msg = env
             .signing_message(&sig.key)
             .map_err(|e| err_env(id, op, ErrorCode::PolicyDenied, &e))?;
-        let der = URL_SAFE_NO_PAD
-            .decode(sig.signature.as_bytes())
-            .map_err(|_| {
-                err_env(
-                    id,
-                    op,
-                    ErrorCode::PolicyDenied,
-                    "cards.answer signature is not valid base64url unpadded DER",
-                )
-            })?;
-        let parsed_sig = Signature::from_der(&der).map_err(|_| {
+        let parsed_sig = validate_p256_der_signature_b64(&sig.signature).map_err(|e| {
             err_env(
                 id,
                 op,
                 ErrorCode::PolicyDenied,
-                "cards.answer signature is not valid ECDSA P-256 DER",
+                &format!("cards.answer {e}"),
             )
         })?;
         vk.verify(msg.as_bytes(), &parsed_sig).map_err(|_| {
@@ -1225,12 +1272,33 @@ fn validate_rfc3339_single_line(at: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_p256_der_signature_b64(encoded: &str) -> Result<Signature, String> {
+    if encoded.is_empty() || encoded.len() > MAX_P256_DER_SIG_B64_LEN {
+        return Err(format!(
+            "signature must be 1..={MAX_P256_DER_SIG_B64_LEN} unpadded base64url chars"
+        ));
+    }
+    let der = URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| "signature is not valid base64url unpadded DER".to_string())?;
+    let parsed = Signature::from_der(&der)
+        .map_err(|_| "signature is not valid ECDSA P-256 DER".to_string())?;
+    if URL_SAFE_NO_PAD.encode(parsed.to_der().as_bytes()) != encoded {
+        return Err("signature is not canonical unpadded base64url ECDSA P-256 DER".to_string());
+    }
+    Ok(parsed)
+}
+
 fn validate_card_answer_file(file: &CardAnswerFile) -> Result<(), String> {
     if !is_hex_sha256(&file.sha256) || file.id.strip_prefix("sha256-") != Some(file.sha256.as_str())
     {
         return Err("card answer file id/sha256 mismatch".into());
     }
-    if file.media_type.is_empty() || file.media_type.len() > 128 {
+    if file.media_type.is_empty()
+        || file.media_type.len() > 128
+        || !file.media_type.is_ascii()
+        || file.media_type.bytes().any(|b| b.is_ascii_control())
+    {
         return Err("card answer file media_type invalid".into());
     }
     if file.name.is_empty()
@@ -1238,6 +1306,7 @@ fn validate_card_answer_file(file: &CardAnswerFile) -> Result<(), String> {
         || file.name == "."
         || file.name == ".."
         || file.name.contains(['/', '\\', '\0'])
+        || file.name.bytes().any(|b| b.is_ascii_control())
     {
         return Err("card answer file name invalid".into());
     }
@@ -1251,6 +1320,19 @@ fn validate_sealed_zk_field(
     epoch: u64,
     expected_kind: &str,
 ) -> Result<(), String> {
+    if expected_kind.is_empty()
+        || expected_kind.len() > 160
+        || expected_kind.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("invalid GuardEnvelope kind".into());
+    }
+    if let Some(rest) = expected_kind.strip_prefix("guard_field:") {
+        let Some((op_part, field_key)) = rest.split_once(':') else {
+            return Err("malformed guard_field kind".into());
+        };
+        validate_field_key(op_part).map_err(|e| e.to_string())?;
+        validate_field_key(field_key).map_err(|e| e.to_string())?;
+    }
     let Some(obj) = value.as_object() else {
         return Err("expected WRK_e $steery_zk v2 object".into());
     };

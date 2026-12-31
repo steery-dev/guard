@@ -87,8 +87,9 @@ fi
 STATIC_OK=true
 STATIC_NOTES=()
 
-# 2a. Zero closed-crate dependencies (steery-types, steery-core, steery-server) in all 4 Guard crates
+# 2a. Zero closed-crate dependencies (steery-types, steery-core, steery-server) in all 5 Guard crates
 if grep -qE '(^|[^a-zA-Z0-9_-])(steery-types|steery-core|steery-server)([^a-zA-Z0-9_-]|$)' \
+  "$ROOT/crates/steery-trust-core/Cargo.toml" \
   "$ROOT/crates/steery-guard-ipc/Cargo.toml" \
   "$ROOT/crates/steery-guard-core/Cargo.toml" \
   "$ROOT/crates/steery-guard-sandbox/Cargo.toml" \

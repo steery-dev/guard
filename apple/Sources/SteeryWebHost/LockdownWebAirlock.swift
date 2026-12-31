@@ -483,6 +483,7 @@ public final class LockdownWebAirlock {
         config.userContentController = ucc
 
         let webView = WKWebView(frame: frame, configuration: config)
+        webView.allowsLinkPreview = false
         let delegate = GuardAirlockNavigationDelegate(
             allowedSurfaceID: validatedID,
             onExternalLink: onExternalLink

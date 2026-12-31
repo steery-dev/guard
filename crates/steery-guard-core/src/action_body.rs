@@ -11,17 +11,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 use steery_guard_ipc::ErrorCode;
 use steery_guard_ipc::policy::sanitize_biometric_reason;
+use steery_trust_core::chain::{
+    Audience, ChainEntry, Count, Every, HARNESS_DECLARATIONS_MAX, Key, Level, Rule, SigningRule,
+    account_id, is_nonce,
+};
+use steery_trust_core::crypto::parse_public_key;
+use steery_trust_core::time::parse_rfc3339;
 use uuid::Uuid;
 
 use crate::crypto::ZK_LOG_PREFIX;
-use crate::egress::{
-    CardResponseLevel, is_hex_sha256, is_valid_rfc3339_timestamp, parse_uncompressed_sec1_p256,
-};
+use crate::egress::{CardResponseLevel, is_hex_sha256};
 
-const HARNESS_DECLARATIONS_MAX: usize = 64;
 const MAX_KEYS_PER_CHAIN_ENTRY: usize = 32;
 const MAX_MEMBERS_REMOVED: usize = 64;
 const MAX_BATCH_GO_ITEMS: usize = 32;
@@ -74,7 +76,7 @@ fn require_rfc3339<'a>(
     field: &str,
     ctx: &str,
 ) -> Result<&'a str, (ErrorCode, String)> {
-    if !is_valid_rfc3339_timestamp(raw) {
+    if parse_rfc3339(raw).is_err() {
         return Err(policy_err(format!(
             "verified card {ctx}.{field} must be a valid RFC 3339 timestamp"
         )));
@@ -83,24 +85,12 @@ fn require_rfc3339<'a>(
 }
 
 fn validate_p256_fp(encoded: &str, field: &str, ctx: &str) -> Result<String, (ErrorCode, String)> {
-    let vk = parse_uncompressed_sec1_p256(encoded).map_err(|_| {
+    let pk = parse_public_key(encoded).map_err(|_| {
         policy_err(format!(
             "verified card {ctx}.{field} is not a valid uncompressed SEC1 P-256 public key"
         ))
     })?;
-    let mut fp = hex::encode(Sha256::digest(vk.to_sec1_point(false).as_bytes()));
-    fp.truncate(16);
-    Ok(fp)
-}
-
-fn is_nonce(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn account_id(owner: &str, nonce: &str) -> String {
-    let mut id = hex::encode(Sha256::digest(format!("{owner}:{nonce}").as_bytes()));
-    id.truncate(32);
-    id
+    Ok(pk.fingerprint())
 }
 
 fn require_biometric_action(
@@ -116,224 +106,7 @@ fn require_biometric_action(
     Ok(())
 }
 
-// ── ChainEntry canonical wire schema (matching steery-trust-core) ────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LevelWire {
-    Steery,
-    Machine,
-    Member,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AudienceWire {
-    Workspace,
-    Personal,
-}
-
-impl AudienceWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Workspace => "workspace",
-            Self::Personal => "personal",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RuleWire {
-    Allow,
-    Ask,
-    Deny,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ChatProviderWire {
-    Slack,
-    Telegram,
-}
-
-impl ChatProviderWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Slack => "slack",
-            Self::Telegram => "telegram",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum EntryKindWire {
-    MemberAdded,
-    MemberRemoved,
-    HolderRetired,
-    RoleGranted,
-    RoleRemoved,
-    RuleSet,
-    AccountSuspended,
-    PolicySet,
-}
-
-impl EntryKindWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::MemberAdded => "member_added",
-            Self::MemberRemoved => "member_removed",
-            Self::HolderRetired => "holder_retired",
-            Self::RoleGranted => "role_granted",
-            Self::RoleRemoved => "role_removed",
-            Self::RuleSet => "rule_set",
-            Self::AccountSuspended => "account_suspended",
-            Self::PolicySet => "policy_set",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum EveryWire {
-    All,
-    Others,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-enum CountWire {
-    Least(u32),
-    Every(EveryWire),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SigningRuleWire {
-    role: String,
-    count: CountWire,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyWire {
-    signer: Uuid,
-    key: String,
-    level: LevelWire,
-    #[serde(default)]
-    seal: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "entry", rename_all = "snake_case", deny_unknown_fields)]
-enum ChainEntryWire {
-    Genesis {
-        #[allow(dead_code)]
-        workspace: Uuid,
-        #[allow(dead_code)]
-        creator: Uuid,
-        #[allow(dead_code)]
-        keys: Vec<KeyWire>,
-    },
-    MemberAdded {
-        member: Uuid,
-        keys: Vec<KeyWire>,
-    },
-    MemberRemoved {
-        members: Vec<Uuid>,
-    },
-    DeviceAdded {
-        member: Uuid,
-        keys: Vec<KeyWire>,
-    },
-    DeviceRemoved {
-        member: Uuid,
-        key: String,
-    },
-    DeviceSealSet {
-        member: Uuid,
-        signer: Uuid,
-        #[serde(default)]
-        seal: Option<String>,
-        #[serde(default)]
-        label: Option<String>,
-    },
-    HolderEnrolled {
-        holder: Uuid,
-        member: Uuid,
-        key: String,
-        reader: String,
-        #[serde(default)]
-        touch: Option<String>,
-    },
-    HolderRotated {
-        holder: Uuid,
-        member: Uuid,
-        key: String,
-        reader: String,
-        #[serde(default)]
-        touch: Option<String>,
-    },
-    HolderRetired {
-        holder: Uuid,
-    },
-    RoleGranted {
-        member: Uuid,
-        role: String,
-    },
-    RoleRemoved {
-        member: Uuid,
-        role: String,
-    },
-    RuleSet {
-        kind: EntryKindWire,
-        rule: SigningRuleWire,
-    },
-    AccountSuspended {
-        owner: Uuid,
-        nonce: String,
-    },
-    PolicySet {
-        policy_sha256: String,
-        #[serde(default)]
-        bundle_sha256: Option<String>,
-        #[serde(default)]
-        chain_rules: Option<BTreeMap<EntryKindWire, SigningRuleWire>>,
-    },
-    JoinedControlSet {
-        #[allow(dead_code)]
-        machine: Uuid,
-        #[allow(dead_code)]
-        owner: Uuid,
-        #[allow(dead_code)]
-        ctrl_pk: String,
-    },
-    ChatLinked {
-        member: Uuid,
-        provider: ChatProviderWire,
-        team: String,
-        account: String,
-    },
-    ChatUnlinked {
-        provider: ChatProviderWire,
-        team: String,
-        account: String,
-    },
-    WorkspaceKey {
-        #[allow(dead_code)]
-        epoch: u64,
-        #[allow(dead_code)]
-        key_sha256: String,
-    },
-    HarnessesSet {
-        drivers: Vec<String>,
-    },
-}
-
-fn format_signing_rule(rule: &SigningRuleWire, ctx: &str) -> Result<String, (ErrorCode, String)> {
+fn format_signing_rule(rule: &SigningRule, ctx: &str) -> Result<String, (ErrorCode, String)> {
     let role = require_nonempty(&rule.role, "rule.role", ctx)?;
     if role.chars().count() > 64 {
         return Err(policy_err(format!(
@@ -342,22 +115,19 @@ fn format_signing_rule(rule: &SigningRuleWire, ctx: &str) -> Result<String, (Err
     }
     let clean_role = clean_field(role, 32);
     let count_str = match rule.count {
-        CountWire::Least(0) => {
+        Count::Least(0) => {
             return Err(policy_err(format!(
                 "verified card {ctx}.rule.count must be >= 1"
             )));
         }
-        CountWire::Least(n) => format!("{n} of role:{clean_role}"),
-        CountWire::Every(EveryWire::All) => format!("all of role:{clean_role}"),
-        CountWire::Every(EveryWire::Others) => format!("others of role:{clean_role}"),
+        Count::Least(n) => format!("{n} of role:{clean_role}"),
+        Count::Every(Every::All) => format!("all of role:{clean_role}"),
+        Count::Every(Every::Others) => format!("others of role:{clean_role}"),
     };
     Ok(count_str)
 }
 
-fn validate_and_format_chain_keys(
-    keys: &[KeyWire],
-    ctx: &str,
-) -> Result<String, (ErrorCode, String)> {
+fn validate_and_format_chain_keys(keys: &[Key], ctx: &str) -> Result<String, (ErrorCode, String)> {
     if keys.is_empty() || keys.len() > MAX_KEYS_PER_CHAIN_ENTRY {
         return Err(policy_err(format!(
             "verified card {ctx}.keys must contain 1..={MAX_KEYS_PER_CHAIN_ENTRY} key(s)"
@@ -368,9 +138,9 @@ fn validate_and_format_chain_keys(
         require_uuid(key.signer, &format!("keys[{idx}].signer"), ctx)?;
         let fp = validate_p256_fp(&key.key, &format!("keys[{idx}].key"), ctx)?;
         let level_label = match key.level {
-            LevelWire::Member => "member",
-            LevelWire::Machine => "machine",
-            LevelWire::Steery => {
+            Level::Member => "member",
+            Level::Machine => "machine",
+            Level::Steery => {
                 return Err(policy_err(format!(
                     "verified card {ctx}.keys[{idx}].level must not be `steery`"
                 )));
@@ -433,15 +203,15 @@ fn validate_declared_drivers(drivers: &[String]) -> Result<(), (ErrorCode, Strin
 fn validate_and_summarize_chain_entry(
     body: &serde_json::Value,
 ) -> Result<String, (ErrorCode, String)> {
-    let entry: ChainEntryWire = serde_json::from_value(body.clone())
+    let entry: ChainEntry = serde_json::from_value(body.clone())
         .map_err(|e| policy_err(format!("verified card chain_entry schema invalid: {e}")))?;
     match entry {
-        ChainEntryWire::Genesis { .. }
-        | ChainEntryWire::JoinedControlSet { .. }
-        | ChainEntryWire::WorkspaceKey { .. } => Err(policy_err(
+        ChainEntry::Genesis { .. }
+        | ChainEntry::JoinedControlSet { .. }
+        | ChainEntry::WorkspaceKey { .. } => Err(policy_err(
             "verified card chain_entry variant is forbidden on approval cards",
         )),
-        ChainEntryWire::RoleGranted { member, role } => {
+        ChainEntry::RoleGranted { member, role } => {
             require_uuid(member, "member", "chain_entry.role_granted")?;
             let role = require_nonempty(&role, "role", "chain_entry.role_granted")?;
             if role == "member" || role.chars().count() > 64 {
@@ -455,7 +225,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::RoleRemoved { member, role } => {
+        ChainEntry::RoleRemoved { member, role } => {
             require_uuid(member, "member", "chain_entry.role_removed")?;
             let role = require_nonempty(&role, "role", "chain_entry.role_removed")?;
             if role == "member" || role.chars().count() > 64 {
@@ -469,7 +239,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::MemberAdded { member, keys } => {
+        ChainEntry::MemberAdded { member, keys } => {
             require_uuid(member, "member", "chain_entry.member_added")?;
             let keys_summary = validate_and_format_chain_keys(&keys, "chain_entry.member_added")?;
             Ok(format!(
@@ -477,7 +247,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::MemberRemoved { members } => {
+        ChainEntry::MemberRemoved { members } => {
             if members.is_empty() || members.len() > MAX_MEMBERS_REMOVED {
                 return Err(policy_err(format!(
                     "verified card chain_entry.member_removed must list 1..={MAX_MEMBERS_REMOVED} member(s)"
@@ -504,7 +274,7 @@ fn validate_and_summarize_chain_entry(
                 ))
             }
         }
-        ChainEntryWire::DeviceAdded { member, keys } => {
+        ChainEntry::DeviceAdded { member, keys } => {
             require_uuid(member, "member", "chain_entry.device_added")?;
             let keys_summary = validate_and_format_chain_keys(&keys, "chain_entry.device_added")?;
             Ok(format!(
@@ -512,7 +282,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::DeviceRemoved { member, key } => {
+        ChainEntry::DeviceRemoved { member, key } => {
             require_uuid(member, "member", "chain_entry.device_removed")?;
             let fp = validate_p256_fp(&key, "key", "chain_entry.device_removed")?;
             Ok(format!(
@@ -520,7 +290,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::DeviceSealSet {
+        ChainEntry::DeviceSealSet {
             member,
             signer,
             seal,
@@ -552,14 +322,14 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::HolderEnrolled {
+        ChainEntry::HolderEnrolled {
             holder,
             member,
             key,
             reader,
             touch,
         }
-        | ChainEntryWire::HolderRotated {
+        | ChainEntry::HolderRotated {
             holder,
             member,
             key,
@@ -590,18 +360,18 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::HolderRetired { holder } => {
+        ChainEntry::HolderRetired { holder } => {
             require_uuid(holder, "holder", "chain_entry.holder_retired")?;
             Ok(format!("retire holder:{}", short_uuid(holder)))
         }
-        ChainEntryWire::RuleSet { kind, rule } => {
+        ChainEntry::RuleSet { kind, rule } => {
             let rule_desc = format_signing_rule(&rule, "chain_entry.rule_set")?;
             Ok(format!(
                 "set chain signing rule {} -> {rule_desc}",
                 kind.as_str()
             ))
         }
-        ChainEntryWire::AccountSuspended { owner, nonce } => {
+        ChainEntry::AccountSuspended { owner, nonce } => {
             require_uuid(owner, "owner", "chain_entry.account_suspended")?;
             if !is_nonce(&nonce) {
                 return Err(policy_err(
@@ -614,7 +384,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(owner)
             ))
         }
-        ChainEntryWire::PolicySet {
+        ChainEntry::PolicySet {
             policy_sha256,
             bundle_sha256,
             chain_rules,
@@ -655,7 +425,7 @@ fn validate_and_summarize_chain_entry(
                 &policy_sha256[..12]
             ))
         }
-        ChainEntryWire::ChatLinked {
+        ChainEntry::ChatLinked {
             member,
             provider,
             team,
@@ -679,7 +449,7 @@ fn validate_and_summarize_chain_entry(
                 short_uuid(member)
             ))
         }
-        ChainEntryWire::ChatUnlinked {
+        ChainEntry::ChatUnlinked {
             provider,
             team,
             account,
@@ -700,7 +470,7 @@ fn validate_and_summarize_chain_entry(
                 clean_field(account, 24)
             ))
         }
-        ChainEntryWire::HarnessesSet { drivers } => {
+        ChainEntry::HarnessesSet { drivers } => {
             validate_declared_drivers(&drivers)?;
             let all: Vec<String> = drivers.iter().map(|d| clean_field(d, 32)).collect();
             Ok(format!(
@@ -714,26 +484,15 @@ fn validate_and_summarize_chain_entry(
 
 // ── AccountRecord wire schema ────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SharingPostureWire {
-    #[default]
-    OwnerOnly,
-    SharedReadsOwnerWrites,
-    SharedMemberCreds,
-    WorkspaceGlobalReadOnly,
-    WorkspaceGlobal,
-}
-
-impl SharingPostureWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::OwnerOnly => "owner_only",
-            Self::SharedReadsOwnerWrites => "shared_reads_owner_writes",
-            Self::SharedMemberCreds => "shared_member_creds",
-            Self::WorkspaceGlobalReadOnly => "workspace_global_read_only",
-            Self::WorkspaceGlobal => "workspace_global",
-        }
+steery_trust_core::spelled! {
+    #[derive(Default)]
+    enum SharingPostureWire {
+        #[default]
+        OwnerOnly = "owner_only",
+        SharedReadsOwnerWrites = "shared_reads_owner_writes",
+        SharedMemberCreds = "shared_member_creds",
+        WorkspaceGlobalReadOnly = "workspace_global_read_only",
+        WorkspaceGlobal = "workspace_global",
     }
 }
 
@@ -851,7 +610,7 @@ enum CallerWire {
 #[serde(deny_unknown_fields)]
 struct ToolWire {
     sha256: String,
-    rule: RuleWire,
+    rule: Rule,
     ask: Vec<OwedWire>,
     callers: Vec<CallerWire>,
 }
@@ -921,7 +680,7 @@ struct AccountRecordWire {
     version: u64,
     min_token_version: u64,
     owner: Uuid,
-    audience: AudienceWire,
+    audience: Audience,
     #[serde(default)]
     posture: SharingPostureWire,
     #[serde(default)]
@@ -1115,7 +874,7 @@ fn validate_and_summarize_account_record(
                 "verified card account_record tool sha256 must be 64 lowercase hex",
             ));
         }
-        if tool.rule == RuleWire::Ask && tool.ask.is_empty() {
+        if tool.rule == Rule::Ask && tool.ask.is_empty() {
             return Err(policy_err(
                 "verified card account_record `ask` tool missing non-empty `ask` owed rules",
             ));
@@ -1128,9 +887,9 @@ fn validate_and_summarize_account_record(
         }
         let clean_name = clean_field(tool_name, 28);
         match tool.rule {
-            RuleWire::Allow => allow_tools.push(clean_name),
-            RuleWire::Ask => ask_tools.push(clean_name),
-            RuleWire::Deny => deny_tools.push(clean_name),
+            Rule::Allow => allow_tools.push(clean_name),
+            Rule::Ask => ask_tools.push(clean_name),
+            Rule::Deny => deny_tools.push(clean_name),
         }
     }
     for lim in &rec.limits {
@@ -1684,23 +1443,12 @@ fn validate_and_summarize_session_lease(
 
 // ── ChannelConfigPatchAction wire schema ─────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WorkspaceChannelKindWire {
-    Slack,
-    Github,
-    Telegram,
-    Webhook,
-}
-
-impl WorkspaceChannelKindWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Slack => "slack",
-            Self::Github => "github",
-            Self::Telegram => "telegram",
-            Self::Webhook => "webhook",
-        }
+steery_trust_core::spelled! {
+    enum WorkspaceChannelKindWire {
+        Slack = "slack",
+        Github = "github",
+        Telegram = "telegram",
+        Webhook = "webhook",
     }
 }
 
@@ -1711,26 +1459,15 @@ enum SlackFeedFilterWire {
     Ne { field: String, value: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SlackFeedStyleWire {
-    #[default]
-    Plain,
-    Failure,
-    Quote,
-    Alert,
-    Invite,
-}
-
-impl SlackFeedStyleWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Plain => "plain",
-            Self::Failure => "failure",
-            Self::Quote => "quote",
-            Self::Alert => "alert",
-            Self::Invite => "invite",
-        }
+steery_trust_core::spelled! {
+    #[derive(Default)]
+    enum SlackFeedStyleWire {
+        #[default]
+        Plain = "plain",
+        Failure = "failure",
+        Quote = "quote",
+        Alert = "alert",
+        Invite = "invite",
     }
 }
 
@@ -2108,23 +1845,12 @@ fn validate_and_summarize_secret_unlock_grant(
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum EncryptionScopeWire {
-    Workspace,
-    Member,
-    Machine,
-    Touch,
-}
-
-impl EncryptionScopeWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Workspace => "workspace",
-            Self::Member => "member",
-            Self::Machine => "machine",
-            Self::Touch => "touch",
-        }
+steery_trust_core::spelled! {
+    enum EncryptionScopeWire {
+        Workspace = "workspace",
+        Member = "member",
+        Machine = "machine",
+        Touch = "touch",
     }
 }
 
@@ -2612,23 +2338,12 @@ struct RuntimeRollbackTargetWire {
     previous_release: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PoolOnboardingComponentWire {
-    Install,
-    Connect,
-    UpdateHarness,
-    UpdateRuntime,
-}
-
-impl PoolOnboardingComponentWire {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Install => "install",
-            Self::Connect => "connect",
-            Self::UpdateHarness => "update_harness",
-            Self::UpdateRuntime => "update_runtime",
-        }
+steery_trust_core::spelled! {
+    enum PoolOnboardingComponentWire {
+        Install = "install",
+        Connect = "connect",
+        UpdateHarness = "update_harness",
+        UpdateRuntime = "update_runtime",
     }
 }
 

@@ -3796,7 +3796,7 @@ fn verify_card_for_answer_derivation() -> bool {
         }),
         "member",
     );
-    let unsorted_harnesses_card = make_action_card(
+    let out_of_order_harnesses_card = make_action_card(
         "chain_entry",
         serde_json::json!({
             "entry": "harnesses_set",
@@ -3815,7 +3815,7 @@ fn verify_card_for_answer_derivation() -> bool {
     )
     .is_ok_and(|v| v.action_summary.contains("e-drv") && v.action_summary.contains("f-drv"))
         && verify_card_for_answer(
-            &unsorted_harnesses_card,
+            &out_of_order_harnesses_card,
             ws_id,
             card_id,
             chain_head,

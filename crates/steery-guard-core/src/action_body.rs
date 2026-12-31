@@ -1790,7 +1790,10 @@ struct ChannelConfigPatchActionWire {
 
 fn validate_topic_slug(raw: &str) -> Result<String, (ErrorCode, String)> {
     let trimmed = raw.trim();
-    let slug = trimmed.strip_prefix("topic/").unwrap_or(trimmed);
+    let slug = match trimmed.split_once('/') {
+        Some(("topic", rest)) => rest,
+        _ => trimmed,
+    };
     if slug.is_empty() || slug.contains('/') || slug.len() > 128 {
         return Err(policy_err(
             "verified card channel_config_patch topic slug is invalid",
@@ -1917,7 +1920,7 @@ fn validate_and_summarize_channel_config_patch(
                 format!(" filter=[{}]", filter_parts.join(","))
             };
             format!(
-                "slack_feed_put topic/{} -> {ch} style={}{filter_part}{gap_part}",
+                "slack_feed_put feed={} -> {ch} style={}{filter_part}{gap_part}",
                 clean_field(&slug, 40),
                 feed.style.as_str()
             )
@@ -1930,7 +1933,7 @@ fn validate_and_summarize_channel_config_patch(
             }
             let slug = validate_topic_slug(&topic)?;
             let ch = validate_slack_channel_id(&channel)?;
-            format!("slack_feed_delete topic/{} -> {ch}", clean_field(&slug, 40))
+            format!("slack_feed_delete feed={} -> {ch}", clean_field(&slug, 40))
         }
         ChannelConfigPatchWire::SlackHeldChannels { add, remove } => {
             if act.kind != WorkspaceChannelKindWire::Slack {

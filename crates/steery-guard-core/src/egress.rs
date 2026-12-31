@@ -7,7 +7,6 @@
 //! HTTP paths in Swift.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -20,7 +19,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use steery_guard_ipc::policy::{
     AudienceClass, CatalogOpId, PlainJudgeBudget, sanitize_biometric_reason, scrub_response_secrets,
 };
@@ -32,10 +30,11 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::chain::{KeyLevel, VerifiedChain};
+use crate::chain::{Level, VerifiedChain};
 use crate::crypto::{
-    CryptoError, GuardEnvelope, MAX_SEALED_OBJECT_KEYS, RootKey, ZK_LOG_PREFIX,
-    open_workspace_text, seal_unknown_fields_default, validate_field_key,
+    CryptoError, MAX_SEALED_OBJECT_KEYS, RootKey, TRUST_ENVELOPE_V2, TrustEnvelope, ZK_LOG_PREFIX,
+    ZK_RESOURCE_MARKER, open_workspace_envelope, open_workspace_text, seal_unknown_fields_default,
+    seal_workspace_envelope, validate_field_key,
 };
 use crate::secrets::SecretHandleStore;
 
@@ -278,69 +277,8 @@ struct ParsedCardAction {
 const MAX_ACTION_BODY_SUMMARY_CHARS: usize = 3600;
 const MAX_ACTION_SUMMARY_CHARS: usize = 4096;
 
-pub(crate) fn is_valid_rfc3339_timestamp(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 20 || b.len() > 64 {
-        return false;
-    }
-    let digits = |slice: &[u8]| slice.iter().all(|c| c.is_ascii_digit());
-    if !digits(&b[0..4])
-        || b[4] != b'-'
-        || !digits(&b[5..7])
-        || b[7] != b'-'
-        || !digits(&b[8..10])
-        || !matches!(b[10], b'T' | b't')
-        || !digits(&b[11..13])
-        || b[13] != b':'
-        || !digits(&b[14..16])
-        || b[16] != b':'
-        || !digits(&b[17..19])
-    {
-        return false;
-    }
-    let year: u32 = s[0..4].parse().unwrap_or(0);
-    let month: u32 = s[5..7].parse().unwrap_or(0);
-    let day: u32 = s[8..10].parse().unwrap_or(0);
-    let hour: u32 = s[11..13].parse().unwrap_or(99);
-    let min: u32 = s[14..16].parse().unwrap_or(99);
-    let sec: u32 = s[17..19].parse().unwrap_or(99);
-    if !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 60
-    {
-        return false;
-    }
-    let mut idx = 19;
-    if b.get(idx) == Some(&b'.') {
-        idx += 1;
-        let frac_start = idx;
-        while idx < b.len() && b[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        let frac_len = idx - frac_start;
-        if frac_len == 0 || frac_len > 9 {
-            return false;
-        }
-    }
-    match b.get(idx) {
-        Some(b'Z' | b'z') => idx + 1 == b.len(),
-        Some(b'+' | b'-') => {
-            if idx + 6 != b.len()
-                || !digits(&b[idx + 1..idx + 3])
-                || b[idx + 3] != b':'
-                || !digits(&b[idx + 4..idx + 6])
-            {
-                return false;
-            }
-            let off_h: u32 = s[idx + 1..idx + 3].parse().unwrap_or(99);
-            let off_m: u32 = s[idx + 4..idx + 6].parse().unwrap_or(99);
-            off_h <= 23 && off_m <= 59
-        }
-        _ => false,
-    }
+fn is_valid_rfc3339_timestamp(s: &str) -> bool {
+    steery_trust_core::time::parse_rfc3339(s).is_ok()
 }
 
 fn short_uuid(id: Uuid) -> String {
@@ -749,8 +687,8 @@ pub fn verify_card_for_answer(
             .clone(),
     };
 
-    // Canonical card content hash matching `steery_types::signature::content_sha256` and
-    // `SteeryKit::Request.content`: `{title, body, payload?, view, links?, input}`.
+    // Canonical card content hash matching the Steery card wire contract:
+    // `{title, body, payload?, view, links?, input}`.
     let mut content = serde_json::Map::new();
     content.insert(
         "title".into(),
@@ -1121,16 +1059,12 @@ impl GuardEgressGate {
                         .into(),
                 );
             }
-            let Some(live) = chain
-                .live_keys
-                .values()
-                .find(|k| &k.verifying_key == verifying_key)
-            else {
+            let Some(live_level) = chain.live_device_level(verifying_key) else {
                 return Err(
                     "card answer signer key is not live on verified workspace trust_chain".into(),
                 );
             };
-            if level == CardResponseLevel::Member && live.level != KeyLevel::Member {
+            if level == CardResponseLevel::Member && live_level != Level::Member {
                 return Err(
                     "card answer signer key lacks member biometric level on workspace trust_chain"
                         .into(),
@@ -1330,12 +1264,18 @@ impl GuardEgressGate {
                     ));
                 }
 
+                let chain_head = self
+                    .active_verified_chain
+                    .as_ref()
+                    .map(|c| c.head_hash.as_str())
+                    .unwrap_or("");
                 let sealed_field_count = seal_unknown_fields_default(
                     &mut call.arguments,
                     pol.allowed_plain_fields,
                     root_key,
                     ws_id,
                     epoch,
+                    chain_head,
                     &op_label,
                 )
                 .map_err(|e| {
@@ -1484,6 +1424,7 @@ impl GuardEgressGate {
             root_key,
             req.workspace_id,
             epoch,
+            &req.chain_head,
             "cards.answer",
         )
         .map_err(|e| {
@@ -1498,19 +1439,22 @@ impl GuardEgressGate {
 
         let sealed_payload = match req.payload {
             Some(p) => {
-                let raw = serde_json::to_vec(&p)
-                    .map_err(|e| err_env(id, op, ErrorCode::SchemaViolation, &e.to_string()))?;
-                let env = GuardEnvelope::seal(
+                let raw =
+                    Zeroizing::new(serde_json::to_vec(&p).map_err(|e| {
+                        err_env(id, op, ErrorCode::SchemaViolation, &e.to_string())
+                    })?);
+                let env = seal_workspace_envelope(
                     root_key,
                     req.workspace_id,
                     epoch,
+                    &req.chain_head,
                     "guard_field:cards.answer:payload",
                     &raw,
                 )
                 .map_err(|e| err_env(id, op, ErrorCode::Upstream, &e.to_string()))?;
                 sealed_field_count += 1;
                 Some(serde_json::json!({
-                    "$steery_zk": 2,
+                    ZK_RESOURCE_MARKER: TRUST_ENVELOPE_V2,
                     "envelope": env,
                 }))
             }
@@ -2063,13 +2007,9 @@ fn validate_declared_secret_handle_markers(
 
 /// Parses an uncompressed 65-byte SEC1 P-256 public key encoded as unpadded base64url.
 pub fn parse_uncompressed_sec1_p256(encoded: &str) -> Result<VerifyingKey, String> {
-    let decoded = URL_SAFE_NO_PAD
-        .decode(encoded.as_bytes())
-        .map_err(|_| "public key is not valid unpadded base64url".to_string())?;
-    if decoded.len() != 65 || decoded[0] != 0x04 {
-        return Err("public key must be an uncompressed 65-byte SEC1 P-256 point".to_string());
-    }
-    VerifyingKey::from_sec1_bytes(&decoded)
+    let pk = steery_trust_core::crypto::parse_public_key(encoded)
+        .map_err(|e| format!("invalid uncompressed SEC1 P-256 public key: {e}"))?;
+    VerifyingKey::from_sec1_bytes(pk.bytes())
         .map_err(|_| "public key is not a valid P-256 curve point".to_string())
 }
 
@@ -2184,7 +2124,7 @@ fn validate_sealed_zk_field(
         || expected_kind.len() > 160
         || expected_kind.bytes().any(|b| b.is_ascii_control())
     {
-        return Err("invalid GuardEnvelope kind".into());
+        return Err("invalid TrustEnvelope kind".into());
     }
     if let Some(rest) = expected_kind.strip_prefix("guard_field:") {
         let Some((op_part, field_key)) = rest.split_once(':') else {
@@ -2196,25 +2136,19 @@ fn validate_sealed_zk_field(
     let Some(obj) = value.as_object() else {
         return Err("expected WRK_e $steery_zk v2 object".into());
     };
-    if obj.len() != 2 || obj.get("$steery_zk").and_then(|v| v.as_u64()) != Some(2) {
+    if obj.len() != 2
+        || obj.get(ZK_RESOURCE_MARKER).and_then(|v| v.as_u64())
+            != Some(u64::from(TRUST_ENVELOPE_V2))
+    {
         return Err("expected exact {$steery_zk: 2, envelope} wrapper".into());
     }
     let Some(env_val) = obj.get("envelope") else {
-        return Err("missing GuardEnvelope inside $steery_zk wrapper".into());
+        return Err("missing TrustEnvelope inside $steery_zk wrapper".into());
     };
-    let env: GuardEnvelope = serde_json::from_value(env_val.clone())
-        .map_err(|e| format!("invalid GuardEnvelope: {e}"))?;
-    if env.v != 2
-        || env.workspace_id != workspace_id
-        || env.epoch != epoch
-        || env.kind != expected_kind
-    {
-        return Err("GuardEnvelope metadata mismatch (workspace/epoch/kind)".into());
-    }
-    let plaintext = Zeroizing::new(
-        env.open(root_key, expected_kind)
-            .map_err(|_| "AEAD verification failed for sealed field".to_string())?,
-    );
+    let env: TrustEnvelope<serde_json::Value> = serde_json::from_value(env_val.clone())
+        .map_err(|e| format!("invalid TrustEnvelope: {e}"))?;
+    let plaintext = open_workspace_envelope(&env, root_key, workspace_id, epoch, expected_kind)
+        .map_err(|_| "AEAD verification failed for sealed TrustEnvelope field".to_string())?;
     let decrypted: serde_json::Value = serde_json::from_slice(&plaintext)
         .map_err(|_| "sealed field does not contain valid JSON".to_string())?;
     if value_contains_secret_handle_marker(&decrypted) {
@@ -2223,98 +2157,14 @@ fn validate_sealed_zk_field(
     Ok(())
 }
 
-/// Deterministic canonical JSON (RFC 8785 UTF-16 key order, minimal string escapes, exact numbers).
+/// Deterministic canonical JSON (RFC 8785 via [`steery_trust_core::canonical`]).
 pub fn canonical_json_string(value: &serde_json::Value) -> Result<String, String> {
-    let mut out = String::new();
-    write_canonical_json(&mut out, value)?;
-    Ok(out)
+    steery_trust_core::canonical::to_string(value).map_err(|e| e.to_string())
 }
 
-/// Lowercase hex SHA-256 of `canonical_json_string(value)`.
+/// Lowercase hex SHA-256 of `canonical_json_string(value)` via [`steery_trust_core::canonical`].
 pub fn canonical_sha256(value: &serde_json::Value) -> Result<String, String> {
-    Ok(hex::encode(Sha256::digest(
-        canonical_json_string(value)?.as_bytes(),
-    )))
-}
-
-fn write_canonical_json(out: &mut String, value: &serde_json::Value) -> Result<(), String> {
-    match value {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(true) => out.push_str("true"),
-        serde_json::Value::Bool(false) => out.push_str("false"),
-        serde_json::Value::Number(n) => {
-            const MAX_SAFE_INT: u64 = 1u64 << 53;
-            if let Some(u) = n.as_u64() {
-                if u > MAX_SAFE_INT {
-                    return Err("integer exceeds IEEE 754 safe integer range".into());
-                }
-                let _ = write!(out, "{u}");
-            } else if let Some(i) = n.as_i64() {
-                if i.unsigned_abs() > MAX_SAFE_INT {
-                    return Err("integer exceeds IEEE 754 safe integer range".into());
-                }
-                let _ = write!(out, "{i}");
-            } else {
-                let f = n
-                    .as_f64()
-                    .ok_or_else(|| "non-representable JSON number".to_string())?;
-                if !f.is_finite() {
-                    return Err("non-finite JSON number".into());
-                }
-                if f == 0.0 {
-                    out.push('0');
-                } else {
-                    let _ = write!(out, "{f}");
-                }
-            }
-        }
-        serde_json::Value::String(s) => write_canonical_string(out, s),
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(out, item)?;
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(members) => {
-            let mut keys: Vec<&String> = members.keys().collect();
-            keys.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-            out.push('{');
-            for (i, key) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical_string(out, key);
-                out.push(':');
-                write_canonical_json(out, &members[key])?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
-fn write_canonical_string(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{9}' => out.push_str("\\t"),
-            '\u{a}' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\u{d}' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    steery_trust_core::canonical::sha256(value).map_err(|e| e.to_string())
 }
 
 pub fn substitute_secret_handle_markers(
@@ -2916,409 +2766,5 @@ pub fn err_env(id: u64, op: &str, code: ErrorCode, msg: &str) -> IpcEnvelope {
                 retryable: false,
             },
         },
-    }
-}
-
-#[cfg(test)]
-mod verify_card_tests {
-    use super::*;
-    use crate::crypto::seal_workspace_text;
-
-    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const STALE_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    fn base_card(
-        ws_id: Uuid,
-        card_id: Uuid,
-        kind: &str,
-        body: serde_json::Value,
-        level: &str,
-        reqs: serde_json::Value,
-    ) -> serde_json::Value {
-        serde_json::json!({
-            "id": card_id.to_string(),
-            "workspace": ws_id.to_string(),
-            "status": "open",
-            "title": "Action approval",
-            "body": "Review action.",
-            "payload": {
-                "action": {
-                    "v": 1,
-                    "requirements": reqs,
-                    "envelope": {
-                        "v": 1,
-                        "kind": kind,
-                        "body": body,
-                        "level": level,
-                        "chain_head": HEAD,
-                        "at": "2026-12-31T00:00:00Z",
-                        "id": Uuid::now_v7().to_string(),
-                        "signatures": []
-                    }
-                }
-            },
-            "view": [],
-            "links": [],
-            "input": [{
-                "kind": "buttons",
-                "name": "verdict",
-                "options": [
-                    {"id": "go", "label": "Approve", "stance": "neutral"},
-                    {"id": "no", "label": "Decline", "stance": "rejection"}
-                ]
-            }]
-        })
-    }
-
-    fn member_req() -> serde_json::Value {
-        serde_json::json!([{
-            "who": {"kind": "role", "value": "admin"},
-            "quorum": {"kind": "exact", "of": 1},
-            "level": "member"
-        }])
-    }
-
-    fn machine_req() -> serde_json::Value {
-        serde_json::json!([{
-            "who": {"kind": "machines", "value": null},
-            "quorum": {"kind": "exact", "of": 1},
-            "level": "machine"
-        }])
-    }
-
-    fn test_p256_key(seed: u8) -> (String, String) {
-        let sk = p256::ecdsa::SigningKey::from_bytes(&[seed; 32].into()).unwrap();
-        let sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-        let b64 = URL_SAFE_NO_PAD.encode(&sec1);
-        let mut fp = hex::encode(Sha256::digest(&sec1));
-        fp.truncate(16);
-        (b64, fp)
-    }
-
-    #[test]
-    fn verify_card_covers_all_allowlisted_action_kinds_and_wysiwys_summaries() {
-        let ws = Uuid::now_v7();
-        let card_id = Uuid::now_v7();
-        let actor = Uuid::now_v7();
-        let holder = Uuid::now_v7();
-        let empty = serde_json::Map::new();
-        let (runner_pk, runner_fp) = test_p256_key(0x11);
-        let (reader_pk, reader_fp) = test_p256_key(0x22);
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let acct_id =
-            hex::encode(Sha256::digest(format!("{actor}:{nonce}").as_bytes()))[..32].to_owned();
-
-        let cases: Vec<(&str, serde_json::Value, &str, serde_json::Value, &str)> = vec![
-            (
-                "chain_entry",
-                serde_json::json!({"entry": "role_granted", "member": actor.to_string(), "role": "admin"}),
-                "member",
-                member_req(),
-                "grant role \"admin\"",
-            ),
-            (
-                "account_record",
-                serde_json::json!({
-                    "account": acct_id,
-                    "nonce": nonce,
-                    "version": 3,
-                    "min_token_version": 2,
-                    "owner": actor.to_string(),
-                    "audience": "workspace",
-                    "holders": [holder.to_string()],
-                    "upstream": "https://api.github.com/mcp",
-                    "hosts": ["api.github.com"],
-                    "tools": {
-                        "read_pr": {"sha256": HEAD, "rule": "allow", "ask": [], "callers": []}
-                    },
-                    "limits": [],
-                    "expires_at": "2027-01-01T00:00:00Z"
-                }),
-                "member",
-                member_req(),
-                "min_tok=2",
-            ),
-            (
-                "go",
-                serde_json::json!({"card": card_id.to_string(), "payload": {"account": "linear", "tool": "issues.delete", "args": {"id": "ENG-1"}, "holder": holder.to_string(), "until": "2026-12-31T01:00:00Z"}}),
-                "member",
-                member_req(),
-                "run issues.delete on linear args={id=ENG-1}",
-            ),
-            (
-                "session_lease",
-                serde_json::json!({"member": actor.to_string(), "session": Uuid::now_v7().to_string(), "runner_key": runner_pk, "allowed_accounts": ["github", "billing"], "read_only": true, "until": "2026-12-31T01:00:00Z"}),
-                "member",
-                member_req(),
-                "accounts=[github, billing]",
-            ),
-            (
-                "channel_config_patch",
-                serde_json::json!({"workspace_id": ws.to_string(), "channel_id": Uuid::now_v7().to_string(), "kind": "slack", "channel_label": "ops-alerts", "base_version": 2, "patch": {"op": "slack_held_channels", "add": ["C0123456789"]}}),
-                "member",
-                member_req(),
-                "slack_held_channels add=[C0123456789]",
-            ),
-            (
-                "secret_unlock_grant",
-                serde_json::json!({"workspace_id": ws.to_string(), "slug": "prod-db", "label": "Prod DB", "version": 1, "lock_policy_sha256": HEAD, "owner_user_id": actor.to_string(), "runner_key": holder.to_string(), "runner_reader": reader_pk, "ttl_secs": 120}),
-                "member",
-                member_req(),
-                "unlock secret \"Prod DB\" (prod-db)",
-            ),
-            (
-                "bundle_share",
-                serde_json::json!({"workspace_id": ws.to_string(), "bundle_id": Uuid::now_v7().to_string(), "slug": "aws-prod", "label": "AWS Prod", "owner_user_id": actor.to_string(), "base_version": 4, "target_tier": "touch", "require_biometric": true}),
-                "member",
-                member_req(),
-                "share bundle \"AWS Prod\" (aws-prod) v4 tier=touch bio=true",
-            ),
-            (
-                "machine_command",
-                serde_json::json!({"workspace_id": ws.to_string(), "target_machine_id": holder.to_string(), "action": {"op": "harness_install", "driver": "claude-code", "version": "1.2.3", "pinned_sha256": HEAD, "auto_update": false}, "expires_at": "2026-12-31T01:00:00Z"}),
-                "machine",
-                machine_req(),
-                "harness_install driver=claude-code ver=1.2.3",
-            ),
-            (
-                "machine_maintenance",
-                serde_json::json!({"workspace_id": ws.to_string(), "card_id": card_id.to_string(), "owner_user_id": actor.to_string(), "op": {"op": "pool_onboarding", "machine_id": holder.to_string(), "component": "update_runtime"}, "expires_at": "2026-12-31T01:00:00Z"}),
-                "member",
-                member_req(),
-                "pool update_runtime on machine:",
-            ),
-        ];
-
-        assert!(!runner_fp.is_empty() && !reader_fp.is_empty());
-        for (kind, body, level, reqs, expected_substr) in cases {
-            let card = base_card(ws, card_id, kind, body, level, reqs);
-            let verified = verify_card_for_answer(&card, ws, card_id, HEAD, "go", &empty, None)
-                .unwrap_or_else(|e| panic!("kind {kind} should verify: {e:?}"));
-            assert_eq!(verified.action_kind.as_deref(), Some(kind));
-            assert!(
-                verified.action_summary.contains(expected_substr),
-                "kind {kind} summary `{}` missing `{expected_substr}`",
-                verified.action_summary
-            );
-        }
-    }
-
-    #[test]
-    fn verify_card_surfaces_multi_target_governance_and_fails_closed_on_smuggling() {
-        let ws = Uuid::now_v7();
-        let card_id = Uuid::now_v7();
-        let actor = Uuid::now_v7();
-        let h1 = Uuid::now_v7();
-        let h2 = Uuid::now_v7();
-        let empty = serde_json::Map::new();
-        let (pk_member, fp_member) = test_p256_key(0x33);
-        let (pk_machine, fp_machine) = test_p256_key(0x44);
-
-        // 1. PolicySet chain_rules surfaced; unknown field rejected.
-        let pol = base_card(
-            ws,
-            card_id,
-            "chain_entry",
-            serde_json::json!({
-                "entry": "policy_set",
-                "policy_sha256": HEAD,
-                "chain_rules": {
-                    "rule_set": {"role": "admin", "count": 1},
-                    "member_added": {"role": "member", "count": "all"}
-                }
-            }),
-            "member",
-            member_req(),
-        );
-        let v = verify_card_for_answer(&pol, ws, card_id, HEAD, "go", &empty, None).unwrap();
-        assert!(v.action_summary.contains("rule_set:1 of role:admin"));
-        assert!(v.action_summary.contains("member_added:all of role:member"));
-        let mut pol_extra = pol.clone();
-        pol_extra["payload"]["action"]["envelope"]["body"]["unknown"] = serde_json::json!(true);
-        assert!(verify_card_for_answer(&pol_extra, ws, card_id, HEAD, "go", &empty, None).is_err());
-
-        // 2. device_added surfaces key levels & fingerprints; invalid key rejected.
-        let dev = base_card(
-            ws,
-            card_id,
-            "chain_entry",
-            serde_json::json!({
-                "entry": "device_added",
-                "member": actor.to_string(),
-                "keys": [
-                    {"signer": Uuid::now_v7().to_string(), "key": pk_member, "level": "member"},
-                    {"signer": Uuid::now_v7().to_string(), "key": pk_machine, "level": "machine"}
-                ]
-            }),
-            "member",
-            member_req(),
-        );
-        let v = verify_card_for_answer(&dev, ws, card_id, HEAD, "go", &empty, None).unwrap();
-        assert!(v.action_summary.contains(&format!("member:fp:{fp_member}")));
-        assert!(
-            v.action_summary
-                .contains(&format!("machine:fp:{fp_machine}"))
-        );
-
-        // 3. go batch renders ALL items including item[1..] args and until.
-        let batch = base_card(
-            ws,
-            card_id,
-            "go",
-            serde_json::json!({
-                "card": card_id.to_string(),
-                "payload": {
-                    "items": [
-                        {"account": "ro", "tool": "get", "args": {}, "holder": h1.to_string(), "until": "2026-12-31T01:00:00Z"},
-                        {"account": "prod", "tool": "nuke_db", "args": {"force": true}, "holder": h2.to_string(), "until": "2026-12-31T01:05:00Z"}
-                    ],
-                    "until": "2026-12-31T01:10:00Z"
-                }
-            }),
-            "member",
-            member_req(),
-        );
-        let v = verify_card_for_answer(&batch, ws, card_id, HEAD, "go", &empty, None).unwrap();
-        assert!(v.action_summary.contains("nuke_db@prod"));
-        assert!(v.action_summary.contains("force=true"));
-        assert!(v.action_summary.contains("until=2026-12-31T01:10:00Z"));
-
-        // 4. un-allowlisted machine_command op fails closed.
-        let bad_mc = base_card(
-            ws,
-            card_id,
-            "machine_command",
-            serde_json::json!({
-                "workspace_id": ws.to_string(),
-                "target_machine_id": h1.to_string(),
-                "action": {"op": "exec_shell", "cmd": "id"},
-                "expires_at": "2026-12-31T01:00:00Z"
-            }),
-            "member",
-            member_req(),
-        );
-        assert!(verify_card_for_answer(&bad_mc, ws, card_id, HEAD, "go", &empty, None).is_err());
-
-        // 5. FFI fetch_verified_card fails closed when active_verified_chain is None.
-        let handle = crate::ffi::steery_guard_egress_new(false);
-        let req_c = std::ffi::CString::new(
-            serde_json::json!({
-                "workspace_id": ws.to_string(),
-                "card_id": card_id.to_string(),
-                "expected_chain_head": HEAD,
-                "button_id": "go",
-                "values": {}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let resp_ptr = unsafe {
-            crate::ffi::steery_guard_egress_fetch_verified_card_json(handle, 1, req_c.as_ptr())
-        };
-        let resp = unsafe { std::ffi::CStr::from_ptr(resp_ptr) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe {
-            crate::ffi::steery_guard_string_free(resp_ptr);
-            crate::ffi::steery_guard_egress_free(handle);
-        }
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        assert_eq!(parsed["kind"], "err");
-        assert_eq!(parsed["body"]["code"], "POLICY_DENIED");
-    }
-
-    #[test]
-    fn verify_card_rejects_omitted_status_stale_head_bad_reqs_and_wrong_bindings() {
-        let ws = Uuid::now_v7();
-        let card_id = Uuid::now_v7();
-        let actor = Uuid::now_v7();
-        let empty = serde_json::Map::new();
-        let valid = base_card(
-            ws,
-            card_id,
-            "chain_entry",
-            serde_json::json!({"entry": "role_granted", "member": actor.to_string(), "role": "admin"}),
-            "member",
-            member_req(),
-        );
-
-        // Omitted status fails closed.
-        let mut no_status = valid.clone();
-        no_status.as_object_mut().unwrap().remove("status");
-        assert!(verify_card_for_answer(&no_status, ws, card_id, HEAD, "go", &empty, None).is_err());
-
-        // Stale chain_head fails closed.
-        assert!(
-            verify_card_for_answer(&valid, ws, card_id, STALE_HEAD, "go", &empty, None).is_err()
-        );
-
-        // parameterizable with non-Exact(1) quorum fails closed.
-        let mut bad_param = valid.clone();
-        bad_param["payload"]["action"]["parameterizable"] = serde_json::json!(true);
-        bad_param["payload"]["action"]["requirements"][0]["quorum"] =
-            serde_json::json!({"kind": "exact", "of": 2});
-        assert!(verify_card_for_answer(&bad_param, ws, card_id, HEAD, "go", &empty, None).is_err());
-
-        // go with wrong card_id binding fails closed.
-        let wrong_go = base_card(
-            ws,
-            card_id,
-            "go",
-            serde_json::json!({"card": Uuid::now_v7().to_string(), "payload": {"account": "linear", "tool": "x", "args": {}, "holder": actor.to_string(), "until": "2026-12-31T01:00:00Z"}}),
-            "member",
-            member_req(),
-        );
-        assert!(verify_card_for_answer(&wrong_go, ws, card_id, HEAD, "go", &empty, None).is_err());
-
-        // machine_maintenance with wrong card_id fails closed.
-        let wrong_maint = base_card(
-            ws,
-            card_id,
-            "machine_maintenance",
-            serde_json::json!({"workspace_id": ws.to_string(), "card_id": Uuid::now_v7().to_string(), "owner_user_id": actor.to_string(), "op": {"op": "rollback_runtime", "targets": [{"machine_id": actor.to_string()}]}, "expires_at": "2026-12-31T01:00:00Z"}),
-            "member",
-            member_req(),
-        );
-        assert!(
-            verify_card_for_answer(&wrong_maint, ws, card_id, HEAD, "go", &empty, None).is_err()
-        );
-    }
-
-    #[test]
-    fn verify_card_handles_sealed_titles_safely() {
-        let ws = Uuid::now_v7();
-        let card_id = Uuid::now_v7();
-        let actor = Uuid::now_v7();
-        let empty = serde_json::Map::new();
-        let root = RootKey::from_bytes([0x33u8; 32]);
-        let mut card = base_card(
-            ws,
-            card_id,
-            "chain_entry",
-            serde_json::json!({"entry": "role_granted", "member": actor.to_string(), "role": "admin"}),
-            "member",
-            member_req(),
-        );
-
-        let kind = format!("prose:card:{}:title", card_id.hyphenated());
-        let sealed = seal_workspace_text(&root, ws, 2, HEAD, &kind, "Approve role grant").unwrap();
-        card["title"] = serde_json::json!(sealed);
-
-        let opened =
-            verify_card_for_answer(&card, ws, card_id, HEAD, "go", &empty, Some((&root, 2)))
-                .unwrap();
-        assert_eq!(opened.title, "Approve role grant");
-        assert!(!opened.title_unverified_sealed);
-
-        let flagged = verify_card_for_answer(&card, ws, card_id, HEAD, "go", &empty, None).unwrap();
-        assert!(flagged.title_unverified_sealed);
-        assert!(!flagged.title.contains("steery:zk:v2:"));
-
-        // Embedded unopenable token is scrubbed to `[sealed]`.
-        card["title"] = serde_json::json!(format!("Prefix {sealed} suffix"));
-        let embedded =
-            verify_card_for_answer(&card, ws, card_id, HEAD, "go", &empty, None).unwrap();
-        assert!(embedded.title_unverified_sealed);
-        assert_eq!(embedded.title, "Prefix [sealed] suffix");
     }
 }

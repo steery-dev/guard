@@ -19,7 +19,6 @@ public enum SteeryGuardCoreFFI {
         public let workspaceId: String?
         public let genesisHash: String?
         public let headHash: String?
-        public let allowSelfBuiltDevices: Bool?
         public let liveKeyCount: Int?
         public let error: String?
 
@@ -28,7 +27,6 @@ public enum SteeryGuardCoreFFI {
             case workspaceId = "workspace_id"
             case genesisHash = "genesis_hash"
             case headHash = "head_hash"
-            case allowSelfBuiltDevices = "allow_self_built_devices"
             case liveKeyCount = "live_key_count"
             case error
         }
@@ -219,7 +217,6 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
                 workspaceId: nil,
                 genesisHash: nil,
                 headHash: nil,
-                allowSelfBuiltDevices: nil,
                 liveKeyCount: nil,
                 error: "invalid UTF-8 from Rust chain verifier"
             )

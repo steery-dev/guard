@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/steery-trust-core",
     "crates/steery-guard-ipc",
     "crates/steery-guard-core",
     "crates/steery-guard-sandbox",
@@ -15,14 +16,17 @@ edition = "2024"
 steery-guard-core = { path = "crates/steery-guard-core" }
 steery-guard-ipc = { path = "crates/steery-guard-ipc" }
 steery-guard-sandbox = { path = "crates/steery-guard-sandbox" }
+steery-trust-core = { path = "crates/steery-trust-core" }
 
 aes-gcm = "0.10"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 hkdf = "0.12"
+jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 rand = "0.9"
+ryu = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

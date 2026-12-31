@@ -477,6 +477,7 @@ pub unsafe extern "C" fn steery_guard_egress_set_verified_chain_json(
 struct FfiFetchVerifiedCardRequest {
     workspace_id: Uuid,
     card_id: Uuid,
+    expected_chain_head: String,
     #[serde(default)]
     button_id: String,
     #[serde(default)]
@@ -526,16 +527,42 @@ pub unsafe extern "C" fn steery_guard_egress_fetch_verified_card_json(
                 );
             }
         };
-        let (base_url, bearer) = {
+        let (base_url, bearer, root_opt) = {
             let gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
-            (gate.upstream_base_url.clone(), gate.bearer_token.clone())
+            if let Some(ref chain) = gate.active_verified_chain {
+                if chain.workspace_id != parsed.workspace_id {
+                    return err_env(
+                        req_id,
+                        "trust.request_card_answer",
+                        ErrorCode::PolicyDenied,
+                        "verified workspace trust_chain does not match workspace_id",
+                    );
+                }
+                if chain.head_hash != parsed.expected_chain_head {
+                    return err_env(
+                        req_id,
+                        "trust.request_card_answer",
+                        ErrorCode::PolicyDenied,
+                        "expected_chain_head does not match Guard's verified workspace trust_chain head",
+                    );
+                }
+            }
+            (
+                gate.upstream_base_url.clone(),
+                gate.bearer_token.clone(),
+                gate.active_root_key
+                    .as_ref()
+                    .map(|(k, ep)| (k.clone(), *ep)),
+            )
         };
         match fetch_and_verify_card_for_answer(
             req_id,
             parsed.workspace_id,
             parsed.card_id,
+            &parsed.expected_chain_head,
             &parsed.button_id,
             &parsed.values,
+            root_opt.as_ref().map(|(k, ep)| (k, *ep)),
             base_url.as_deref(),
             bearer.as_deref().map(String::as_str),
         ) {

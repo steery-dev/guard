@@ -14,6 +14,10 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 const DATA_SALT: &[u8] = b"steery.data.salt.v1";
+const ENVELOPE_SALT_V2: &[u8] = b"steery.envelope.salt.v2";
+
+/// Compact prefix marking an encrypted `TrustEnvelope` v2 string payload.
+pub const ZK_LOG_PREFIX: &str = "steery:zk:v2:";
 
 /// Maximum UTF-8 byte length of any JSON object key passing through Guard field sealing.
 pub const MAX_SEALED_FIELD_KEY_BYTES: usize = 64;
@@ -156,6 +160,186 @@ impl GuardEnvelope {
             )
             .map_err(|_| CryptoError::Aead)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ZkKeyLayerV2 {
+    WorkspaceMls { epoch: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZkEncryptionSpecV2 {
+    layers: Vec<ZkKeyLayerV2>,
+    wrapped_dek: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ZkTrustEnvelopeV2 {
+    v: u8,
+    kind: String,
+    workspace: Uuid,
+    #[serde(default)]
+    chain_head: String,
+    #[serde(default)]
+    at: String,
+    id: Uuid,
+    #[serde(default)]
+    encryption: Option<ZkEncryptionSpecV2>,
+    #[serde(default)]
+    ciphertext: Option<String>,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+}
+
+fn derive_v2_kek(
+    workspace: Uuid,
+    kind: &str,
+    data_key: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    let info = format!(
+        "steery.trust.envelope.v2.kek\n{}\n{kind}\n",
+        workspace.hyphenated()
+    );
+    let hk = Hkdf::<Sha256>::new(Some(ENVELOPE_SALT_V2), data_key);
+    let mut kek = Zeroizing::new([0u8; 32]);
+    hk.expand(info.as_bytes(), kek.as_mut())
+        .map_err(|_| CryptoError::Hkdf)?;
+    Ok(kek)
+}
+
+fn aead_v2_seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<String, CryptoError> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::Aead)?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::Aead)?;
+    let mut blob = Vec::with_capacity(12 + ct.len());
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&ct);
+    Ok(URL_SAFE_NO_PAD.encode(blob))
+}
+
+fn aead_v2_open(
+    key: &[u8; 32],
+    aad: &[u8],
+    encoded: &str,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let blob = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| CryptoError::Encoding)?;
+    if blob.len() < 12 + 16 {
+        return Err(CryptoError::Encoding);
+    }
+    let (nonce, ct) = blob.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::Aead)?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError::Aead)
+}
+
+/// Encode `plaintext` UTF-8 text as a canonical `steery:zk:v2:<base64url>` string envelope
+/// matching `steery_trust_core::envelope` (`KeyLayer::WorkspaceMls { epoch }`).
+pub fn seal_workspace_text(
+    root: &RootKey,
+    workspace_id: Uuid,
+    epoch: u64,
+    chain_head: &str,
+    kind: &str,
+    plaintext: &str,
+) -> Result<String, CryptoError> {
+    let data_key = root.derive_data_key(workspace_id, epoch)?;
+    let kek = derive_v2_kek(workspace_id, kind, &data_key)?;
+    let mut dek = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(dek.as_mut());
+    let wrapped_dek = aead_v2_seal(&kek, b"steery.envelope.v2.dek", dek.as_ref())?;
+    let ct_aad = format!(
+        "steery.trust.envelope.v2.ct\n{}\n{kind}\n1",
+        workspace_id.hyphenated()
+    );
+    let ciphertext = aead_v2_seal(&dek, ct_aad.as_bytes(), plaintext.as_bytes())?;
+    let env = ZkTrustEnvelopeV2 {
+        v: 2,
+        kind: kind.to_owned(),
+        workspace: workspace_id,
+        chain_head: chain_head.to_owned(),
+        at: "2026-01-01T00:00:00Z".to_owned(),
+        id: Uuid::now_v7(),
+        encryption: Some(ZkEncryptionSpecV2 {
+            layers: vec![ZkKeyLayerV2::WorkspaceMls { epoch }],
+            wrapped_dek,
+        }),
+        ciphertext: Some(ciphertext),
+        body: None,
+    };
+    let encoded = serde_json::to_vec(&env)?;
+    Ok(format!(
+        "{ZK_LOG_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(encoded)
+    ))
+}
+
+/// Decode and authenticate a canonical single-layer `workspace_mls` `steery:zk:v2:<base64url>`
+/// string envelope bound strictly to `(expected_workspace_id, expected_epoch, expected_kind)`.
+pub fn open_workspace_text(
+    text: &str,
+    root: &RootKey,
+    expected_workspace_id: Uuid,
+    expected_epoch: u64,
+    expected_kind: &str,
+) -> Result<Zeroizing<String>, CryptoError> {
+    let b64 = text
+        .strip_prefix(ZK_LOG_PREFIX)
+        .ok_or(CryptoError::Encoding)?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| CryptoError::Encoding)?;
+    let env: ZkTrustEnvelopeV2 = serde_json::from_slice(&raw)?;
+    if env.v != 2
+        || env.workspace != expected_workspace_id
+        || env.kind != expected_kind
+        || env.body.is_some()
+    {
+        return Err(CryptoError::Aead);
+    }
+    let Some(spec) = env.encryption.as_ref() else {
+        return Err(CryptoError::Aead);
+    };
+    if spec.layers.as_slice()
+        != [ZkKeyLayerV2::WorkspaceMls {
+            epoch: expected_epoch,
+        }]
+    {
+        return Err(CryptoError::Aead);
+    }
+    let Some(ciphertext) = env.ciphertext.as_deref() else {
+        return Err(CryptoError::Aead);
+    };
+    let data_key = root.derive_data_key(expected_workspace_id, expected_epoch)?;
+    let kek = derive_v2_kek(expected_workspace_id, expected_kind, &data_key)?;
+    let dek_vec = aead_v2_open(&kek, b"steery.envelope.v2.dek", &spec.wrapped_dek)?;
+    if dek_vec.len() != 32 {
+        return Err(CryptoError::Aead);
+    }
+    let mut dek = Zeroizing::new([0u8; 32]);
+    dek.copy_from_slice(&dek_vec);
+    let ct_aad = format!(
+        "steery.trust.envelope.v2.ct\n{}\n{expected_kind}\n1",
+        expected_workspace_id.hyphenated()
+    );
+    let bytes = aead_v2_open(&dek, ct_aad.as_bytes(), ciphertext)?;
+    String::from_utf8(bytes.to_vec())
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError::Encoding)
 }
 
 /// Fail-closed default field sealer:

@@ -233,25 +233,45 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
         public let workspaceID: String
         public let cardID: String
         public let title: String
+        public let titleUnverifiedSealed: Bool
         public let buttonID: String
         public let buttonLabel: String
         public let contentSha256: String
         public let stance: String
         public let actionHash: String?
         public let actionKind: String?
+        public let actionLevel: String?
         public let actionSummary: String
 
         enum CodingKeys: String, CodingKey {
             case workspaceID = "workspace_id"
             case cardID = "card_id"
             case title
+            case titleUnverifiedSealed = "title_unverified_sealed"
             case buttonID = "button_id"
             case buttonLabel = "button_label"
             case contentSha256 = "content_sha256"
             case stance
             case actionHash = "action_hash"
             case actionKind = "action_kind"
+            case actionLevel = "action_level"
             case actionSummary = "action_summary"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            workspaceID = try c.decode(String.self, forKey: .workspaceID)
+            cardID = try c.decode(String.self, forKey: .cardID)
+            title = try c.decode(String.self, forKey: .title)
+            titleUnverifiedSealed = try c.decodeIfPresent(Bool.self, forKey: .titleUnverifiedSealed) ?? false
+            buttonID = try c.decode(String.self, forKey: .buttonID)
+            buttonLabel = try c.decode(String.self, forKey: .buttonLabel)
+            contentSha256 = try c.decode(String.self, forKey: .contentSha256)
+            stance = try c.decode(String.self, forKey: .stance)
+            actionHash = try c.decodeIfPresent(String.self, forKey: .actionHash)
+            actionKind = try c.decodeIfPresent(String.self, forKey: .actionKind)
+            actionLevel = try c.decodeIfPresent(String.self, forKey: .actionLevel)
+            actionSummary = try c.decode(String.self, forKey: .actionSummary)
         }
     }
 
@@ -264,12 +284,14 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
         reqID: UInt64,
         workspaceID: String,
         cardID: String,
+        expectedChainHead: String,
         buttonID: String,
         values: [String: GuardJSONValue]
     ) -> VerifiedCardFetchResult {
         let reqObj: [String: GuardJSONValue] = [
             "workspace_id": .string(workspaceID),
             "card_id": .string(cardID),
+            "expected_chain_head": .string(expectedChainHead),
             "button_id": .string(buttonID),
             "values": .object(values),
         ]

@@ -1,3 +1,4 @@
+import CryptoKit
 import CSteeryGuardCore
 import Foundation
 @_exported import SteeryGuardIPC
@@ -36,6 +37,9 @@ public enum SteeryGuardCoreFFI {
         public let ok: Bool
         public let pid: UInt32?
         public let networkBlockedByKernel: Bool?
+        public let confinementVerified: Bool?
+        public let peerIdentityVerified: Bool?
+        public let peerExecutablePath: String?
         public let detail: String?
         public let error: String?
 
@@ -43,8 +47,49 @@ public enum SteeryGuardCoreFFI {
             case ok
             case pid
             case networkBlockedByKernel = "network_blocked_by_kernel"
+            case confinementVerified = "confinement_verified"
+            case peerIdentityVerified = "peer_identity_verified"
+            case peerExecutablePath = "peer_executable_path"
             case detail
             case error
+        }
+    }
+
+    /// Cryptographic / OS-verified peer identity pin passed to Rust
+    /// `steery_guard_verify_peer_socket_confinement_json`.
+    public enum PeerIdentityPin: Encodable, Sendable, Equatable {
+        case pathAndSha256(path: String, sha256Hex: String)
+        case macTeamAndIdentifier(teamID: String, signingIdentifier: String, path: String? = nil)
+
+        private enum CodingKeys: String, CodingKey {
+            case kind
+            case path
+            case sha256Hex = "sha256_hex"
+            case teamID = "team_id"
+            case signingIdentifier = "signing_identifier"
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case .pathAndSha256(let path, let sha256Hex):
+                try container.encode("path_and_sha256", forKey: .kind)
+                try container.encode(path, forKey: .path)
+                try container.encode(sha256Hex, forKey: .sha256Hex)
+            case .macTeamAndIdentifier(let teamID, let signingIdentifier, let path):
+                try container.encode("mac_team_and_identifier", forKey: .kind)
+                try container.encode(teamID, forKey: .teamID)
+                try container.encode(signingIdentifier, forKey: .signingIdentifier)
+                try container.encodeIfPresent(path, forKey: .path)
+            }
+        }
+
+        /// Builds a canonical `pathAndSha256` pin from an existing regular binary on disk.
+        public static func forBinary(atPath path: String) throws -> PeerIdentityPin {
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+            let data = try Data(contentsOf: resolved)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return .pathAndSha256(path: resolved.path, sha256Hex: digest)
         }
     }
 
@@ -106,8 +151,17 @@ public enum SteeryGuardCoreFFI {
         }
     }
 
-    public static func verifyPeerConfinement(pid: UInt32) throws -> PeerConfinementResult {
-        let rawJSON = takeOwnedString(steery_guard_verify_peer_confinement_json(pid))
+    public static func verifyPeerSocketConfinement(
+        peerFD: Int32,
+        allowedPeers: [PeerIdentityPin]
+    ) throws -> PeerConfinementResult {
+        let encoded = try JSONEncoder().encode(allowedPeers)
+        guard let pinsJSON = String(data: encoded, encoding: .utf8) else {
+            throw BridgeError.invalidJSONResponse("failed to encode allowed peer pins")
+        }
+        let rawJSON = pinsJSON.withCString { pinsPtr in
+            takeOwnedString(steery_guard_verify_peer_socket_confinement_json(peerFD, pinsPtr))
+        }
         return try decode(PeerConfinementResult.self, from: rawJSON)
     }
 

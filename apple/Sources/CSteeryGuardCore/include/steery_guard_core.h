@@ -29,7 +29,10 @@ char *steery_guard_sanitize_biometric_reason(const char *input, size_t max_chars
 
 char *steery_guard_strip_terminal_escapes(const char *input);
 
-char *steery_guard_verify_peer_confinement_json(uint32_t pid);
+char *steery_guard_verify_peer_socket_confinement_json(
+    int32_t peer_fd,
+    const char *allowed_peers_json
+);
 
 typedef struct GuardEgressHandle GuardEgressHandle;
 

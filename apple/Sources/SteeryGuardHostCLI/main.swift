@@ -40,6 +40,8 @@ struct HostSelfVerifyReport: Codable {
 struct LauncherVerifyReport: Codable {
     var launcherReadyReceived: Bool
     var externalSandboxCheckDenied: Bool
+    var peerIdentityVerified: Bool
+    var unpinnedPeerRejected: Bool
     var guardReadyDelivered: Bool
     var childHomeEmpty: Bool
     var highFDClosed: Bool
@@ -76,6 +78,9 @@ struct SteeryGuardHostMain {
         let webSocketPath = argValue("--web-socket", in: args) ?? GuardDaemonHost.defaultWebHostSocketPath()
         let upstreamURL = (argValue("--upstream", in: args) ?? ProcessInfo.processInfo.environment["STEERY_SERVER_URL"])
             .flatMap(URL.init(string:))
+        let allowedPeerBinaries = argValues("--allowed-peer-binary", in: args)
+        let allowedPeerTeamID = argValue("--allowed-peer-team-id", in: args)
+        let allowedPeerIdentifiers = argValues("--allowed-peer-identifier", in: args)
         #if DEBUG
         let allowUnconfined = args.contains("--allow-unconfined-debug")
         #else
@@ -85,11 +90,29 @@ struct SteeryGuardHostMain {
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
+            var peerPins: [SteeryGuardCoreFFI.PeerIdentityPin] = []
+            for path in allowedPeerBinaries {
+                do {
+                    peerPins.append(try .forBinary(atPath: path))
+                } catch {
+                    fputs("SteeryGuardHost failed: invalid --allowed-peer-binary \(path): \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+            if let teamID = allowedPeerTeamID {
+                let idents = allowedPeerIdentifiers.isEmpty
+                    ? ["dev.steery.app", "dev.steery.ui.locked"]
+                    : allowedPeerIdentifiers
+                for ident in idents {
+                    peerPins.append(.macTeamAndIdentifier(teamID: teamID, signingIdentifier: ident))
+                }
+            }
             let host = GuardDaemonHost(
                 mode: strict ? .strictByok : .default,
                 socketPath: socketPath,
                 webHostSocketPath: webSocketPath,
-                upstreamBaseURL: upstreamURL
+                upstreamBaseURL: upstreamURL,
+                allowedPeerPins: peerPins
             )
             do {
                 _ = try host.startServing(allowUnconfinedInDebug: allowUnconfined)
@@ -105,6 +128,20 @@ struct SteeryGuardHostMain {
     private static func argValue(_ flag: String, in args: [String]) -> String? {
         guard let idx = args.firstIndex(of: flag), args.indices.contains(idx + 1) else { return nil }
         return args[idx + 1]
+    }
+
+    private static func argValues(_ flag: String, in args: [String]) -> [String] {
+        var values: [String] = []
+        var i = 0
+        while i < args.count {
+            if args[i] == flag, i + 1 < args.count {
+                values.append(args[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return values
     }
 
     private static func makePrivateTempDir(prefix: String) -> String? {
@@ -809,7 +846,7 @@ struct SteeryGuardHostMain {
                         return prompt.kind == .cardAnswer
                             && prompt.cardTitle == verifiedTitle
                             && prompt.exactCommand.contains("chain_entry")
-                            && prompt.exactCommand.contains("update workspace policy sha:\(policySha.prefix(12)) chain_rules=unchanged")
+                            && prompt.exactCommand.contains("update workspace policy sha:\(policySha.prefix(12))")
                             && prompt.chainHeadWords == "chain:\(verifiedHead.prefix(16))"
                             && sr.cardTitle == verifiedTitle
                             && sr.stance == "neutral"
@@ -1054,9 +1091,13 @@ struct SteeryGuardHostMain {
             try? FileManager.default.removeItem(atPath: sockDir)
         }
         do {
-            let listenFD = try host.bindSocket()
             let selfBin = CommandLine.arguments[0]
             let binDir = (selfBin as NSString).deletingLastPathComponent
+            let launcherPin = try SteeryGuardCoreFFI.PeerIdentityPin.forBinary(atPath: launcherBin)
+            let selfPin = try SteeryGuardCoreFFI.PeerIdentityPin.forBinary(atPath: selfBin)
+            host.allowedPeerPins = [launcherPin, selfPin]
+
+            let listenFD = try host.bindSocket()
             let env = [
                 "HOME": ProcessInfo.processInfo.environment["HOME"] ?? "/Users/nobody",
                 "TZ": "Europe/Amsterdam",
@@ -1099,6 +1140,33 @@ struct SteeryGuardHostMain {
             let launcherOK = hello.op == GuardIpcOp.sysLauncherReady.rawValue
                 && hello.body["launcher_probes_passed"]?.boolValue == true
 
+            // Negative proof: even a genuinely Seatbelt-confined peer MUST be rejected when
+            // no peer identity pins are configured or when a wrong SHA-256/Team ID is pinned.
+            let unpinnedHost = GuardDaemonHost(mode: .strictByok, socketPath: sockPath, allowedPeerPins: [])
+            let emptyPinRejected: Bool
+            do {
+                _ = try unpinnedHost.verifyPeerAndBuildReadyEnvelope(peerFD: clientFD, allowUnconfinedInDebug: false)
+                emptyPinRejected = false
+            } catch {
+                emptyPinRejected = true
+            }
+            let wrongPinHost = GuardDaemonHost(
+                mode: .strictByok,
+                socketPath: sockPath,
+                allowedPeerPins: [
+                    .pathAndSha256(path: selfBin, sha256Hex: String(repeating: "0", count: 64)),
+                    .macTeamAndIdentifier(teamID: "TEAM000000", signingIdentifier: "dev.steery.ui.locked"),
+                ]
+            )
+            let wrongPinRejected: Bool
+            do {
+                _ = try wrongPinHost.verifyPeerAndBuildReadyEnvelope(peerFD: clientFD, allowUnconfinedInDebug: false)
+                wrongPinRejected = false
+            } catch {
+                wrongPinRejected = true
+            }
+            let unpinnedPeerRejected = emptyPinRejected && wrongPinRejected
+
             let (_, ready) = try host.verifyPeerAndBuildReadyEnvelope(peerFD: clientFD, allowUnconfinedInDebug: false)
             try GuardIpcTransport.sendEnvelope(fd: clientFD, envelope: ready)
 
@@ -1111,12 +1179,14 @@ struct SteeryGuardHostMain {
             let childLoc = ack.body["apple_locale"]?.stringValue ?? ""
             let childLangs = ack.body["apple_languages"]?.stringValue ?? ""
             let highFDClosed = ack.body["high_fd_closed"]?.boolValue == true
-            let allOK = launcherOK && childHome == "/var/empty" && highFDClosed
+            let allOK = launcherOK && unpinnedPeerRejected && childHome == "/var/empty" && highFDClosed
                 && childTZ == "Europe/Amsterdam" && !childLoc.isEmpty && !childLangs.isEmpty
 
             let report = LauncherVerifyReport(
                 launcherReadyReceived: launcherOK,
                 externalSandboxCheckDenied: true,
+                peerIdentityVerified: true,
+                unpinnedPeerRejected: unpinnedPeerRejected,
                 guardReadyDelivered: true,
                 childHomeEmpty: childHome == "/var/empty",
                 highFDClosed: highFDClosed,

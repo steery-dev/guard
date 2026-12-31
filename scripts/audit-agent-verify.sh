@@ -183,10 +183,12 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
     || ! grep -F "safeUnlinkOwnedSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "Darwin.unlink(socketPath)" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "peerEffectiveUID" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "verifyPeerSocketConfinement" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "peerIdentityVerified" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "SteeryGuardEgressClient" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "sealCardAnswer" "$DAEMON_HOST_SWIFT" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("GuardDaemonHost must avoid umask(), URLSession, pre-signed response pass-through, and fabricated chain heads while enforcing bindUnixSocket, peerEffectiveUID, sealCardAnswer, and SteeryGuardEgressClient")
+    STATIC_NOTES+=("GuardDaemonHost must avoid umask(), URLSession, pre-signed response pass-through, and fabricated chain heads while enforcing bindUnixSocket, peerEffectiveUID, verifyPeerSocketConfinement, peerIdentityVerified, sealCardAnswer, and SteeryGuardEgressClient")
   fi
 fi
 GUARD_BIN_MAIN="$ROOT/crates/steery-guard-bin/src/main.rs"
@@ -194,13 +196,29 @@ if [ -f "$GUARD_BIN_MAIN" ]; then
   if ! grep -Fq "bind_guard_socket_atomic" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "S_IFSOCK" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "validate_peer_uid" "$GUARD_BIN_MAIN" \
-    || grep -E 'let _ =.*verify_peer_confinement' "$GUARD_BIN_MAIN" >/dev/null \
+    || grep -E 'let _ =.*verify_peer_(socket_)?confinement' "$GUARD_BIN_MAIN" >/dev/null \
+    || ! grep -Fq "verify_peer_socket_confinement" "$GUARD_BIN_MAIN" \
+    || ! grep -Fq "peer_identity_verified" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "network_blocked_by_kernel" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "MAX_CONCURRENT_PEERS" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "set_read_timeout" "$GUARD_BIN_MAIN" \
     || ! grep -Fq "set_write_timeout" "$GUARD_BIN_MAIN"; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, fail-closed verify_peer_confinement, concurrent peer cap, or IO timeouts")
+    STATIC_NOTES+=("steery-guard-bin run_serve missing atomic 0600/S_IFSOCK bind, peer UID check, fail-closed verify_peer_socket_confinement + peer_identity_verified, concurrent peer cap, or IO timeouts")
+  fi
+fi
+GUARD_CORE_CONFINEMENT="$ROOT/crates/steery-guard-core/src/confinement.rs"
+if [ -f "$GUARD_CORE_CONFINEMENT" ]; then
+  if ! grep -Fq "LOCAL_PEERTOKEN" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "sandbox_check_by_audit_token" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "SecCodeCopyGuestWithAttributes" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "file-write-data" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "process-exec*" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "appleevent-send" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "NoNewPrivs:" "$GUARD_CORE_CONFINEMENT" \
+    || ! grep -Fq "/proc/{pid}/exe" "$GUARD_CORE_CONFINEMENT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-core confinement.rs missing audit_token multi-predicate Seatbelt checks, SecCode identity verification, Linux NoNewPrivs, or /proc/<pid>/exe SHA-256 verification")
   fi
 fi
 GUARD_BIN_ROUTER="$ROOT/crates/steery-guard-bin/src/router.rs"
@@ -413,6 +431,9 @@ s3_web = parse_json(sys.argv[12], "step3.mac_lockdown_webhost", step3_notes)
 
 required_rust_bools = (
     "external_kernel_confinement",
+    "peer_identity_verified",
+    "partial_sandbox_impersonation_rejected",
+    "unpinned_confined_peer_rejected",
     "ping_roundtrip_ok",
     "scm_rights_readonly_fd_ok",
     "scm_rights_write_denied",
@@ -453,8 +474,9 @@ if is_macos:
     ):
         if s3_host.get(key) is not True:
             step3_notes.append(f"step3.mac_guard_host.{key}={s3_host.get(key)}")
-    if s3_launcher.get("highFDClosed") is not True:
-        step3_notes.append(f"step3.mac_seatbelt_launcher.highFDClosed={s3_launcher.get('highFDClosed')}")
+    for key in ("highFDClosed", "peerIdentityVerified", "unpinnedPeerRejected"):
+        if s3_launcher.get(key) is not True:
+            step3_notes.append(f"step3.mac_seatbelt_launcher.{key}={s3_launcher.get(key)}")
     for key in ("blackholeNilPortRejected", "unboundStopPreservesForeignPathOK"):
         if s3_web.get(key) is not True:
             step3_notes.append(f"step3.mac_lockdown_webhost.{key}={s3_web.get(key)}")

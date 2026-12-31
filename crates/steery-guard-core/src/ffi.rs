@@ -18,7 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::chain::{ChainEntry, Envelope, VerifiedChain};
-use crate::confinement::verify_peer_confinement;
+use crate::confinement::{PeerIdentityPin, verify_peer_socket_confinement};
 use crate::crypto::RootKey;
 use crate::egress::{
     CardResponseLevel, CardResponseStance, GuardEgressGate, SealCardAnswerRequest, err_env,
@@ -155,19 +155,38 @@ pub unsafe extern "C" fn steery_guard_strip_terminal_escapes(input: *const c_cha
     into_c_string(strip_terminal_escapes(&text))
 }
 
-/// Externally checks OS kernel confinement (`sandbox_check` on macOS, `/proc/<pid>/status` on Linux).
+/// Externally verifies OS kernel confinement AND pinned peer binary/code-signature identity
+/// bound atomically to a connected `AF_UNIX` socket (`LOCAL_PEERTOKEN`,
+/// `sandbox_check_by_audit_token`, and `SecCode` on macOS; `SO_PEERCRED`, `Seccomp: 2`,
+/// `NoNewPrivs: 1`, `ns/net`, and `/proc/<pid>/exe` SHA-256 on Linux).
+///
+/// # Safety
+/// `allowed_peers_json` must be a valid NUL-terminated UTF-8 JSON array of `PeerIdentityPin` objects.
 #[unsafe(no_mangle)]
-pub extern "C" fn steery_guard_verify_peer_confinement_json(pid: u32) -> *mut c_char {
-    let out = match verify_peer_confinement(pid) {
-        Ok(rep) => json!({
+pub unsafe extern "C" fn steery_guard_verify_peer_socket_confinement_json(
+    peer_fd: i32,
+    allowed_peers_json: *const c_char,
+) -> *mut c_char {
+    let out = (|| -> Result<serde_json::Value, String> {
+        let raw = cstr_req(allowed_peers_json, "allowed_peers_json")?;
+        let pins: Vec<PeerIdentityPin> =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid allowed_peers_json: {e}"))?;
+        let rep = verify_peer_socket_confinement(peer_fd, &pins).map_err(|e| e.to_string())?;
+        Ok(json!({
             "ok": true,
             "pid": rep.pid,
             "network_blocked_by_kernel": rep.network_blocked_by_kernel,
+            "confinement_verified": rep.confinement_verified,
+            "peer_identity_verified": rep.peer_identity_verified,
+            "peer_executable_path": rep.peer_executable_path,
             "detail": rep.detail,
-        }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        }))
+    })();
+    let val = match out {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
     };
-    into_c_string(out.to_string())
+    into_c_string(val.to_string())
 }
 
 /// Opaque thread-safe handle to a Rust `GuardEgressGate` shared by Swift `GuardDaemonHost`.

@@ -25,6 +25,7 @@ use steery_guard_core::chain::{
     ChainEntry, ChainError, ChainFault, CoreChainError, Envelope, Key, Level, Timestamp,
     VerifiedChain,
 };
+use steery_guard_core::confinement::{PeerIdentityPin, verify_peer_socket_confinement};
 use steery_guard_core::crypto::{
     MAX_SEALED_OBJECT_KEYS, RootKey, TRUST_ENVELOPE_V2, TrustEnvelope, ZK_RESOURCE_MARKER,
     open_workspace_envelope, open_workspace_text, seal_workspace_text,
@@ -34,7 +35,7 @@ use steery_guard_core::egress::{
 };
 use steery_guard_core::ffi::{
     steery_guard_sanitize_biometric_reason, steery_guard_string_free,
-    steery_guard_strip_terminal_escapes, steery_guard_verify_peer_confinement_json,
+    steery_guard_strip_terminal_escapes, steery_guard_verify_peer_socket_confinement_json,
 };
 use steery_guard_core::update::{
     GuardUpdatePolicy, SignedGuardManifest, TrustedRootKeySet, UpdateError, UpdateVerdict,
@@ -59,7 +60,7 @@ use steery_guard_sandbox::linux::{
     SeccompData, WRITE_OPEN_FLAG_BITS, WRITE_OPEN_FLAGS, build_seccomp_allowlist_bpf,
     eval_seccomp_bpf, generate_seccomp_allowlist_json, landlock_ruleset_attr_for_abi,
 };
-use steery_guard_sandbox::transport::{peer_pid, recv_envelope, send_envelope};
+use steery_guard_sandbox::transport::{create_socketpair, recv_envelope, send_envelope};
 use uuid::Uuid;
 
 use crate::router::GuardRouter;
@@ -154,6 +155,15 @@ enum Cmd {
         blob_dir: Option<PathBuf>,
         #[arg(long)]
         home_dir: Option<PathBuf>,
+        /// Repeatable path to an allowed confined peer executable (pinned by canonical path + SHA-256).
+        #[arg(long = "allowed-peer-binary")]
+        allowed_peer_binaries: Vec<PathBuf>,
+        /// Optional Apple Developer Team ID (`[A-Z0-9]{10}`) for macOS SecCode peer verification.
+        #[arg(long)]
+        allowed_peer_team_id: Option<String>,
+        /// Repeatable macOS signing identifier(s) paired with `--allowed-peer-team-id`.
+        #[arg(long = "allowed-peer-identifier")]
+        allowed_peer_identifiers: Vec<String>,
         #[arg(long)]
         allow_unconfined_debug: bool,
     },
@@ -218,6 +228,9 @@ struct CliRootKeySet {
 struct LiveAuditReport {
     platform: &'static str,
     external_kernel_confinement: bool,
+    peer_identity_verified: bool,
+    partial_sandbox_impersonation_rejected: bool,
+    unpinned_confined_peer_rejected: bool,
     confinement_detail: String,
     ping_roundtrip_ok: bool,
     scm_rights_readonly_fd_ok: bool,
@@ -529,16 +542,177 @@ fn verify_ffi_bridge() -> bool {
             .to_owned();
         steery_guard_string_free(stripped_ptr);
 
-        let conf_ptr = steery_guard_verify_peer_confinement_json(std::process::id());
-        let conf_ok = serde_json::from_str::<serde_json::Value>(
-            CStr::from_ptr(conf_ptr).to_str().unwrap_or_default(),
-        )
-        .map(|v| v["ok"] == false)
-        .unwrap_or(false);
-        steery_guard_string_free(conf_ptr);
+        let conf_ok = if let Ok((s0, _s1)) = create_socketpair() {
+            let empty_pins = CString::new("[]").unwrap();
+            let empty_ptr = steery_guard_verify_peer_socket_confinement_json(
+                s0.as_raw_fd(),
+                empty_pins.as_ptr(),
+            );
+            let empty_rejected = serde_json::from_str::<serde_json::Value>(
+                CStr::from_ptr(empty_ptr).to_str().unwrap_or_default(),
+            )
+            .map(|v| v["ok"] == false)
+            .unwrap_or(false);
+            steery_guard_string_free(empty_ptr);
+
+            let self_pin_rejected = std::env::current_exe()
+                .ok()
+                .and_then(|p| PeerIdentityPin::from_binary_path(&p).ok())
+                .and_then(|pin| serde_json::to_string(&[pin]).ok())
+                .and_then(|s| CString::new(s).ok())
+                .map(|c| {
+                    let ptr = steery_guard_verify_peer_socket_confinement_json(
+                        s0.as_raw_fd(),
+                        c.as_ptr(),
+                    );
+                    let ok_false = serde_json::from_str::<serde_json::Value>(
+                        CStr::from_ptr(ptr).to_str().unwrap_or_default(),
+                    )
+                    .map(|v| v["ok"] == false)
+                    .unwrap_or(false);
+                    steery_guard_string_free(ptr);
+                    ok_false
+                })
+                .unwrap_or(false);
+            empty_rejected && self_pin_rejected
+        } else {
+            false
+        };
 
         clean == "Approve evil cmd" && stripped == "hello red" && conf_ok
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_partial_sandbox_impersonator_probe() -> ! {
+    use std::os::raw::{c_char, c_int};
+
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
+        fn sandbox_free_error(errorbuf: *mut c_char);
+    }
+
+    // Permissive 1-line Seatbelt profile denying ONLY network-outbound while retaining
+    // disk writes, $HOME reads, process fork/exec, AppleEvents, Keychain, and Pasteboard.
+    let rogue = CString::new("(version 1)(allow default)(deny network-outbound)").unwrap();
+    let mut err_buf: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe { sandbox_init(rogue.as_ptr(), 0, &mut err_buf) };
+    if !err_buf.is_null() {
+        unsafe { sandbox_free_error(err_buf) };
+    }
+    let marker: u8 = if rc == 0 { b'K' } else { b'E' };
+    unsafe {
+        let _ = libc::write(3, (&marker as *const u8).cast(), 1);
+        let mut ack: u8 = 0;
+        let _ = libc::read(3, (&mut ack as *mut u8).cast(), 1);
+        libc::_exit(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> bool {
+    let Ok(self_pin) = PeerIdentityPin::from_binary_path(self_exe) else {
+        return false;
+    };
+    let Ok((guard_fd, child_fd)) = create_socketpair() else {
+        return false;
+    };
+    let tmp_ipc = unsafe { libc::fcntl(child_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
+    if tmp_ipc < 0 {
+        return false;
+    }
+
+    let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+    if unsafe { libc::posix_spawnattr_init(&mut attr) } != 0 {
+        unsafe { libc::close(tmp_ipc) };
+        return false;
+    }
+    let _ = unsafe {
+        libc::posix_spawnattr_setflags(
+            &mut attr,
+            libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short,
+        )
+    };
+    let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+    if unsafe { libc::posix_spawn_file_actions_init(&mut actions) } != 0 {
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut attr);
+            libc::close(tmp_ipc);
+        }
+        return false;
+    }
+    let act_rc = unsafe { libc::posix_spawn_file_actions_adddup2(&mut actions, tmp_ipc, 3) };
+    if act_rc != 0 {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+            libc::close(tmp_ipc);
+        }
+        return false;
+    }
+
+    let Ok(exe_c) = CString::new(self_exe.to_string_lossy().as_ref()) else {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+            libc::close(tmp_ipc);
+        }
+        return false;
+    };
+    let flag_c = CString::new("--internal-partial-sandbox-probe").unwrap();
+    let argv: [*mut libc::c_char; 3] = [
+        exe_c.as_ptr() as *mut libc::c_char,
+        flag_c.as_ptr() as *mut libc::c_char,
+        std::ptr::null_mut(),
+    ];
+    let mut pid: libc::pid_t = 0;
+    let spawn_rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            exe_c.as_ptr(),
+            &actions,
+            &attr,
+            argv.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    unsafe {
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attr);
+        libc::close(tmp_ipc);
+    }
+    drop(child_fd);
+    if spawn_rc != 0 || pid <= 0 {
+        return false;
+    }
+
+    let mut marker: u8 = 0;
+    let read_n = unsafe { libc::read(guard_fd.as_raw_fd(), (&mut marker as *mut u8).cast(), 1) };
+    let rejected = read_n == 1
+        && marker == b'K'
+        && verify_peer_socket_confinement(guard_fd.as_raw_fd(), &[self_pin]).is_err();
+
+    let done: u8 = b'X';
+    unsafe {
+        let _ = libc::write(guard_fd.as_raw_fd(), (&done as *const u8).cast(), 1);
+    }
+    drop(guard_fd);
+    let mut status: libc::c_int = 0;
+    unsafe {
+        libc::waitpid(pid, &mut status, 0);
+    }
+    rejected
+}
+
+#[cfg(target_os = "linux")]
+fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> bool {
+    let Ok(self_pin) = PeerIdentityPin::from_binary_path(self_exe) else {
+        return false;
+    };
+    let Ok((s0, _s1)) = create_socketpair() else {
+        return false;
+    };
+    verify_peer_socket_confinement(s0.as_raw_fd(), &[self_pin]).is_err()
 }
 
 fn main() {
@@ -575,6 +749,10 @@ fn main() {
     if raw_args.get(1).map(String::as_str) == Some("--internal-engine-stub") {
         run_locked_engine_stub();
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if raw_args.get(1).map(String::as_str) == Some("--internal-partial-sandbox-probe") {
+        run_partial_sandbox_impersonator_probe();
     }
 
     let cli = Cli::parse();
@@ -649,6 +827,9 @@ fn main() {
             upstream,
             blob_dir,
             home_dir,
+            allowed_peer_binaries,
+            allowed_peer_team_id,
+            allowed_peer_identifiers,
             allow_unconfined_debug,
         } => run_serve(
             socket,
@@ -656,6 +837,9 @@ fn main() {
             upstream,
             blob_dir,
             home_dir,
+            allowed_peer_binaries,
+            allowed_peer_team_id,
+            allowed_peer_identifiers,
             allow_unconfined_debug,
         ),
         Cmd::Codegen {
@@ -1638,16 +1822,53 @@ fn run_audit(live: bool, as_json: bool) {
             &["--internal-engine-stub"],
         );
 
-        let (external_ok, detail, ping_ok, ro_ok, write_denied, unauth_denied) = match spawn_res {
+        let partial_sandbox_rejected = verify_partial_sandbox_impersonation_rejected(&self_exe);
+
+        let (
+            external_ok,
+            peer_id_ok,
+            unpinned_rejected,
+            detail,
+            ping_ok,
+            ro_ok,
+            write_denied,
+            unauth_denied,
+        ) = match spawn_res {
             Ok(child) => {
                 let fd = child.ipc_fd.as_raw_fd();
+                // While the genuinely confined child is still alive on FD, prove empty pins,
+                // mismatched SHA-256 pins, and mismatched Apple Team ID pins all fail closed.
+                let empty_pin_denied = verify_peer_socket_confinement(fd, &[]).is_err();
+                let wrong_sha_denied = verify_peer_socket_confinement(
+                    fd,
+                    &[PeerIdentityPin::PathAndSha256 {
+                        path: self_exe.clone(),
+                        sha256_hex: "0".repeat(64),
+                    }],
+                )
+                .is_err();
+                let wrong_team_denied = verify_peer_socket_confinement(
+                    fd,
+                    &[PeerIdentityPin::MacTeamAndIdentifier {
+                        team_id: "TEAM000000".into(),
+                        signing_identifier: "dev.steery.ui.locked".into(),
+                        path: None,
+                    }],
+                )
+                .is_err();
+                let unpinned_rejected = empty_pin_denied && wrong_sha_denied && wrong_team_denied;
+
                 let ipc_res = run_live_audit_ipc(fd, &self_exe);
-                let external_ok = child.confinement.network_blocked_by_kernel;
+                let external_ok = child.confinement.network_blocked_by_kernel
+                    && child.confinement.confinement_verified;
+                let peer_id_ok = child.confinement.peer_identity_verified;
                 let mut detail = child.confinement.detail.clone();
                 let _status = child.wait();
                 match ipc_res {
                     Ok((ping_ok, ro_ok, write_denied, unauth_denied)) => (
                         external_ok,
+                        peer_id_ok,
+                        unpinned_rejected,
                         detail,
                         ping_ok,
                         ro_ok,
@@ -1656,11 +1877,22 @@ fn run_audit(live: bool, as_json: bool) {
                     ),
                     Err(err) => {
                         detail = format!("{detail}; ipc error: {err}");
-                        (external_ok, detail, false, false, false, false)
+                        (
+                            external_ok,
+                            peer_id_ok,
+                            unpinned_rejected,
+                            detail,
+                            false,
+                            false,
+                            false,
+                            false,
+                        )
                     }
                 }
             }
             Err(err) => (
+                false,
+                false,
                 false,
                 format!("live kernel confinement unavailable or failed: {err}"),
                 false,
@@ -1671,6 +1903,9 @@ fn run_audit(live: bool, as_json: bool) {
         };
 
         let all_ok = external_ok
+            && peer_id_ok
+            && partial_sandbox_rejected
+            && unpinned_rejected
             && ping_ok
             && ro_ok
             && write_denied
@@ -1684,6 +1919,9 @@ fn run_audit(live: bool, as_json: bool) {
         let report = LiveAuditReport {
             platform: std::env::consts::OS,
             external_kernel_confinement: external_ok,
+            peer_identity_verified: peer_id_ok,
+            partial_sandbox_impersonation_rejected: partial_sandbox_rejected,
+            unpinned_confined_peer_rejected: unpinned_rejected,
             confinement_detail: detail,
             ping_roundtrip_ok: ping_ok,
             scm_rights_readonly_fd_ok: ro_ok,
@@ -1705,6 +1943,9 @@ fn run_audit(live: bool, as_json: bool) {
         let report = LiveAuditReport {
             platform: std::env::consts::OS,
             external_kernel_confinement: false,
+            peer_identity_verified: false,
+            partial_sandbox_impersonation_rejected: false,
+            unpinned_confined_peer_rejected: false,
             confinement_detail: "live kernel confinement audit unsupported on this platform".into(),
             ping_roundtrip_ok: false,
             scm_rights_readonly_fd_ok: false,
@@ -4772,6 +5013,7 @@ impl Drop for PeerSlotGuard {
 fn handle_peer_stream(
     stream: std::os::unix::net::UnixStream,
     router: &std::sync::Mutex<GuardRouter>,
+    allowed_peers: &[PeerIdentityPin],
     io_timeout: std::time::Duration,
     permit_unconfined: bool,
 ) {
@@ -4788,33 +5030,29 @@ fn handle_peer_stream(
         eprintln!("steery-guard: rejecting peer: {err}");
         return;
     }
-    let pid = match peer_pid(fd) {
-        Ok(pid) => pid,
-        Err(err) => {
-            eprintln!("steery-guard: rejecting peer without verified PID: {err}");
-            return;
-        }
-    };
-    match steery_guard_core::confinement::verify_peer_confinement(pid) {
-        Ok(report) if report.network_blocked_by_kernel => {}
+    match verify_peer_socket_confinement(fd, allowed_peers) {
+        Ok(report)
+            if report.network_blocked_by_kernel
+                && report.confinement_verified
+                && report.peer_identity_verified => {}
         Ok(report) if permit_unconfined => {
             eprintln!(
-                "steery-guard: permitting debug peer pid {pid} without kernel confinement: {}",
-                report.detail
+                "steery-guard: permitting debug peer pid {} without full confinement/identity: {}",
+                report.pid, report.detail
             );
         }
         Ok(report) => {
             eprintln!(
-                "steery-guard: rejecting peer pid {pid} without kernel network confinement: {}",
-                report.detail
+                "steery-guard: rejecting peer pid {} without verified confinement/identity: {}",
+                report.pid, report.detail
             );
             return;
         }
         Err(err) if permit_unconfined => {
-            eprintln!("steery-guard: permitting debug unconfined peer pid {pid}: {err}");
+            eprintln!("steery-guard: permitting debug unconfined peer: {err}");
         }
         Err(err) => {
-            eprintln!("steery-guard: rejecting unconfined peer pid {pid}: {err}");
+            eprintln!("steery-guard: rejecting unconfined or untrusted peer: {err}");
             return;
         }
     }
@@ -4829,14 +5067,40 @@ fn handle_peer_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_serve(
     socket_path: PathBuf,
     strict_byok: bool,
     upstream: Option<String>,
     blob_dir: Option<PathBuf>,
     home_dir: Option<PathBuf>,
+    allowed_peer_binaries: Vec<PathBuf>,
+    allowed_peer_team_id: Option<String>,
+    allowed_peer_identifiers: Vec<String>,
     allow_unconfined_debug: bool,
 ) {
+    let mut allowed_peers = Vec::new();
+    for path in allowed_peer_binaries {
+        let pin = PeerIdentityPin::from_binary_path(&path)
+            .unwrap_or_else(|e| panic!("invalid --allowed-peer-binary {}: {e}", path.display()));
+        allowed_peers.push(pin);
+    }
+    if let Some(team_id) = allowed_peer_team_id {
+        let idents = if allowed_peer_identifiers.is_empty() {
+            vec!["dev.steery.app".into(), "dev.steery.ui.locked".into()]
+        } else {
+            allowed_peer_identifiers
+        };
+        for signing_identifier in idents {
+            allowed_peers.push(PeerIdentityPin::MacTeamAndIdentifier {
+                team_id: team_id.clone(),
+                signing_identifier,
+                path: None,
+            });
+        }
+    }
+    let allowed_peers = std::sync::Arc::new(allowed_peers);
+
     let listener = bind_guard_socket_atomic(&socket_path).expect("bind hardened guard socket");
     let mode = if strict_byok {
         GuardMode::StrictByok
@@ -4869,11 +5133,18 @@ fn run_serve(
             continue;
         };
         let router = std::sync::Arc::clone(&router);
+        let allowed_peers = std::sync::Arc::clone(&allowed_peers);
         if let Err(err) = std::thread::Builder::new()
             .name("steery-guard-peer".into())
             .spawn(move || {
                 let _slot = slot;
-                handle_peer_stream(stream, &router, PEER_IO_TIMEOUT, permit_unconfined);
+                handle_peer_stream(
+                    stream,
+                    &router,
+                    &allowed_peers,
+                    PEER_IO_TIMEOUT,
+                    permit_unconfined,
+                );
             })
         {
             eprintln!("steery-guard: failed to spawn peer thread: {err}");

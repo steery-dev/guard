@@ -3230,10 +3230,19 @@ fn verify_card_answer_egress_hardening(
 }
 
 fn verify_card_for_answer_derivation() -> bool {
-    use steery_guard_core::egress::{CardResponseStance, canonical_sha256, verify_card_for_answer};
+    use steery_guard_core::crypto::{RootKey, seal_workspace_text};
+    use steery_guard_core::egress::{
+        CardResponseLevel, CardResponseStance, canonical_sha256, verify_card_for_answer,
+    };
 
     let ws_id = Uuid::now_v7();
     let card_id = Uuid::now_v7();
+    let target_member = Uuid::now_v7();
+    let chain_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let stale_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let root = RootKey::from_bytes([0x42u8; 32]);
+    let epoch = 7u64;
+
     let card = serde_json::json!({
         "id": card_id.to_string(),
         "workspace": ws_id.to_string(),
@@ -3243,13 +3252,21 @@ fn verify_card_for_answer_derivation() -> bool {
         "payload": {
             "action": {
                 "v": 1,
-                "requirements": [{"quorum": {"exact": 1}}],
+                "requirements": [{
+                    "who": {"kind": "role", "value": "admin"},
+                    "quorum": {"kind": "exact", "of": 1},
+                    "level": "member"
+                }],
                 "envelope": {
                     "v": 1,
-                    "kind": "role_membership",
-                    "body": {"role": "admin", "member": "@dana"},
+                    "kind": "chain_entry",
+                    "body": {
+                        "entry": "role_granted",
+                        "member": target_member.to_string(),
+                        "role": "admin"
+                    },
                     "level": "member",
-                    "chain_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "chain_head": chain_head,
                     "at": "2026-12-31T00:00:00Z",
                     "id": "019a3f00-0000-7000-8000-000000000099",
                     "signatures": []
@@ -3299,70 +3316,325 @@ fn verify_card_for_answer_derivation() -> bool {
         return false;
     };
 
+    let target_short = &target_member.to_string()[..8];
     let mut approve_values = serde_json::Map::new();
     approve_values.insert("verdict".into(), serde_json::json!("go"));
     approve_values.insert("reply".into(), serde_json::json!("looks good"));
-    let Ok(approved) = verify_card_for_answer(&card, ws_id, card_id, "go", &approve_values) else {
+    let Ok(approved) = verify_card_for_answer(
+        &card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &approve_values,
+        Some((&root, epoch)),
+    ) else {
         return false;
     };
     let approve_ok = approved.content_sha256 == expected_content_hash
         && approved.stance == CardResponseStance::Neutral
         && approved.action_hash.as_deref() == Some(expected_action_hash.as_str())
-        && approved.action_kind.as_deref() == Some("role_membership")
+        && approved.action_kind.as_deref() == Some("chain_entry")
+        && approved.action_level == Some(CardResponseLevel::Member)
+        && !approved.title_unverified_sealed
+        && approved.action_summary.contains("grant role \"admin\"")
+        && approved.action_summary.contains(target_short)
         && approved
             .action_summary
             .contains(&expected_action_hash[..16]);
 
     let mut reject_values = serde_json::Map::new();
     reject_values.insert("verdict".into(), serde_json::json!("decline"));
-    let Ok(rejected) = verify_card_for_answer(&card, ws_id, card_id, "decline", &reject_values)
-    else {
+    let Ok(rejected) = verify_card_for_answer(
+        &card,
+        ws_id,
+        card_id,
+        chain_head,
+        "decline",
+        &reject_values,
+        Some((&root, epoch)),
+    ) else {
         return false;
     };
     let reject_ok = rejected.content_sha256 == expected_content_hash
         && rejected.stance == CardResponseStance::Rejection
         && rejected.action_hash.is_none()
-        && rejected.action_summary.contains("Reject role_membership");
+        && rejected
+            .action_summary
+            .contains("Reject chain_entry [grant role \"admin\"");
 
     let empty = serde_json::Map::new();
-    let mismatch_rejected = verify_card_for_answer(&card, Uuid::now_v7(), card_id, "go", &empty)
-        .is_err()
-        && verify_card_for_answer(&card, ws_id, Uuid::now_v7(), "go", &empty).is_err();
+    let mismatch_rejected = verify_card_for_answer(
+        &card,
+        Uuid::now_v7(),
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err()
+        && verify_card_for_answer(&card, ws_id, Uuid::now_v7(), chain_head, "go", &empty, None)
+            .is_err();
 
+    // Gap 1: missing status AND non-open status fail closed.
+    let mut missing_status = card.clone();
+    if let Some(obj) = missing_status.as_object_mut() {
+        obj.remove("status");
+    }
     let mut closed = card.clone();
     closed["status"] = serde_json::json!("responded");
-    let closed_rejected = verify_card_for_answer(&closed, ws_id, card_id, "go", &empty).is_err();
+    let status_rejected = verify_card_for_answer(
+        &missing_status,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err()
+        && verify_card_for_answer(&closed, ws_id, card_id, chain_head, "go", &empty, None).is_err();
 
-    let bad_btn_rejected = verify_card_for_answer(&card, ws_id, card_id, "forged_btn", &empty)
+    // Gap 2: missing, malformed, and stale chain_head + invalid at/id fail closed.
+    let mut missing_head = card.clone();
+    if let Some(env) = missing_head["payload"]["action"]["envelope"].as_object_mut() {
+        env.remove("chain_head");
+    }
+    let mut bad_hex_head = card.clone();
+    bad_hex_head["payload"]["action"]["envelope"]["chain_head"] = serde_json::json!("not-hex");
+    let mut stale_head_card = card.clone();
+    stale_head_card["payload"]["action"]["envelope"]["chain_head"] = serde_json::json!(stale_head);
+    let mut bad_at = card.clone();
+    bad_at["payload"]["action"]["envelope"]["at"] = serde_json::json!("not-a-timestamp");
+    let chain_head_rejected = verify_card_for_answer(
+        &missing_head,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_err()
+        && verify_card_for_answer(
+            &bad_hex_head,
+            ws_id,
+            card_id,
+            chain_head,
+            "go",
+            &empty,
+            None,
+        )
         .is_err()
-        && verify_card_for_answer(&card, ws_id, card_id, "", &empty).is_err();
+        && verify_card_for_answer(
+            &stale_head_card,
+            ws_id,
+            card_id,
+            chain_head,
+            "go",
+            &empty,
+            None,
+        )
+        .is_err()
+        && verify_card_for_answer(&card, ws_id, card_id, stale_head, "go", &empty, None).is_err()
+        && verify_card_for_answer(&card, ws_id, card_id, "", "go", &empty, None).is_err()
+        && verify_card_for_answer(&bad_at, ws_id, card_id, chain_head, "go", &empty, None).is_err();
+
+    let bad_btn_rejected = verify_card_for_answer(
+        &card,
+        ws_id,
+        card_id,
+        chain_head,
+        "forged_btn",
+        &empty,
+        None,
+    )
+    .is_err()
+        && verify_card_for_answer(&card, ws_id, card_id, chain_head, "", &empty, None).is_err();
 
     let mut smuggled = serde_json::Map::new();
     smuggled.insert("verdict".into(), serde_json::json!("go"));
-    let smuggled_rejected =
-        verify_card_for_answer(&card, ws_id, card_id, "decline", &smuggled).is_err();
+    let smuggled_rejected = verify_card_for_answer(
+        &card, ws_id, card_id, chain_head, "decline", &smuggled, None,
+    )
+    .is_err();
 
+    // Gap 3: requirements parity, ceiling-level rule, allowlisted kind, and body workspace binding.
     let mut bad_sigs = card.clone();
     bad_sigs["payload"]["action"]["envelope"]["signatures"] =
         serde_json::json!([{"key": "k", "signature": "s"}]);
-    let mut bad_level = card.clone();
-    bad_level["payload"]["action"]["envelope"]["level"] = serde_json::json!("steery");
-    let malformed_action_rejected = verify_card_for_answer(&bad_sigs, ws_id, card_id, "go", &empty)
-        .is_err()
-        && verify_card_for_answer(&bad_level, ws_id, card_id, "go", &empty).is_err();
+    let mut bad_level_steery = card.clone();
+    bad_level_steery["payload"]["action"]["envelope"]["level"] = serde_json::json!("steery");
+    let mut bad_level_machine = card.clone();
+    bad_level_machine["payload"]["action"]["envelope"]["level"] = serde_json::json!("machine");
+    let mut empty_reqs = card.clone();
+    empty_reqs["payload"]["action"]["requirements"] = serde_json::json!([]);
+    let mut missing_reqs = card.clone();
+    if let Some(act) = missing_reqs["payload"]["action"].as_object_mut() {
+        act.remove("requirements");
+    }
+    let mut bad_kind = card.clone();
+    bad_kind["payload"]["action"]["envelope"]["kind"] = serde_json::json!("policy_update");
+    let mut bad_entry_genesis = card.clone();
+    bad_entry_genesis["payload"]["action"]["envelope"]["body"] = serde_json::json!({
+        "entry": "genesis",
+        "workspace": ws_id.to_string(),
+        "creator": target_member.to_string(),
+        "keys": []
+    });
+    let mut wrong_ws_unlock = card.clone();
+    wrong_ws_unlock["payload"]["action"]["envelope"]["kind"] =
+        serde_json::json!("secret_unlock_grant");
+    wrong_ws_unlock["payload"]["action"]["envelope"]["body"] = serde_json::json!({
+        "workspace_id": Uuid::now_v7().to_string(),
+        "slug": "prod-db",
+        "label": "Prod DB",
+        "version": 1,
+        "lock_policy_sha256": chain_head,
+        "owner_user_id": target_member.to_string(),
+        "runner_key": Uuid::now_v7().to_string(),
+        "runner_reader": "BKey",
+        "ttl_secs": 300
+    });
+    let malformed_action_rejected =
+        verify_card_for_answer(&bad_sigs, ws_id, card_id, chain_head, "go", &empty, None).is_err()
+            && verify_card_for_answer(
+                &bad_level_steery,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err()
+            && verify_card_for_answer(
+                &bad_level_machine,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err()
+            && verify_card_for_answer(&empty_reqs, ws_id, card_id, chain_head, "go", &empty, None)
+                .is_err()
+            && verify_card_for_answer(
+                &missing_reqs,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err()
+            && verify_card_for_answer(&bad_kind, ws_id, card_id, chain_head, "go", &empty, None)
+                .is_err()
+            && verify_card_for_answer(
+                &bad_entry_genesis,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err()
+            && verify_card_for_answer(
+                &wrong_ws_unlock,
+                ws_id,
+                card_id,
+                chain_head,
+                "go",
+                &empty,
+                None,
+            )
+            .is_err();
+
+    // Gap 4: steery:zk:v2: sealed card titles open when card-bound with matching key, and flag cleanly otherwise.
+    let sealed_title_kind = format!("prose:card:{}:title", card_id.hyphenated());
+    let Ok(sealed_title) = seal_workspace_text(
+        &root,
+        ws_id,
+        epoch,
+        chain_head,
+        &sealed_title_kind,
+        "Grant admin to Dana",
+    ) else {
+        return false;
+    };
+    let mut sealed_title_card = card.clone();
+    sealed_title_card["title"] = serde_json::json!(sealed_title);
+    let sealed_opened_ok = verify_card_for_answer(
+        &sealed_title_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        Some((&root, epoch)),
+    )
+    .is_ok_and(|v| v.title == "Grant admin to Dana" && !v.title_unverified_sealed);
+    let sealed_flagged_without_key = verify_card_for_answer(
+        &sealed_title_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        None,
+    )
+    .is_ok_and(|v| {
+        v.title_unverified_sealed
+            && v.title.starts_with("[Sealed title")
+            && !v.title.contains("steery:zk:v2:")
+    });
+
+    // Cross-card ciphertext splice in title must NOT decrypt.
+    let other_card_kind = format!("prose:card:{}:title", Uuid::now_v7().hyphenated());
+    let Ok(spliced_title) = seal_workspace_text(
+        &root,
+        ws_id,
+        epoch,
+        chain_head,
+        &other_card_kind,
+        "Spliced secret title",
+    ) else {
+        return false;
+    };
+    let mut spliced_card = card.clone();
+    spliced_card["title"] = serde_json::json!(spliced_title);
+    let spliced_not_decrypted = verify_card_for_answer(
+        &spliced_card,
+        ws_id,
+        card_id,
+        chain_head,
+        "go",
+        &empty,
+        Some((&root, epoch)),
+    )
+    .is_ok_and(|v| v.title_unverified_sealed && !v.title.contains("Spliced secret"));
 
     let mut rtl_card = card;
     rtl_card["title"] = serde_json::json!("Approve \u{202E}evil\nline");
-    let rtl_sanitized = verify_card_for_answer(&rtl_card, ws_id, card_id, "go", &empty)
-        .is_ok_and(|v| !v.title.contains('\u{202E}') && !v.title.contains('\n'));
+    let rtl_sanitized =
+        verify_card_for_answer(&rtl_card, ws_id, card_id, chain_head, "go", &empty, None)
+            .is_ok_and(|v| !v.title.contains('\u{202E}') && !v.title.contains('\n'));
 
     approve_ok
         && reject_ok
         && mismatch_rejected
-        && closed_rejected
+        && status_rejected
+        && chain_head_rejected
         && bad_btn_rejected
         && smuggled_rejected
         && malformed_action_rejected
+        && sealed_opened_ok
+        && sealed_flagged_without_key
+        && spliced_not_decrypted
         && rtl_sanitized
 }
 

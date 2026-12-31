@@ -175,6 +175,7 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
     || grep -F 'fallbackCanonical' "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F 'source != "user_click_rendered"' "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "fetchVerifiedCard(" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "expectedChainHead: chainHead" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "self.touchID.requestApproval(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "isGuardVerifiedURL(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
@@ -253,6 +254,9 @@ if [ -f "$GUARD_CORE_EGRESS" ]; then
     || ! grep -F "validate_sealed_zk_field" "$GUARD_CORE_EGRESS" >/dev/null \
     || ! grep -F "validate_p256_der_signature_b64" "$GUARD_CORE_EGRESS" >/dev/null \
     || ! grep -F "MAX_CARD_ANSWER_FILES" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "ALLOWED_CARD_ACTION_KINDS" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "validate_and_summarize_card_action" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "resolve_card_title_for_display" "$GUARD_CORE_EGRESS" >/dev/null \
     || grep -F "wait_with_output()" "$GUARD_CORE_EGRESS" >/dev/null \
     || grep -F 'let curl_bin = "curl"' "$GUARD_CORE_EGRESS" >/dev/null; then
     STATIC_OK=false

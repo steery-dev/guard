@@ -517,15 +517,22 @@ struct SteeryGuardHostMain {
                     let secretHandleStr = storedSecret.secretHandle.uuidString.lowercased()
                     let verifiedTitle = "Approve Admin Policy Update"
                     let actionEnvelopeID = "019a3f00-0000-7000-8000-000000000042"
-                    let cardJSON = """
-                    {"id":"\(cardID)","workspace":"\(wsID)","status":"open","title":"\(verifiedTitle)","body":"Update workspace policy.","payload":{"action":{"v":1,"requirements":[{"quorum":{"exact":1}}],"envelope":{"v":1,"kind":"policy_update","body":{"rule":"require_touch_id"},"level":"member","chain_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","at":"2026-12-31T00:00:00Z","id":"\(actionEnvelopeID)","signatures":[]}}},"view":[],"links":[],"input":[{"kind":"buttons","name":"verdict","options":[{"id":"approve","label":"Approve","stance":"neutral"},{"id":"decline","label":"Decline","stance":"rejection"}]},{"kind":"text","name":"reply"}]}
-                    """
-                    sink.setResponseProvider { reqText in
-                        if reqText.contains("POST /v1/ops/cards.get ") {
-                            return cardJSON
-                        }
-                        return "{\"ok\":true}"
+                    let policySha = String(repeating: "c", count: 64)
+                    let makeCardJSON: (String, String, String, String, String) -> String = { statusField, kind, envLevel, head, reqsJSON in
+                        """
+                        {"id":"\(cardID)","workspace":"\(wsID)",\(statusField)"title":"\(verifiedTitle)","body":"Update workspace policy.","payload":{"action":{"v":1,"requirements":\(reqsJSON),"envelope":{"v":1,"kind":"\(kind)","body":{"entry":"policy_set","policy_sha256":"\(policySha)"},"level":"\(envLevel)","chain_head":"\(head)","at":"2026-12-31T00:00:00Z","id":"\(actionEnvelopeID)","signatures":[]}}},"view":[],"links":[],"input":[{"kind":"buttons","name":"verdict","options":[{"id":"approve","label":"Approve","stance":"neutral"},{"id":"decline","label":"Decline","stance":"rejection"}]},{"kind":"text","name":"reply"}]}
+                        """
                     }
+                    let validReqsJSON = #"[{"who":{"kind":"role","value":"admin"},"quorum":{"kind":"exact","of":1},"level":"member"}]"#
+                    let setActiveCard: (String) -> Void = { cardResponse in
+                        sink.setResponseProvider { reqText in
+                            if reqText.contains("POST /v1/ops/cards.get ") {
+                                return cardResponse
+                            }
+                            return "{\"ok\":true}"
+                        }
+                    }
+                    setActiveCard(makeCardJSON(#""status":"open","#, "chain_entry", "member", String(repeating: "a", count: 64), validReqsJSON))
 
                     // (a) Exact PoC: forged `response`, forged `content_sha256`, forged `action_hash`, forged `stance`.
                     let forgedRejected: Bool
@@ -629,6 +636,9 @@ struct SteeryGuardHostMain {
                     )
                     let chainOK = chainRes.ok && !(host.verifiedChainHeadHash ?? "").isEmpty
                     let verifiedHead = host.verifiedChainHeadHash ?? ""
+                    // Pin the server's card response to the verified chain head (and test stale/omitted/malformed rejections below).
+                    let validCardJSON = makeCardJSON(#""status":"open","#, "chain_entry", "member", verifiedHead, validReqsJSON)
+                    setActiveCard(validCardJSON)
 
                     let badInThreadRejected: Bool
                     do {
@@ -675,6 +685,35 @@ struct SteeryGuardHostMain {
                     } catch GuardTransportError.remoteError(let err) {
                         smuggledButtonRejected = err.code == .policyDenied && touchIDRequests.isEmpty && signerCallCount == 0
                     }
+
+                    // (c2) Server-coerced blind signing attacks (omitted status, stale chain_head,
+                    // empty requirements, level=machine with member req, non-allowlisted kind) MUST
+                    // fail closed BEFORE Touch ID or signing.
+                    let maliciousCards: [String] = [
+                        makeCardJSON("", "chain_entry", "member", verifiedHead, validReqsJSON),
+                        makeCardJSON(#""status":"open","#, "chain_entry", "member", String(repeating: "d", count: 64), validReqsJSON),
+                        makeCardJSON(#""status":"open","#, "chain_entry", "member", verifiedHead, "[]"),
+                        makeCardJSON(#""status":"open","#, "chain_entry", "machine", verifiedHead, validReqsJSON),
+                        makeCardJSON(#""status":"open","#, "policy_update", "member", verifiedHead, validReqsJSON),
+                    ]
+                    var maliciousServerCardsRejected = true
+                    for badCard in maliciousCards {
+                        setActiveCard(badCard)
+                        do {
+                            _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                                "workspace_id": .string(wsID),
+                                "card_id": .string(cardID),
+                                "button_id": .string("approve"),
+                                "values": .object(["verdict": .string("approve")]),
+                            ])
+                            maliciousServerCardsRejected = false
+                        } catch GuardTransportError.remoteError(let err) {
+                            if err.code != .policyDenied || !touchIDRequests.isEmpty || signerCallCount != 0 {
+                                maliciousServerCardsRejected = false
+                            }
+                        }
+                    }
+                    setActiveCard(validCardJSON)
 
                     // (d) Touch ID cancellation and overlay tamper BOTH abort before signing and preserve secrets.
                     let touchCancelledRejected: Bool
@@ -764,7 +803,8 @@ struct SteeryGuardHostMain {
                         guard let prompt = touchIDRequests.last, let sr = lastSignReq else { return false }
                         return prompt.kind == .cardAnswer
                             && prompt.cardTitle == verifiedTitle
-                            && prompt.exactCommand.contains("policy_update")
+                            && prompt.exactCommand.contains("chain_entry")
+                            && prompt.exactCommand.contains("update workspace policy (sha:\(policySha.prefix(12)))")
                             && prompt.chainHeadWords == "chain:\(verifiedHead.prefix(16))"
                             && sr.cardTitle == verifiedTitle
                             && sr.stance == "neutral"
@@ -804,7 +844,7 @@ struct SteeryGuardHostMain {
                         rejectOK = res.envelope.body["ok"]?.boolValue == true
                             && lastSignReq?.stance == "rejection"
                             && lastSignReq?.actionHash == nil
-                            && (touchIDRequests.last?.exactCommand.contains("Reject policy_update") == true)
+                            && (touchIDRequests.last?.exactCommand.contains("Reject chain_entry [update workspace policy") == true)
                     } catch {
                         rejectOK = false
                     }
@@ -822,6 +862,7 @@ struct SteeryGuardHostMain {
                         && chainOK
                         && badButtonRejected
                         && smuggledButtonRejected
+                        && maliciousServerCardsRejected
                         && touchCancelledRejected
                         && overlayTamperRejected
                         && zeroAnswerEgressBeforeTouchApprove

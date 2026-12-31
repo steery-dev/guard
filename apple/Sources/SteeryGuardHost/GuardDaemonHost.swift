@@ -842,12 +842,15 @@ public final class GuardDaemonHost {
             let reqID = req.id
 
             // Stage 0: Resolve & verify the target card directly through Guard's Rust egress client
-            // so content_sha256, action_hash, stance, title, and actionSummary are Guard-derived.
+            // pinned strictly to Guard's verified workspace trust_chain head so status, requirements,
+            // envelope.chain_head, envelope.body, content_sha256, action_hash, stance, title, and
+            // WYSIWYS actionSummary are Guard-verified before Touch ID or signing.
             let verifiedCardResult = await Task.detached(priority: .userInitiated) {
                 client.fetchVerifiedCard(
                     reqID: reqID,
                     workspaceID: wsID,
                     cardID: cardID,
+                    expectedChainHead: chainHead,
                     buttonID: buttonID,
                     values: rawValues
                 )
@@ -858,6 +861,20 @@ public final class GuardDaemonHost {
                 verifiedCard = card
             case .error(let errEnv):
                 return (errEnv, nil)
+            }
+
+            if verifiedCard.actionHash != nil,
+               verifiedCard.actionLevel == "member",
+               signer.level != "member" {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "biometric member-level hardware signer is required for this card action"
+                    ),
+                    nil
+                )
             }
 
             // Stage 1: Resolve secrets & WRK_e-seal EVERY answer field in Rust BEFORE Touch ID & signing.
@@ -888,12 +905,13 @@ public final class GuardDaemonHost {
             }
 
             // Stage 2a: Mandatory overlay-protected Guard TouchIDConfirmationController WYSIWYS prompt
-            // showing Guard-verified card title, derived action summary, and verified trust_chain head.
+            // showing Guard-verified card title, derived action body summary, and verified trust_chain head.
+            let titleNote = verifiedCard.titleUnverifiedSealed ? " · sealed title unverified" : ""
             let approvalReq = GuardTouchIDApprovalRequest(
                 kind: .cardAnswer,
                 cardTitle: verifiedCard.title,
                 requester: "SteeryUI",
-                reason: "Sign card answer (\(verifiedCard.buttonLabel) · \(verifiedCard.stance)).",
+                reason: "Sign card answer (\(verifiedCard.buttonLabel) · \(verifiedCard.stance)\(titleNote)).",
                 exactCommand: verifiedCard.actionSummary,
                 scope: "workspace:\(wsID.prefix(8)) card:\(cardID.prefix(8))",
                 chainHeadWords: "chain:\(chainHead.prefix(16))"

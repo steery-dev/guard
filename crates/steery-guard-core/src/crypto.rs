@@ -15,6 +15,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 const DATA_SALT: &[u8] = b"steery.data.salt.v1";
 
+/// Maximum UTF-8 byte length of any JSON object key passing through Guard field sealing.
+pub const MAX_SEALED_FIELD_KEY_BYTES: usize = 64;
+
+/// Maximum number of top-level keys permitted in an object sealed by `seal_unknown_fields_default`
+/// or verified by `prepare_card_answer_egress`.
+pub const MAX_SEALED_OBJECT_KEYS: usize = 64;
+
 #[derive(Debug, Error)]
 pub enum CryptoError {
     #[error("HKDF expansion failed")]
@@ -27,6 +34,29 @@ pub enum CryptoError {
     Json(#[from] serde_json::Error),
     #[error("allowlisted plain field violation: {0}")]
     PlainFieldViolation(#[from] PlainFieldError),
+    #[error(
+        "sealed field key must be a 1..={MAX_SEALED_FIELD_KEY_BYTES}-byte ASCII identifier [A-Za-z0-9_.-] (got {len} bytes)"
+    )]
+    InvalidFieldKey { len: usize },
+    #[error("sealed object exceeds {max}-key cap ({actual} keys)")]
+    TooManyFields { actual: usize, max: usize },
+}
+
+/// Validates that a JSON object key is a bounded ASCII identifier (`1..=64` bytes,
+/// `[A-Za-z0-9_.-]`, rejecting `.` and `..` as well as whitespace, control characters,
+/// delimiter characters, and unbounded plaintext).
+pub fn validate_field_key(key: &str) -> Result<(), CryptoError> {
+    if key.is_empty()
+        || key.len() > MAX_SEALED_FIELD_KEY_BYTES
+        || key == "."
+        || key == ".."
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(CryptoError::InvalidFieldKey { len: key.len() });
+    }
+    Ok(())
 }
 
 /// 32-byte workspace or member root key zeroized on drop.
@@ -129,6 +159,9 @@ impl GuardEnvelope {
 }
 
 /// Fail-closed default field sealer:
+/// - Total object keys MUST NOT exceed `MAX_SEALED_OBJECT_KEYS`.
+/// - Every key MUST satisfy `validate_field_key` (`1..=64`-byte ASCII `[A-Za-z0-9_.-]`) so
+///   neither wire object keys nor `GuardEnvelope.kind` can carry arbitrary plaintext.
 /// - Every key listed in `allowed_plain_fields` MUST satisfy `validate_allowed_plain_field`
 ///   (bounded scalar <= 256 B or flat string array <= 32 items <= 128 B, no nested objects).
 /// - Every other key is encrypted under `root` before egress.
@@ -140,8 +173,15 @@ pub fn seal_unknown_fields_default(
     epoch: u64,
     op_label: &str,
 ) -> Result<usize, CryptoError> {
-    // Validate all allowlisted plain fields first so failures leave arguments untouched.
+    if arguments.len() > MAX_SEALED_OBJECT_KEYS {
+        return Err(CryptoError::TooManyFields {
+            actual: arguments.len(),
+            max: MAX_SEALED_OBJECT_KEYS,
+        });
+    }
+    // Validate every key name and allowlisted plain field first so failures leave arguments untouched.
     for (k, v) in arguments.iter() {
+        validate_field_key(k)?;
         if allowed_plain_fields.contains(&k.as_str()) {
             validate_allowed_plain_field(k, v)?;
         }

@@ -236,6 +236,14 @@ if [ -f "$VERIFY_MACHO_SH" ]; then
     STATIC_NOTES+=("verify-macos-macho.sh missing strict [A-Z0-9]{10} Team ID validation or Apple root + leaf subject.OU codesign requirement")
   fi
 fi
+GUARD_CORE_CRYPTO="$ROOT/crates/steery-guard-core/src/crypto.rs"
+if [ -f "$GUARD_CORE_CRYPTO" ]; then
+  if ! grep -F "validate_field_key" "$GUARD_CORE_CRYPTO" >/dev/null \
+    || ! grep -F "MAX_SEALED_OBJECT_KEYS" "$GUARD_CORE_CRYPTO" >/dev/null; then
+    STATIC_OK=false
+    STATIC_NOTES+=("steery-guard-core crypto.rs missing bounded validate_field_key or MAX_SEALED_OBJECT_KEYS cap")
+  fi
+fi
 GUARD_CORE_EGRESS="$ROOT/crates/steery-guard-core/src/egress.rs"
 if [ -f "$GUARD_CORE_EGRESS" ]; then
   if ! grep -F "is_loopback_url" "$GUARD_CORE_EGRESS" >/dev/null \
@@ -243,10 +251,12 @@ if [ -f "$GUARD_CORE_EGRESS" ]; then
     || ! grep -F '"-q"' "$GUARD_CORE_EGRESS" >/dev/null \
     || ! grep -F "parse_uncompressed_sec1_p256" "$GUARD_CORE_EGRESS" >/dev/null \
     || ! grep -F "validate_sealed_zk_field" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "validate_p256_der_signature_b64" "$GUARD_CORE_EGRESS" >/dev/null \
+    || ! grep -F "MAX_CARD_ANSWER_FILES" "$GUARD_CORE_EGRESS" >/dev/null \
     || grep -F "wait_with_output()" "$GUARD_CORE_EGRESS" >/dev/null \
     || grep -F 'let curl_bin = "curl"' "$GUARD_CORE_EGRESS" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-core egress.rs missing loopback HTTP guard, curl -q/env_clear, streaming cap, P-256/WRK_e card-answer verification, or absolute curl path")
+    STATIC_NOTES+=("steery-guard-core egress.rs missing loopback HTTP guard, curl -q/env_clear, streaming cap, P-256/WRK_e card-answer verification, payload_signature/files bounds, or absolute curl path")
   fi
 fi
 if [ -f "$AIRLOCK_SWIFT" ]; then
@@ -456,6 +466,8 @@ required_egress_bools = (
     "curl_config_backslash_escaped",
     "http_response_stream_cap_enforced",
     "per_op_plain_fields_tightened",
+    "sealed_field_keys_and_count_enforced",
+    "card_answer_payload_sig_and_files_capped",
 )
 if (
     s4_egress.get("verdict") != "VERIFIED"

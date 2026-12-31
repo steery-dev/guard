@@ -24,8 +24,10 @@ use sha2::{Digest, Sha256};
 use steery_guard_core::chain::{
     CHAIN_VERSION, ChainEntry, ChainEntryBody, ChainError, DeviceClass, KeyLevel, VerifiedChain,
 };
-use steery_guard_core::crypto::{GuardEnvelope, RootKey};
-use steery_guard_core::egress::{blob_read_path, is_safe_blob_id, read_http_response};
+use steery_guard_core::crypto::{GuardEnvelope, MAX_SEALED_OBJECT_KEYS, RootKey};
+use steery_guard_core::egress::{
+    MAX_CARD_ANSWER_FILES, blob_read_path, is_safe_blob_id, read_http_response,
+};
 use steery_guard_core::ffi::{
     steery_guard_sanitize_biometric_reason, steery_guard_string_free,
     steery_guard_strip_terminal_escapes, steery_guard_verify_peer_confinement_json,
@@ -1625,6 +1627,8 @@ struct EgressAuditReport {
     curl_config_backslash_escaped: bool,
     http_response_stream_cap_enforced: bool,
     per_op_plain_fields_tightened: bool,
+    sealed_field_keys_and_count_enforced: bool,
+    card_answer_payload_sig_and_files_capped: bool,
     egress_log_path: Option<String>,
     verdict: &'static str,
 }
@@ -2246,14 +2250,108 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         )
     };
 
-    let card_answer_crypto_and_sealing_enforced = verify_card_answer_egress_hardening(
-        workspace_id,
-        &root,
-        epoch,
-        &canary,
-        &secret_token,
-        now,
-    );
+    let (card_answer_core_ok, card_answer_keys_ok, card_answer_payload_sig_and_files_capped) =
+        verify_card_answer_egress_hardening(
+            workspace_id,
+            &root,
+            epoch,
+            &canary,
+            &secret_token,
+            now,
+        );
+    let card_answer_crypto_and_sealing_enforced =
+        card_answer_core_ok && card_answer_keys_ok && card_answer_payload_sig_and_files_capped;
+
+    let catalog_keys_and_count_ok = {
+        let long_key = format!(
+            "{canary}_{}",
+            "k".repeat(4114usize.saturating_sub(canary.len() + 1))
+        );
+        let mut long_key_args = serde_json::Map::new();
+        long_key_args.insert(long_key, serde_json::json!("v"));
+        let long_key_rejected = is_schema_violation(router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            403,
+            NetCatalogCall {
+                op_id: CatalogOpId::ChatsReply,
+                workspace_id: Some(workspace_id),
+                arguments: long_key_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ));
+
+        let bad_keys = [
+            "",
+            ".",
+            "..",
+            "bad key",
+            "bad:key",
+            "bad\nkey",
+            "$steery_zk",
+            "café",
+        ];
+        let bad_keys_rejected = bad_keys.iter().enumerate().all(|(i, bad)| {
+            let mut m = serde_json::Map::new();
+            m.insert((*bad).to_string(), serde_json::json!("v"));
+            is_schema_violation(router.prepare_catalog_egress(
+                TargetRole::MacUi,
+                410 + i as u64,
+                NetCatalogCall {
+                    op_id: CatalogOpId::ChatsReply,
+                    workspace_id: Some(workspace_id),
+                    arguments: m,
+                    attachment_ids: vec![],
+                    secret_handles: vec![],
+                },
+                Some((&root, epoch)),
+                now,
+            ))
+        });
+
+        let mut too_many_args = serde_json::Map::new();
+        for i in 0..=MAX_SEALED_OBJECT_KEYS {
+            too_many_args.insert(format!("k_{i}"), serde_json::json!("v"));
+        }
+        let too_many_rejected = is_schema_violation(router.prepare_catalog_egress(
+            TargetRole::MacUi,
+            420,
+            NetCatalogCall {
+                op_id: CatalogOpId::ChatsReply,
+                workspace_id: Some(workspace_id),
+                arguments: too_many_args,
+                attachment_ids: vec![],
+                secret_handles: vec![],
+            },
+            Some((&root, epoch)),
+            now,
+        ));
+
+        let mut max_ok_args = serde_json::Map::new();
+        for i in 0..MAX_SEALED_OBJECT_KEYS {
+            max_ok_args.insert(format!("k_{i}"), serde_json::json!("v"));
+        }
+        let max_ok_allowed = router
+            .prepare_catalog_egress(
+                TargetRole::MacUi,
+                421,
+                NetCatalogCall {
+                    op_id: CatalogOpId::ChatsReply,
+                    workspace_id: Some(workspace_id),
+                    arguments: max_ok_args,
+                    attachment_ids: vec![],
+                    secret_handles: vec![],
+                },
+                Some((&root, epoch)),
+                now,
+            )
+            .is_ok_and(|p| p.sealed_field_count == MAX_SEALED_OBJECT_KEYS);
+
+        long_key_rejected && bad_keys_rejected && too_many_rejected && max_ok_allowed
+    };
+    let sealed_field_keys_and_count_enforced = catalog_keys_and_count_ok && card_answer_keys_ok;
 
     let blob_id_dot_rejected = !is_safe_blob_id(".")
         && !is_safe_blob_id("..")
@@ -2418,7 +2516,9 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         && cleartext_non_loopback_http_rejected
         && curl_config_backslash_escaped
         && http_response_stream_cap_enforced
-        && per_op_plain_fields_tightened;
+        && per_op_plain_fields_tightened
+        && sealed_field_keys_and_count_enforced
+        && card_answer_payload_sig_and_files_capped;
 
     let report = EgressAuditReport {
         mode: "strict_byok",
@@ -2454,6 +2554,8 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         curl_config_backslash_escaped,
         http_response_stream_cap_enforced,
         per_op_plain_fields_tightened,
+        sealed_field_keys_and_count_enforced,
+        card_answer_payload_sig_and_files_capped,
         egress_log_path: logged_path,
         verdict: if all_ok { "VERIFIED" } else { "FAILED" },
     };
@@ -2475,14 +2577,14 @@ fn verify_card_answer_egress_hardening(
     canary: &str,
     secret_token: &str,
     now: u64,
-) -> bool {
+) -> (bool, bool, bool) {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use p256::ecdsa::{Signature, SigningKey, signature::Signer, signature::Verifier};
     use steery_guard_core::chain::{ChainEntry, ChainEntryBody, VerifiedChain};
     use steery_guard_core::crypto::GuardEnvelope;
     use steery_guard_core::egress::{
-        CardAnswerBody, CardResponseBody, CardResponseEnvelope, CardResponseLevel,
+        CardAnswerBody, CardAnswerFile, CardResponseBody, CardResponseEnvelope, CardResponseLevel,
         CardResponseSignature, CardResponseStance, GuardEgressGate, SealCardAnswerRequest,
         canonical_sha256,
     };
@@ -2602,7 +2704,7 @@ fn verify_card_answer_egress_hardening(
         now,
     ) {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(_) => return (false, false, false),
     };
 
     let real_sig: Signature = trusted_sk.sign(sealed_stage.signing_message.as_bytes());
@@ -2638,7 +2740,7 @@ fn verify_card_answer_egress_hardening(
         now,
     ) {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(_) => return (false, false, false),
     };
 
     let wire_json = serde_json::to_string(&valid_prepared.arguments).unwrap_or_default();
@@ -2825,7 +2927,285 @@ fn verify_card_answer_egress_hardening(
         )
         .is_err();
 
-    poc_forged_rejected
+    let sign_answer_payload = |answer: &CardAnswerBody,
+                               level: CardResponseLevel|
+     -> serde_json::Map<String, serde_json::Value> {
+        let sha = canonical_sha256(&serde_json::to_value(answer).unwrap()).unwrap();
+        let mut env = CardResponseEnvelope {
+            v: 1,
+            kind: "card_response".into(),
+            body: CardResponseBody {
+                workspace: workspace_id,
+                request: card_id,
+                signer: signer_id,
+                content_sha256: content_sha256.clone(),
+                answer_sha256: sha,
+                stance: CardResponseStance::Neutral,
+                action_hash: None,
+            },
+            level,
+            chain_head: chain_head.clone(),
+            at: at.clone(),
+            id: Uuid::now_v7(),
+            signatures: vec![],
+        };
+        let msg = env.signing_message(&trusted_pub_b64).unwrap();
+        let sig: Signature = trusted_sk.sign(msg.as_bytes());
+        env.signatures.push(CardResponseSignature {
+            key: trusted_pub_b64.clone(),
+            signature: URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+        });
+        let mut payload = serde_json::Map::new();
+        payload.insert("id".into(), serde_json::json!(card_id));
+        payload.insert(
+            "response".into(),
+            serde_json::json!({ "answer": answer, "envelope": env }),
+        );
+        payload
+    };
+
+    // 10. Stage-1 seal_card_answer_for_signing MUST reject oversized / invalid keys and >MAX_SEALED_OBJECT_KEYS.
+    let long_card_key = format!(
+        "{canary}_{}",
+        "v".repeat(4111usize.saturating_sub(canary.len() + 1))
+    );
+    let stage1_long_key_rejected = matches!(
+        gate.seal_card_answer_for_signing(
+            512,
+            SealCardAnswerRequest {
+                workspace_id,
+                card_id,
+                signer_id,
+                public_key: trusted_pub_b64.clone(),
+                level: CardResponseLevel::Member,
+                chain_head: chain_head.clone(),
+                at: at.clone(),
+                content_sha256: content_sha256.clone(),
+                stance: CardResponseStance::Neutral,
+                action_hash: None,
+                values: {
+                    let mut m = serde_json::Map::new();
+                    m.insert(long_card_key.clone(), serde_json::json!("x"));
+                    m
+                },
+                payload: None,
+                secret_handles: vec![],
+            },
+            Some((root, epoch)),
+            None,
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::SchemaViolation
+    );
+    let stage1_too_many_keys_rejected = matches!(
+        gate.seal_card_answer_for_signing(
+            513,
+            SealCardAnswerRequest {
+                workspace_id,
+                card_id,
+                signer_id,
+                public_key: trusted_pub_b64.clone(),
+                level: CardResponseLevel::Member,
+                chain_head: chain_head.clone(),
+                at: at.clone(),
+                content_sha256: content_sha256.clone(),
+                stance: CardResponseStance::Neutral,
+                action_hash: None,
+                values: (0..=MAX_SEALED_OBJECT_KEYS)
+                    .map(|i| (format!("f_{i}"), serde_json::json!("x")))
+                    .collect(),
+                payload: None,
+                secret_handles: vec![],
+            },
+            Some((root, epoch)),
+            None,
+            now,
+        ),
+        Err(IpcEnvelope {
+            payload: EnvelopePayload::Error { ref body, .. },
+            ..
+        }) if body.code == ErrorCode::SchemaViolation
+    );
+
+    // 11. Stage-3 prepare_card_answer_egress MUST reject validly-signed, WRK_e-sealed answers
+    //     whose values map has an oversized key, invalid key chars, or >MAX_SEALED_OBJECT_KEYS keys.
+    let direct_long_key_answer = CardAnswerBody {
+        values: {
+            let kind = format!("guard_field:cards.answer:{long_card_key}");
+            let env = GuardEnvelope::seal(root, workspace_id, epoch, &kind, b"\"x\"").unwrap();
+            let mut m = serde_json::Map::new();
+            m.insert(
+                long_card_key,
+                serde_json::json!({ "$steery_zk": 2, "envelope": env }),
+            );
+            m
+        },
+        payload: None,
+        files: vec![],
+        payload_signature: None,
+    };
+    let stage3_long_key_rejected = gate
+        .prepare_card_answer_egress(
+            514,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&direct_long_key_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    let direct_too_many_answer = CardAnswerBody {
+        values: (0..=MAX_SEALED_OBJECT_KEYS)
+            .map(|i| {
+                let k = format!("f_{i}");
+                let kind = format!("guard_field:cards.answer:{k}");
+                let env = GuardEnvelope::seal(root, workspace_id, epoch, &kind, b"\"x\"").unwrap();
+                (k, serde_json::json!({ "$steery_zk": 2, "envelope": env }))
+            })
+            .collect(),
+        payload: None,
+        files: vec![],
+        payload_signature: None,
+    };
+    let stage3_too_many_keys_rejected = gate
+        .prepare_card_answer_egress(
+            515,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&direct_too_many_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    let card_keys_ok = stage1_long_key_rejected
+        && stage1_too_many_keys_rejected
+        && stage3_long_key_rejected
+        && stage3_too_many_keys_rejected;
+
+    // 12. CardAnswerBody.payload_signature MUST reject arbitrary plaintext (4114 B and short),
+    //     reject Machine-level answers, and accept a canonical base64url P-256 DER signature at Member level.
+    let long_plain_sig = format!(
+        "{canary}_{}",
+        "s".repeat(4114usize.saturating_sub(canary.len() + 1))
+    );
+    let mut bad_long_sig_answer = sealed_stage.answer.clone();
+    bad_long_sig_answer.payload_signature = Some(long_plain_sig);
+    let long_payload_sig_rejected = gate
+        .prepare_card_answer_egress(
+            516,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&bad_long_sig_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    let mut bad_short_sig_answer = sealed_stage.answer.clone();
+    bad_short_sig_answer.payload_signature = Some("not-a-valid-der-sig".into());
+    let short_payload_sig_rejected = gate
+        .prepare_card_answer_egress(
+            517,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&bad_short_sig_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    let valid_payload_sig: Signature = trusted_sk.sign(b"custom.domain\npayload-bytes");
+    let valid_payload_sig_b64 = URL_SAFE_NO_PAD.encode(valid_payload_sig.to_der().as_bytes());
+    let mut machine_payload_sig_answer = sealed_stage.answer.clone();
+    machine_payload_sig_answer.payload_signature = Some(valid_payload_sig_b64.clone());
+    let machine_payload_sig_rejected = gate
+        .prepare_card_answer_egress(
+            518,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&machine_payload_sig_answer, CardResponseLevel::Machine),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    // 13. CardAnswerBody.files MUST cap at MAX_CARD_ANSWER_FILES (32), reject 33 files and control chars,
+    //     while accepting 32 valid files alongside a valid Member-level payload_signature.
+    let make_file = |idx: usize| -> CardAnswerFile {
+        let file_hash = hex::encode(Sha256::digest(format!("file-{idx}").as_bytes()));
+        CardAnswerFile {
+            id: format!("sha256-{file_hash}"),
+            sha256: file_hash,
+            media_type: "application/octet-stream".into(),
+            name: format!("attachment-{idx}.bin"),
+        }
+    };
+    let mut over_files_answer = sealed_stage.answer.clone();
+    over_files_answer.files = (0..=MAX_CARD_ANSWER_FILES).map(make_file).collect();
+    let over_files_rejected = gate
+        .prepare_card_answer_egress(
+            519,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&over_files_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    let mut ctrl_file_answer = sealed_stage.answer.clone();
+    let mut ctrl_file = make_file(0);
+    ctrl_file.name = "bad\nname.bin".into();
+    ctrl_file_answer.files = vec![ctrl_file];
+    let ctrl_file_rejected = gate
+        .prepare_card_answer_egress(
+            520,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&ctrl_file_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_err();
+
+    let mut max_ok_answer = sealed_stage.answer.clone();
+    max_ok_answer.payload_signature = Some(valid_payload_sig_b64);
+    max_ok_answer.files = (0..MAX_CARD_ANSWER_FILES).map(make_file).collect();
+    let valid_sig_and_max_files_allowed = gate
+        .prepare_card_answer_egress(
+            521,
+            workspace_id,
+            card_id,
+            sign_answer_payload(&max_ok_answer, CardResponseLevel::Member),
+            &[],
+            Some((root, epoch)),
+            None,
+            now,
+        )
+        .is_ok();
+
+    let card_verification_ok = verify_card_for_answer_derivation();
+
+    let core_ok = poc_forged_rejected
         && bogus_array_rejected
         && zero_plaintext_on_wire
         && wire_sig_intact
@@ -2837,7 +3217,16 @@ fn verify_card_answer_egress_hardening(
         && no_root_rejected
         && unsealed_signed_rejected
         && rogue_key_rejected
-        && verify_card_for_answer_derivation()
+        && card_verification_ok;
+
+    let payload_sig_and_files_ok = long_payload_sig_rejected
+        && short_payload_sig_rejected
+        && machine_payload_sig_rejected
+        && over_files_rejected
+        && ctrl_file_rejected
+        && valid_sig_and_max_files_allowed;
+
+    (core_ok, card_keys_ok, payload_sig_and_files_ok)
 }
 
 fn verify_card_for_answer_derivation() -> bool {

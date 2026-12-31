@@ -149,15 +149,35 @@ if [ -f "$URL_CONSENT_SWIFT" ]; then
   fi
 fi
 
-# 2d1c. WindowOverlapWatchdog verifies all system owners strictly via Darwin.proc_pidpath (no string-only allowedSystemOwners)
+# 2d1c. WindowOverlapWatchdog verifies all system owners strictly via Darwin.proc_pidpath (no string-only
+#       allowedSystemOwners) and excludes ONLY targetWindowNumber (never skipping all ownerPID == selfPID).
 WATCHDOG_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/WindowOverlapWatchdog.swift"
 if [ -f "$WATCHDOG_SWIFT" ]; then
   if grep -Fq "allowedSystemOwners" "$WATCHDOG_SWIFT" \
+    || grep -Fq "ownerPID == selfPID" "$WATCHDOG_SWIFT" \
     || ! grep -Fq "Darwin.proc_pidpath" "$WATCHDOG_SWIFT" \
     || ! grep -Fq "allowedSystemExecutablePaths" "$WATCHDOG_SWIFT" \
-    || ! grep -Fq "isVerifiedSystemOwner" "$WATCHDOG_SWIFT"; then
+    || ! grep -Fq "isVerifiedSystemOwner" "$WATCHDOG_SWIFT" \
+    || ! grep -Fq "targetWindowNumber" "$WATCHDOG_SWIFT" \
+    || ! grep -Fq "findOverlappingHit" "$WATCHDOG_SWIFT"; then
     STATIC_OK=false
-    STATIC_NOTES+=("WindowOverlapWatchdog must reject string-only allowedSystemOwners and verify system owners via Darwin.proc_pidpath against allowedSystemExecutablePaths")
+    STATIC_NOTES+=("WindowOverlapWatchdog must reject string-only allowedSystemOwners, avoid ownerPID == selfPID skips, and verify system owners via Darwin.proc_pidpath while excluding only targetWindowNumber")
+  fi
+fi
+
+# 2d1d. Guard interactive sheets (Touch ID, Secret Entry, URL Consent, Update Approval) enforce shared single-flight serialization
+TOUCHID_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/TouchIDConfirmationSheet.swift"
+SECRET_PANEL_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/GuardSecretEntryPanel.swift"
+UPDATE_SHEET_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/GuardUpdateApprovalSheet.swift"
+SHEET_GATE_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/GuardInteractiveSheetGate.swift"
+if [ -f "$TOUCHID_SWIFT" ]; then
+  if [ ! -f "$SHEET_GATE_SWIFT" ] \
+    || ! grep -Fq "sheetGate.tryAcquire(.touchID)" "$TOUCHID_SWIFT" \
+    || ! grep -Fq "sheetGate.tryAcquire(.secretEntry)" "$SECRET_PANEL_SWIFT" \
+    || ! grep -Fq "sheetGate.tryAcquire(.urlConsent)" "$URL_CONSENT_SWIFT" \
+    || ! grep -Fq "sheetGate.tryAcquire(.updateApproval)" "$UPDATE_SHEET_SWIFT"; then
+    STATIC_OK=false
+    STATIC_NOTES+=("Guard interactive sheets must enforce shared GuardInteractiveSheetGate single-flight serialization")
   fi
 fi
 
@@ -471,6 +491,8 @@ if is_macos:
         "unboundStopPreservesForeignPathOK",
         "cardAnswerBypassBlockedAndSignedSealedOK",
         "cardAnswerVerifiedCardAndTouchIDOK",
+        "singleFlightInteractiveSheetOK",
+        "watchdogDetectsSelfPIDOverlayOK",
     ):
         if s3_host.get(key) is not True:
             step3_notes.append(f"step3.mac_guard_host.{key}={s3_host.get(key)}")

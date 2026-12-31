@@ -48,7 +48,6 @@ public final class WindowOverlapWatchdog {
     ]
 
     private var timer: Timer?
-    private let selfPID: pid_t = getpid()
 
     public init() {}
 
@@ -88,22 +87,22 @@ public final class WindowOverlapWatchdog {
         return allowedSystemExecutablePaths.contains(path)
     }
 
-    /// Inspects all on-screen windows strictly above `window` via `CGWindowListCopyWindowInfo`.
-    /// Returns the first non-Guard, non-Apple-auth window intersecting `window`'s frame, if any.
-    public func detectOverlap(above window: NSWindow) -> OverlappingWindowHit? {
-        let wid = CGWindowID(window.windowNumber)
-        guard wid != kCGNullWindowID else { return nil }
-        let targetCG = Self.cgRect(fromAppKitFrame: window.frame)
+    /// Evaluates a CoreGraphics window list and returns the first visible window overlapping
+    /// `targetCGFrame` that is neither the exact target window (`targetWindowNumber`) nor a
+    /// SIP/Cryptex-verified macOS system daemon. Never skips other windows owned by the Guard
+    /// process itself so self-PID decoy or stacked panels fail closed.
+    nonisolated public static func findOverlappingHit(
+        in entries: [[String: Any]],
+        targetWindowNumber: Int,
+        targetCGFrame: CGRect,
+        isAllowedSystemOwner: (pid_t) -> Bool = { WindowOverlapWatchdog.isVerifiedSystemOwner(pid: $0) }
+    ) -> OverlappingWindowHit? {
+        for entry in entries {
+            let num = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            if num == targetWindowNumber { continue }
 
-        let options: CGWindowListOption = [.optionOnScreenAboveWindow, .excludeDesktopElements]
-        guard let rawList = CGWindowListCopyWindowInfo(options, wid) as? [[String: Any]] else {
-            return nil
-        }
-
-        for entry in rawList {
             let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
-            if ownerPID == selfPID { continue }
-            if Self.isVerifiedSystemOwner(pid: ownerPID) { continue }
+            if isAllowedSystemOwner(ownerPID) { continue }
 
             let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             if alpha <= 0.01 { continue }
@@ -113,10 +112,9 @@ public final class WindowOverlapWatchdog {
                 continue
             }
 
-            let overlap = targetCG.intersection(cgBounds)
+            let overlap = targetCGFrame.intersection(cgBounds)
             if !overlap.isNull && overlap.width > 1.0 && overlap.height > 1.0 {
                 let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? "unknown"
-                let num = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
                 let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
                 return OverlappingWindowHit(
                     ownerPID: ownerPID,
@@ -129,6 +127,27 @@ public final class WindowOverlapWatchdog {
             }
         }
         return nil
+    }
+
+    /// Inspects all on-screen windows strictly above `window` via `CGWindowListCopyWindowInfo`.
+    /// Returns the first non-target, non-Apple-auth window intersecting `window`'s frame, if any.
+    public func detectOverlap(above window: NSWindow) -> OverlappingWindowHit? {
+        let targetWindowNumber = window.windowNumber
+        guard targetWindowNumber > 0 else { return nil }
+        let wid = CGWindowID(targetWindowNumber)
+        guard wid != kCGNullWindowID else { return nil }
+        let targetCG = Self.cgRect(fromAppKitFrame: window.frame)
+
+        let options: CGWindowListOption = [.optionOnScreenAboveWindow, .excludeDesktopElements]
+        guard let rawList = CGWindowListCopyWindowInfo(options, wid) as? [[String: Any]] else {
+            return nil
+        }
+
+        return Self.findOverlappingHit(
+            in: rawList,
+            targetWindowNumber: targetWindowNumber,
+            targetCGFrame: targetCG
+        )
     }
 
     /// Starts continuous 50 ms polling during biometric wait (Moment 3).

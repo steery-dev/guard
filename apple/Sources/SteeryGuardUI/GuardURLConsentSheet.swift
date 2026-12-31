@@ -164,19 +164,33 @@ public final class GuardURLPolicyStore: @unchecked Sendable {
     }
 }
 
+public enum GuardURLOpenOutcome: Sendable, Equatable {
+    case opened
+    case cancelled
+    case denied(String)
+    case busy
+    case overlayTamperDetected(OverlappingWindowHit)
+}
+
 @MainActor
 public final class GuardURLConsentController {
     private let policy: GuardURLPolicyStore
+    public let sheetGate: GuardInteractiveSheetGate
     private let watchdog = WindowOverlapWatchdog()
     private var panel: NSPanel?
+    private var closeDelegate: GuardSheetCloseDelegate?
 
     /// Optional hooks used solely by non-interactive self-verification harnesses; production
     /// leaves both `nil` so real consent sheets and `NSWorkspace.shared.open` run.
     public var consentPresenter: (@MainActor (URL, String, Bool) async -> (approved: Bool, alwaysAllowHost: Bool))?
     public var urlOpener: (@MainActor (URL) -> Bool)?
 
-    public init(policy: GuardURLPolicyStore) {
+    public init(
+        policy: GuardURLPolicyStore,
+        sheetGate: GuardInteractiveSheetGate = GuardInteractiveSheetGate()
+    ) {
         self.policy = policy
+        self.sheetGate = sheetGate
     }
 
     public func confirmAndOpen(
@@ -184,45 +198,79 @@ public final class GuardURLConsentController {
         strictMode: Bool,
         constructedByClosedBox: Bool = true
     ) async -> Bool {
+        await confirmAndOpenOutcome(
+            rawURL: rawURL,
+            strictMode: strictMode,
+            constructedByClosedBox: constructedByClosedBox
+        ) == .opened
+    }
+
+    public func confirmAndOpenOutcome(
+        rawURL: String,
+        strictMode: Bool,
+        constructedByClosedBox: Bool = true
+    ) async -> GuardURLOpenOutcome {
         switch policy.evaluate(rawURL, strictMode: strictMode, constructedByClosedBox: constructedByClosedBox) {
         case .allow(let url):
-            return urlOpener?(url) ?? NSWorkspace.shared.open(url)
-        case .deny:
-            return false
+            guard !sheetGate.isBusy else { return .busy }
+            return (urlOpener?(url) ?? NSWorkspace.shared.open(url)) ? .opened : .cancelled
+        case .deny(let reason):
+            return .denied(reason)
         case .prompt(let url, let host):
+            guard sheetGate.tryAcquire(.urlConsent) else {
+                return .busy
+            }
+            defer {
+                sheetGate.release(.urlConsent)
+            }
             let scheme = url.scheme?.lowercased() ?? ""
             let allowAlwaysOption = !strictMode
                 && scheme != "steery"
                 && scheme != "slack"
                 && scheme != "x-apple.systempreferences"
-            let decision: (approved: Bool, alwaysAllowHost: Bool)
+            let decision: SheetDecision
             if let presenter = consentPresenter {
-                decision = await presenter(url, host, allowAlwaysOption)
+                let res = await presenter(url, host, allowAlwaysOption)
+                decision = res.approved ? .approved(alwaysAllowHost: res.alwaysAllowHost) : .cancelled
             } else {
                 decision = await presentSheet(url: url, host: host, allowAlwaysOption: allowAlwaysOption)
             }
-            guard decision.approved else { return false }
-            if decision.alwaysAllowHost && allowAlwaysOption {
-                policy.allowHostAlways(host)
+            switch decision {
+            case .approved(let alwaysAllowHost):
+                if alwaysAllowHost && allowAlwaysOption {
+                    policy.allowHostAlways(host)
+                }
+                return (urlOpener?(url) ?? NSWorkspace.shared.open(url)) ? .opened : .cancelled
+            case .cancelled:
+                return .cancelled
+            case .overlayTamperDetected(let hit):
+                return .overlayTamperDetected(hit)
             }
-            return urlOpener?(url) ?? NSWorkspace.shared.open(url)
         }
+    }
+
+    private enum SheetDecision: Sendable, Equatable {
+        case approved(alwaysAllowHost: Bool)
+        case cancelled
+        case overlayTamperDetected(OverlappingWindowHit)
     }
 
     private func presentSheet(
         url: URL,
         host: String,
         allowAlwaysOption: Bool
-    ) async -> (approved: Bool, alwaysAllowHost: Bool) {
+    ) async -> SheetDecision {
         await withCheckedContinuation { cont in
             var resumed = false
-            let finish: @MainActor (Bool, Bool) -> Void = { [weak self] approved, always in
+            let finish: @MainActor (SheetDecision) -> Void = { [weak self] decision in
                 guard !resumed else { return }
                 resumed = true
                 self?.watchdog.stop()
+                self?.panel?.delegate = nil
+                self?.closeDelegate = nil
                 self?.panel?.orderOut(nil)
                 self?.panel = nil
-                cont.resume(returning: (approved, always))
+                cont.resume(returning: decision)
             }
 
             let panel = NSPanel(
@@ -235,13 +283,19 @@ public final class GuardURLConsentController {
             panel.level = .modalPanel
             panel.isFloatingPanel = true
 
+            let closeDelegate = GuardSheetCloseDelegate {
+                finish(.cancelled)
+            }
+            panel.delegate = closeDelegate
+            self.closeDelegate = closeDelegate
+
             panel.contentViewController = NSHostingController(
                 rootView: GuardURLConsentView(
                     urlString: url.absoluteString,
                     host: host,
                     allowAlwaysOption: allowAlwaysOption,
-                    onApprove: { always in finish(true, always) },
-                    onCancel: { finish(false, false) }
+                    onApprove: { always in finish(.approved(alwaysAllowHost: always)) },
+                    onCancel: { finish(.cancelled) }
                 )
             )
             self.panel = panel
@@ -249,12 +303,12 @@ public final class GuardURLConsentController {
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
 
-            if watchdog.detectOverlap(above: panel) != nil {
-                finish(false, false)
+            if let hit = watchdog.detectOverlap(above: panel) {
+                finish(.overlayTamperDetected(hit))
                 return
             }
-            watchdog.startMonitoring(window: panel) { _ in
-                finish(false, false)
+            watchdog.startMonitoring(window: panel) { hit in
+                finish(.overlayTamperDetected(hit))
             }
         }
     }

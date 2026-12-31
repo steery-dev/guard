@@ -7,6 +7,7 @@ import SwiftUI
 public enum GuardUpdateDecision: Sendable, Equatable {
     case approved
     case deferred
+    case busy
     case rejectedChecksFailed
 }
 
@@ -17,11 +18,17 @@ public enum GuardUpdateDecision: Sendable, Equatable {
 @MainActor
 public final class GuardUpdateApprovalController {
     private let touchID: TouchIDConfirmationController
+    public let sheetGate: GuardInteractiveSheetGate
     private let watchdog = WindowOverlapWatchdog()
     private var panel: NSPanel?
+    private var closeDelegate: GuardSheetCloseDelegate?
 
-    public init(touchID: TouchIDConfirmationController = TouchIDConfirmationController()) {
+    public init(
+        touchID: TouchIDConfirmationController = TouchIDConfirmationController(),
+        sheetGate: GuardInteractiveSheetGate? = nil
+    ) {
         self.touchID = touchID
+        self.sheetGate = sheetGate ?? touchID.sheetGate
     }
 
     public func presentApproval(for model: GuardUpdateApprovalModel) async -> GuardUpdateDecision {
@@ -29,45 +36,61 @@ public final class GuardUpdateApprovalController {
             return .rejectedChecksFailed
         }
 
-        let userApproved: Bool = await withCheckedContinuation { cont in
-            var resumed = false
-            let finish: @MainActor (Bool) -> Void = { [weak self] approved in
-                guard !resumed else { return }
-                resumed = true
-                self?.watchdog.stop()
-                self?.panel?.orderOut(nil)
-                self?.panel = nil
-                cont.resume(returning: approved)
-            }
+        guard sheetGate.tryAcquire(.updateApproval) else {
+            return .busy
+        }
 
-            let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            panel.title = "Steery Guard — Manual Update Approval"
-            panel.level = .modalPanel
-            panel.isFloatingPanel = true
+        let userApproved: Bool
+        do {
+            defer { sheetGate.release(.updateApproval) }
+            userApproved = await withCheckedContinuation { cont in
+                var resumed = false
+                let finish: @MainActor (Bool) -> Void = { [weak self] approved in
+                    guard !resumed else { return }
+                    resumed = true
+                    self?.watchdog.stop()
+                    self?.panel?.delegate = nil
+                    self?.closeDelegate = nil
+                    self?.panel?.orderOut(nil)
+                    self?.panel = nil
+                    cont.resume(returning: approved)
+                }
 
-            panel.contentViewController = NSHostingController(
-                rootView: GuardUpdateApprovalView(
-                    model: model,
-                    onApprove: { finish(true) },
-                    onDefer: { finish(false) }
+                let panel = NSPanel(
+                    contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
+                    styleMask: [.titled, .closable],
+                    backing: .buffered,
+                    defer: false
                 )
-            )
-            self.panel = panel
-            panel.center()
-            panel.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+                panel.title = "Steery Guard — Manual Update Approval"
+                panel.level = .modalPanel
+                panel.isFloatingPanel = true
 
-            if watchdog.detectOverlap(above: panel) != nil {
-                finish(false)
-                return
-            }
-            watchdog.startMonitoring(window: panel) { _ in
-                finish(false)
+                let closeDelegate = GuardSheetCloseDelegate {
+                    finish(false)
+                }
+                panel.delegate = closeDelegate
+                self.closeDelegate = closeDelegate
+
+                panel.contentViewController = NSHostingController(
+                    rootView: GuardUpdateApprovalView(
+                        model: model,
+                        onApprove: { finish(true) },
+                        onDefer: { finish(false) }
+                    )
+                )
+                self.panel = panel
+                panel.center()
+                panel.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+
+                if watchdog.detectOverlap(above: panel) != nil {
+                    finish(false)
+                    return
+                }
+                watchdog.startMonitoring(window: panel) { _ in
+                    finish(false)
+                }
             }
         }
 
@@ -85,7 +108,14 @@ public final class GuardUpdateApprovalController {
                     chainHeadWords: "seq \(model.installedSequence) -> \(model.sequence)"
                 )
             )
-            return bio == .approved ? .approved : .deferred
+            switch bio {
+            case .approved:
+                return .approved
+            case .busy:
+                return .busy
+            case .cancelled, .failed, .overlayTamperDetected:
+                return .deferred
+            }
         }
         return .approved
     }

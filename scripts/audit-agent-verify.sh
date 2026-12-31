@@ -169,7 +169,13 @@ if [ -f "$DAEMON_HOST_SWIFT" ]; then
     || grep -F "URLSession" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F "verified-local-chain" "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F 'answerPayload["response"] = preSigned' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'req.body["content_sha256"]?.stringValue' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'req.body["action_hash"]?.stringValue' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'req.body["stance"]?.stringValue' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || grep -F 'fallbackCanonical' "$DAEMON_HOST_SWIFT" >/dev/null \
     || grep -F 'source != "user_click_rendered"' "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "fetchVerifiedCard(" "$DAEMON_HOST_SWIFT" >/dev/null \
+    || ! grep -F "self.touchID.requestApproval(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "isGuardVerifiedURL(" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "bindUnixSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
     || ! grep -F "safeUnlinkOwnedSocket" "$DAEMON_HOST_SWIFT" >/dev/null \
@@ -427,6 +433,8 @@ if is_macos:
         "spoofedSourceOpenURLBlockedOK",
         "scmRightsDrainAndErrorCleanupOK",
         "unboundStopPreservesForeignPathOK",
+        "cardAnswerBypassBlockedAndSignedSealedOK",
+        "cardAnswerVerifiedCardAndTouchIDOK",
     ):
         if s3_host.get(key) is not True:
             step3_notes.append(f"step3.mac_guard_host.{key}={s3_host.get(key)}")

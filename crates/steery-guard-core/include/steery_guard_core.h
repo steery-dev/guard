@@ -61,6 +61,12 @@ char *steery_guard_egress_set_verified_chain_json(
     const char *pinned_head
 );
 
+char *steery_guard_egress_fetch_verified_card_json(
+    GuardEgressHandle *handle,
+    uint64_t req_id,
+    const char *request_json
+);
+
 char *steery_guard_egress_seal_card_answer_json(
     GuardEgressHandle *handle,
     uint64_t req_id,

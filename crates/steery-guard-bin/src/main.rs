@@ -2837,6 +2837,144 @@ fn verify_card_answer_egress_hardening(
         && no_root_rejected
         && unsealed_signed_rejected
         && rogue_key_rejected
+        && verify_card_for_answer_derivation()
+}
+
+fn verify_card_for_answer_derivation() -> bool {
+    use steery_guard_core::egress::{CardResponseStance, canonical_sha256, verify_card_for_answer};
+
+    let ws_id = Uuid::now_v7();
+    let card_id = Uuid::now_v7();
+    let card = serde_json::json!({
+        "id": card_id.to_string(),
+        "workspace": ws_id.to_string(),
+        "status": "open",
+        "title": "Approve workspace role change",
+        "body": "Grant admin role to @dana.",
+        "payload": {
+            "action": {
+                "v": 1,
+                "requirements": [{"quorum": {"exact": 1}}],
+                "envelope": {
+                    "v": 1,
+                    "kind": "role_membership",
+                    "body": {"role": "admin", "member": "@dana"},
+                    "level": "member",
+                    "chain_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "at": "2026-12-31T00:00:00Z",
+                    "id": "019a3f00-0000-7000-8000-000000000099",
+                    "signatures": []
+                }
+            }
+        },
+        "view": [],
+        "links": [],
+        "input": [
+            {
+                "kind": "buttons",
+                "name": "verdict",
+                "options": [
+                    {"id": "go", "label": "Approve", "stance": "neutral"},
+                    {"id": "decline", "label": "Decline", "stance": "rejection"}
+                ]
+            },
+            {
+                "kind": "text",
+                "name": "reply"
+            }
+        ]
+    });
+
+    let mut expected_content = serde_json::Map::new();
+    expected_content.insert(
+        "title".into(),
+        serde_json::json!("Approve workspace role change"),
+    );
+    expected_content.insert(
+        "body".into(),
+        serde_json::json!("Grant admin role to @dana."),
+    );
+    expected_content.insert("payload".into(), card["payload"].clone());
+    expected_content.insert("view".into(), serde_json::json!([]));
+    expected_content.insert("input".into(), card["input"].clone());
+    let Ok(expected_content_hash) = canonical_sha256(&serde_json::Value::Object(expected_content))
+    else {
+        return false;
+    };
+
+    let Some(mut env_no_sigs) = card["payload"]["action"]["envelope"].as_object().cloned() else {
+        return false;
+    };
+    env_no_sigs.remove("signatures");
+    let Ok(expected_action_hash) = canonical_sha256(&serde_json::Value::Object(env_no_sigs)) else {
+        return false;
+    };
+
+    let mut approve_values = serde_json::Map::new();
+    approve_values.insert("verdict".into(), serde_json::json!("go"));
+    approve_values.insert("reply".into(), serde_json::json!("looks good"));
+    let Ok(approved) = verify_card_for_answer(&card, ws_id, card_id, "go", &approve_values) else {
+        return false;
+    };
+    let approve_ok = approved.content_sha256 == expected_content_hash
+        && approved.stance == CardResponseStance::Neutral
+        && approved.action_hash.as_deref() == Some(expected_action_hash.as_str())
+        && approved.action_kind.as_deref() == Some("role_membership")
+        && approved
+            .action_summary
+            .contains(&expected_action_hash[..16]);
+
+    let mut reject_values = serde_json::Map::new();
+    reject_values.insert("verdict".into(), serde_json::json!("decline"));
+    let Ok(rejected) = verify_card_for_answer(&card, ws_id, card_id, "decline", &reject_values)
+    else {
+        return false;
+    };
+    let reject_ok = rejected.content_sha256 == expected_content_hash
+        && rejected.stance == CardResponseStance::Rejection
+        && rejected.action_hash.is_none()
+        && rejected.action_summary.contains("Reject role_membership");
+
+    let empty = serde_json::Map::new();
+    let mismatch_rejected = verify_card_for_answer(&card, Uuid::now_v7(), card_id, "go", &empty)
+        .is_err()
+        && verify_card_for_answer(&card, ws_id, Uuid::now_v7(), "go", &empty).is_err();
+
+    let mut closed = card.clone();
+    closed["status"] = serde_json::json!("responded");
+    let closed_rejected = verify_card_for_answer(&closed, ws_id, card_id, "go", &empty).is_err();
+
+    let bad_btn_rejected = verify_card_for_answer(&card, ws_id, card_id, "forged_btn", &empty)
+        .is_err()
+        && verify_card_for_answer(&card, ws_id, card_id, "", &empty).is_err();
+
+    let mut smuggled = serde_json::Map::new();
+    smuggled.insert("verdict".into(), serde_json::json!("go"));
+    let smuggled_rejected =
+        verify_card_for_answer(&card, ws_id, card_id, "decline", &smuggled).is_err();
+
+    let mut bad_sigs = card.clone();
+    bad_sigs["payload"]["action"]["envelope"]["signatures"] =
+        serde_json::json!([{"key": "k", "signature": "s"}]);
+    let mut bad_level = card.clone();
+    bad_level["payload"]["action"]["envelope"]["level"] = serde_json::json!("steery");
+    let malformed_action_rejected = verify_card_for_answer(&bad_sigs, ws_id, card_id, "go", &empty)
+        .is_err()
+        && verify_card_for_answer(&bad_level, ws_id, card_id, "go", &empty).is_err();
+
+    let mut rtl_card = card;
+    rtl_card["title"] = serde_json::json!("Approve \u{202E}evil\nline");
+    let rtl_sanitized = verify_card_for_answer(&rtl_card, ws_id, card_id, "go", &empty)
+        .is_ok_and(|v| !v.title.contains('\u{202E}') && !v.title.contains('\n'));
+
+    approve_ok
+        && reject_ok
+        && mismatch_rejected
+        && closed_rejected
+        && bad_btn_rejected
+        && smuggled_rejected
+        && malformed_action_rejected
+        && rtl_sanitized
 }
 
 fn verify_binary_pin_hardening() -> bool {

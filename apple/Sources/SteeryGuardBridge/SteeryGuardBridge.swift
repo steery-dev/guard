@@ -227,6 +227,84 @@ public final class SteeryGuardEgressClient: @unchecked Sendable {
         return try JSONDecoder().decode(SteeryGuardCoreFFI.ChainVerificationResult.self, from: data)
     }
 
+    /// Guard-verified card metadata and cryptographically derived hashes returned by
+    /// Rust `steery_guard_egress_fetch_verified_card_json` directly from `/v1/ops/cards.get`.
+    public struct VerifiedCardForAnswer: Decodable, Sendable, Equatable {
+        public let workspaceID: String
+        public let cardID: String
+        public let title: String
+        public let buttonID: String
+        public let buttonLabel: String
+        public let contentSha256: String
+        public let stance: String
+        public let actionHash: String?
+        public let actionKind: String?
+        public let actionSummary: String
+
+        enum CodingKeys: String, CodingKey {
+            case workspaceID = "workspace_id"
+            case cardID = "card_id"
+            case title
+            case buttonID = "button_id"
+            case buttonLabel = "button_label"
+            case contentSha256 = "content_sha256"
+            case stance
+            case actionHash = "action_hash"
+            case actionKind = "action_kind"
+            case actionSummary = "action_summary"
+        }
+    }
+
+    public enum VerifiedCardFetchResult: Sendable {
+        case verified(VerifiedCardForAnswer)
+        case error(GuardWireEnvelope)
+    }
+
+    public func fetchVerifiedCard(
+        reqID: UInt64,
+        workspaceID: String,
+        cardID: String,
+        buttonID: String,
+        values: [String: GuardJSONValue]
+    ) -> VerifiedCardFetchResult {
+        let reqObj: [String: GuardJSONValue] = [
+            "workspace_id": .string(workspaceID),
+            "card_id": .string(cardID),
+            "button_id": .string(buttonID),
+            "values": .object(values),
+        ]
+        guard let reqData = try? JSONEncoder().encode(reqObj),
+              let reqJSON = String(data: reqData, encoding: .utf8) else {
+            return .error(GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
+                code: .schemaViolation,
+                message: "failed to encode fetch verified card request"
+            ))
+        }
+        let rawReply: String = lock.withLock {
+            guard let h = rawHandle else { return "" }
+            return reqJSON.withCString { reqPtr in
+                takeOwnedString(
+                    steery_guard_egress_fetch_verified_card_json(h, reqID, reqPtr)
+                )
+            }
+        }
+        let env = decodeEnvelope(rawReply, reqID: reqID, fallbackOp: GuardIpcOp.trustRequestCardAnswer.rawValue)
+        guard env.kind == .res,
+              let cardValue = env.body["card"],
+              let cardData = try? JSONEncoder().encode(cardValue),
+              let verified = try? JSONDecoder().decode(VerifiedCardForAnswer.self, from: cardData) else {
+            return .error(env.kind == .err ? env : GuardWireEnvelope.error(
+                id: reqID,
+                op: GuardIpcOp.trustRequestCardAnswer.rawValue,
+                code: .upstream,
+                message: "Rust egress engine returned malformed verified card"
+            ))
+        }
+        return .verified(verified)
+    }
+
     public func sealCardAnswer(
         reqID: UInt64,
         workspaceID: String,

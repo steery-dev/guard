@@ -1,8 +1,8 @@
 //! Clean, zero-cycle Public Guard core (`PolyForm-Shield-1.0.0`).
 //!
-//! Zero dependency on `steery-types`: designed to compile cleanly as a standalone public
-//! repository (`github.com/steery-dev/guard`) and bind into Swift via C-ABI so macOS,
-//! Linux, and iOS share one single cryptographic and trust verification engine.
+//! Shares canonical `steery.trust.v1` trust-chain and `steery:zk:v2` `TrustEnvelope` wire types
+//! via `steery-trust-core` with zero closed-crate dependencies so macOS, Linux, and iOS execute
+//! one single cryptographic and trust verification engine.
 
 pub mod chain;
 pub mod confinement;

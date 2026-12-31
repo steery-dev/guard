@@ -623,13 +623,18 @@ struct SteeryGuardHostMain {
                         missingChainRejected = err.code == .policyDenied && signerCallCount == 0
                     }
 
-                    // Establish a real signed genesis workspace trust_chain via Rust SteeryGuardCoreFFI.verifyChain.
+                    // Establish a real signed canonical `steery.trust.v1` genesis workspace trust_chain via Rust SteeryGuardCoreFFI.verifyChain.
                     let creatorID = UUID().uuidString.lowercased()
-                    let keyID = "member-key-1"
-                    let genesisCanonical = "[1,\"\",{\"kind\":\"genesis\",\"workspace_id\":\"\(wsID)\",\"creator\":\"\(creatorID)\",\"key_id\":\"\(keyID)\",\"public_key_sec1_b64\":\"\(pubB64)\",\"allow_self_built_devices\":true}]"
-                    let chainSignMsg = Data("steery.chain.v1\n\(keyID)\n".utf8) + Data(genesisCanonical.utf8)
+                    let genesisSignerID = UUID().uuidString.lowercased()
+                    let genesisEnvID = UUID().uuidString.lowercased()
+                    let genesisAt = "2026-12-31T00:00:00Z"
+                    let genesisBodyCanonical = "{\"creator\":\"\(creatorID)\",\"entry\":\"genesis\",\"keys\":[{\"key\":\"\(pubB64)\",\"level\":\"member\",\"signer\":\"\(genesisSignerID)\"}],\"workspace\":\"\(wsID)\"}"
+                    let genesisBodyHash = SHA256.hash(data: Data(genesisBodyCanonical.utf8))
+                        .map { String(format: "%02x", $0) }
+                        .joined()
+                    let chainSignMsg = Data("steery.trust.v1\nchain_entry\n\(genesisBodyHash)\n\(pubB64)\nmember\n\n\(genesisAt)\n\(genesisEnvID)\n".utf8)
                     let chainSigB64 = Self.base64URLUnpadded((try privKey.signature(for: chainSignMsg)).derRepresentation)
-                    let entriesJSON = "[{\"v\":1,\"prev_head\":\"\",\"body\":{\"kind\":\"genesis\",\"workspace_id\":\"\(wsID)\",\"creator\":\"\(creatorID)\",\"key_id\":\"\(keyID)\",\"public_key_sec1_b64\":\"\(pubB64)\",\"allow_self_built_devices\":true},\"signatures\":[{\"key_id\":\"\(keyID)\",\"sig_der_b64\":\"\(chainSigB64)\"}]}]"
+                    let entriesJSON = "[{\"v\":1,\"kind\":\"chain_entry\",\"body\":\(genesisBodyCanonical),\"level\":\"member\",\"chain_head\":\"\",\"at\":\"\(genesisAt)\",\"id\":\"\(genesisEnvID)\",\"signatures\":[{\"key\":\"\(pubB64)\",\"signature\":\"\(chainSigB64)\"}]}]"
                     let chainRes = try host.updateVerifiedChain(
                         entriesJSON: entriesJSON,
                         expectedWorkspaceID: wsID

@@ -18,7 +18,7 @@ public struct HoverHitResult: Codable, Sendable, Equatable {
 }
 
 /// Unified Inline Picture-Tile Surface + Standalone Interactive Windows inside keyless `SteeryWebHost.app`.
-/// Settled by the macOS 27.0.1 `EXHostViewController` empirical probe (`experiments/mac-exhost-inline-probe`):
+/// Settled by the macOS 27.0.1 `EXHostViewController` empirical probe (`specs/PUBLIC_GUARD.md` §4.2):
 /// - Inline Mermaid, unified web charts (preserving `intent/ui/design-system.md`), card visuals, and
 ///   inline pages render offscreen into Retina PNG picture tiles handed to `SteeryUI` via `SCM_RIGHTS` RO FDs.
 /// - `SteeryUI` owns 100% of vertical scroll (zero wheel forwarding!).

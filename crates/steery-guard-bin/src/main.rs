@@ -22,9 +22,13 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use steery_guard_core::chain::{
-    CHAIN_VERSION, ChainEntry, ChainEntryBody, ChainError, DeviceClass, KeyLevel, VerifiedChain,
+    ChainEntry, ChainError, ChainFault, CoreChainError, Envelope, Key, Level, Timestamp,
+    VerifiedChain,
 };
-use steery_guard_core::crypto::{GuardEnvelope, MAX_SEALED_OBJECT_KEYS, RootKey};
+use steery_guard_core::crypto::{
+    MAX_SEALED_OBJECT_KEYS, RootKey, TRUST_ENVELOPE_V2, TrustEnvelope, ZK_RESOURCE_MARKER,
+    open_workspace_envelope, open_workspace_text, seal_workspace_text,
+};
 use steery_guard_core::egress::{
     MAX_CARD_ANSWER_FILES, blob_read_path, is_safe_blob_id, read_http_response,
 };
@@ -694,30 +698,37 @@ fn run_version(as_json: bool) {
     }
 }
 
+fn encode_uncompressed_p256_pub(sk: &SigningKey) -> String {
+    URL_SAFE_NO_PAD.encode(sk.verifying_key().to_sec1_point(false).as_bytes())
+}
+
 fn run_enroll_self_verify(as_json: bool) {
     let ws = Uuid::now_v7();
     let other_ws = Uuid::now_v7();
     let member_a = Uuid::now_v7();
     let member_b = Uuid::now_v7();
     let a_sk = generate_p256_key();
-    let a_pk_b64 = URL_SAFE_NO_PAD.encode(a_sk.verifying_key().to_sec1_bytes());
+    let a_pk_b64 = encode_uncompressed_p256_pub(&a_sk);
 
-    let mut genesis = ChainEntry {
-        v: CHAIN_VERSION,
-        prev_head: String::new(),
-        body: ChainEntryBody::Genesis {
-            workspace_id: ws,
+    let mut genesis = Envelope::new(
+        ChainEntry::Genesis {
+            workspace: ws,
             creator: member_a,
-            key_id: "member-a-hw".into(),
-            public_key_sec1_b64: a_pk_b64,
-            allow_self_built_devices: true,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: a_pk_b64.clone(),
+                level: Level::Member,
+                seal: None,
+                label: Some("member-a-hw".into()),
+            }],
         },
-        signatures: vec![],
-    };
-    genesis
-        .signatures
-        .push(genesis.sign_for_key("member-a-hw", &a_sk));
-    let genesis_hash = genesis.entry_hash();
+        Level::Member,
+        String::new(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    genesis.sign(&a_sk);
+    let genesis_hash = genesis.hash();
 
     // 1. Cross-workspace substitution must fail closed.
     let wrong_ws_rejected = matches!(
@@ -731,18 +742,17 @@ fn run_enroll_self_verify(as_json: bool) {
     );
 
     // 2. Removing the sole remaining Member key must fail closed.
-    let mut bad_remove_last = ChainEntry {
-        v: CHAIN_VERSION,
-        prev_head: genesis_hash.clone(),
-        body: ChainEntryBody::DeviceRemoved {
+    let mut bad_remove_last = Envelope::new(
+        ChainEntry::DeviceRemoved {
             member: member_a,
-            key_id: "member-a-hw".into(),
+            key: a_pk_b64.clone(),
         },
-        signatures: vec![],
-    };
-    bad_remove_last
-        .signatures
-        .push(bad_remove_last.sign_for_key("member-a-hw", &a_sk));
+        Level::Member,
+        genesis_hash.clone(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    bad_remove_last.sign(&a_sk);
     let last_member_protected = matches!(
         VerifiedChain::verify(
             &[genesis.clone(), bad_remove_last],
@@ -750,30 +760,33 @@ fn run_enroll_self_verify(as_json: bool) {
             Some(&genesis_hash),
             None
         ),
-        Err(ChainError::CannotRemoveLastMemberKey)
+        Err(ChainError::Core(CoreChainError {
+            fault: ChainFault::Unsatisfiable { .. },
+            ..
+        }))
     );
 
-    // 3. Self-built device enrolled by Member A's own signed Go.
+    // 3. Self-built device enrolled by Member A's own signed Go + new key proof of possession.
     let self_built_sk = generate_p256_key();
-    let self_built_pk_b64 = URL_SAFE_NO_PAD.encode(self_built_sk.verifying_key().to_sec1_bytes());
-    let mut add_self_built = ChainEntry {
-        v: CHAIN_VERSION,
-        prev_head: genesis_hash.clone(),
-        body: ChainEntryBody::DeviceAdded {
+    let self_built_pk_b64 = encode_uncompressed_p256_pub(&self_built_sk);
+    let mut add_self_built = Envelope::new(
+        ChainEntry::DeviceAdded {
             member: member_a,
-            key_id: "self-built-mac-guard".into(),
-            public_key_sec1_b64: self_built_pk_b64,
-            level: KeyLevel::Member,
-            class: DeviceClass::SelfBuiltDevice,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: self_built_pk_b64.clone(),
+                level: Level::Member,
+                seal: None,
+                label: Some("self-built-mac-guard".into()),
+            }],
         },
-        signatures: vec![],
-    };
-    add_self_built
-        .signatures
-        .push(add_self_built.sign_for_key("member-a-hw", &a_sk));
-    add_self_built
-        .signatures
-        .push(add_self_built.sign_for_key("self-built-mac-guard", &self_built_sk));
+        Level::Member,
+        genesis_hash.clone(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    add_self_built.sign(&a_sk);
+    add_self_built.sign(&self_built_sk);
 
     let verified = VerifiedChain::verify(
         &[genesis.clone(), add_self_built.clone()],
@@ -781,115 +794,215 @@ fn run_enroll_self_verify(as_json: bool) {
         Some(&genesis_hash),
         Some(&genesis_hash),
     )
-    .expect("self_built_device enrollment must succeed when policy enabled");
-    let enrolled_ok = verified.allow_self_built_devices
-        && verified
-            .live_keys
-            .get("self-built-mac-guard")
-            .map(|k| k.class)
-            == Some(DeviceClass::SelfBuiltDevice);
+    .expect("self_built_device enrollment must succeed on canonical steery.trust.v1 chain");
+    let enrolled_ok = verified
+        .chain
+        .device(&self_built_pk_b64)
+        .is_some_and(|d| d.member == member_a && d.level == Level::Member);
 
-    // 4. Add Member B (valid when Member A is sole member -> quorum=1), then prove Member A
-    //    cannot unilaterally enroll a SECOND Member key for Member B without B or quorum (>=2).
-    let b_sk = generate_p256_key();
-    let b_pk_b64 = URL_SAFE_NO_PAD.encode(b_sk.verifying_key().to_sec1_bytes());
-    let mut add_b = ChainEntry {
-        v: CHAIN_VERSION,
-        prev_head: verified.head_hash.clone(),
-        body: ChainEntryBody::DeviceAdded {
-            member: member_b,
-            key_id: "member-b-hw".into(),
-            public_key_sec1_b64: b_pk_b64,
-            level: KeyLevel::Member,
-            class: DeviceClass::OfficialHardware,
+    // 4. Adding a device without its own proof-of-possession signature must fail closed.
+    let missing_pop_sk = generate_p256_key();
+    let missing_pop_pk_b64 = encode_uncompressed_p256_pub(&missing_pop_sk);
+    let mut no_pop = Envelope::new(
+        ChainEntry::DeviceAdded {
+            member: member_a,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: missing_pop_pk_b64,
+                level: Level::Member,
+                seal: None,
+                label: Some("no-pop-device".into()),
+            }],
         },
-        signatures: vec![],
-    };
-    add_b
-        .signatures
-        .push(add_b.sign_for_key("member-a-hw", &a_sk));
-    add_b
-        .signatures
-        .push(add_b.sign_for_key("member-b-hw", &b_sk));
-    let b_hash = add_b.entry_hash();
-
-    let hijack_sk = generate_p256_key();
-    let hijack_pk_b64 = URL_SAFE_NO_PAD.encode(hijack_sk.verifying_key().to_sec1_bytes());
-    let mut hijack_b = ChainEntry {
-        v: CHAIN_VERSION,
-        prev_head: b_hash,
-        body: ChainEntryBody::DeviceAdded {
-            member: member_b,
-            key_id: "rogue-b-key".into(),
-            public_key_sec1_b64: hijack_pk_b64,
-            level: KeyLevel::Member,
-            class: DeviceClass::OfficialHardware,
-        },
-        signatures: vec![],
-    };
-    // Only Member A signs for Member B in a 2-member workspace (quorum = 2) -> MUST FAIL.
-    hijack_b
-        .signatures
-        .push(hijack_b.sign_for_key("member-a-hw", &a_sk));
-    hijack_b
-        .signatures
-        .push(hijack_b.sign_for_key("rogue-b-key", &hijack_sk));
-    let cross_member_hijack_rejected = matches!(
+        Level::Member,
+        verified.head_hash.clone(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    no_pop.sign(&a_sk);
+    let missing_pop_rejected = matches!(
         VerifiedChain::verify(
-            &[genesis.clone(), add_self_built.clone(), add_b, hijack_b],
+            &[genesis.clone(), add_self_built.clone(), no_pop],
             ws,
             Some(&genesis_hash),
             None
         ),
-        Err(ChainError::UntrustedSigner)
+        Err(ChainError::Core(CoreChainError {
+            fault: ChainFault::NoOwnSignature(_),
+            ..
+        }))
     );
 
-    // 5. Disabled self-built policy must fail closed.
-    let mut disabled_genesis = genesis;
-    if let ChainEntryBody::Genesis {
-        ref mut allow_self_built_devices,
-        ..
-    } = disabled_genesis.body
-    {
-        *allow_self_built_devices = false;
-    }
-    disabled_genesis.signatures.clear();
-    disabled_genesis
-        .signatures
-        .push(disabled_genesis.sign_for_key("member-a-hw", &a_sk));
-    let disabled_hash = disabled_genesis.entry_hash();
-    let mut blocked_add = add_self_built;
-    blocked_add.prev_head = disabled_hash.clone();
-    blocked_add.signatures.clear();
-    blocked_add
-        .signatures
-        .push(blocked_add.sign_for_key("member-a-hw", &a_sk));
-    blocked_add
-        .signatures
-        .push(blocked_add.sign_for_key("self-built-mac-guard", &self_built_sk));
-    let policy_gate_ok = matches!(
+    // 5. Machine-level key cannot authorize DeviceAdded (requires Member-level hardware Go).
+    let machine_sk = generate_p256_key();
+    let machine_pk_b64 = encode_uncompressed_p256_pub(&machine_sk);
+    let mut add_machine = Envelope::new(
+        ChainEntry::DeviceAdded {
+            member: member_a,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: machine_pk_b64,
+                level: Level::Machine,
+                seal: None,
+                label: Some("member-a-machine".into()),
+            }],
+        },
+        Level::Member,
+        verified.head_hash.clone(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    add_machine.sign(&a_sk);
+    add_machine.sign(&machine_sk);
+    let machine_head = add_machine.hash();
+
+    let rogue_sk = generate_p256_key();
+    let rogue_pk_b64 = encode_uncompressed_p256_pub(&rogue_sk);
+    let mut machine_signed_add = Envelope::new(
+        ChainEntry::DeviceAdded {
+            member: member_a,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: rogue_pk_b64,
+                level: Level::Member,
+                seal: None,
+                label: Some("rogue-device".into()),
+            }],
+        },
+        Level::Member,
+        machine_head,
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    machine_signed_add.sign(&machine_sk);
+    machine_signed_add.sign(&rogue_sk);
+    let machine_approver_rejected = matches!(
         VerifiedChain::verify(
-            &[disabled_genesis, blocked_add],
+            &[
+                genesis.clone(),
+                add_self_built.clone(),
+                add_machine.clone(),
+                machine_signed_add,
+            ],
             ws,
-            Some(&disabled_hash),
+            Some(&genesis_hash),
             None
         ),
-        Err(ChainError::SelfBuiltDisabled)
+        Err(ChainError::Core(CoreChainError {
+            fault: ChainFault::Signer(_),
+            ..
+        }))
+    );
+
+    // 6. Add Member B and verify Member A alone cannot remove Member B's device when a third
+    //    keyed member C also exists (requires `others` quorum, not 1 rogue member).
+    let b_sk = generate_p256_key();
+    let b_pk_b64 = encode_uncompressed_p256_pub(&b_sk);
+    let mut add_b = Envelope::new(
+        ChainEntry::MemberAdded {
+            member: member_b,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: b_pk_b64.clone(),
+                level: Level::Member,
+                seal: None,
+                label: Some("member-b-hw".into()),
+            }],
+        },
+        Level::Member,
+        verified.head_hash.clone(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    add_b.sign(&a_sk);
+    add_b.sign(&b_sk);
+    let b_hash = add_b.hash();
+
+    let member_c = Uuid::now_v7();
+    let c_sk = generate_p256_key();
+    let c_pk_b64 = encode_uncompressed_p256_pub(&c_sk);
+    let mut add_c = Envelope::new(
+        ChainEntry::MemberAdded {
+            member: member_c,
+            keys: vec![Key {
+                signer: Uuid::now_v7(),
+                key: c_pk_b64,
+                level: Level::Member,
+                seal: None,
+                label: Some("member-c-hw".into()),
+            }],
+        },
+        Level::Member,
+        b_hash,
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    add_c.sign(&a_sk);
+    add_c.sign(&c_sk);
+    let c_hash = add_c.hash();
+
+    let mut rogue_remove_b = Envelope::new(
+        ChainEntry::DeviceRemoved {
+            member: member_b,
+            key: b_pk_b64,
+        },
+        Level::Member,
+        c_hash,
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    rogue_remove_b.sign(&a_sk);
+    let cross_member_remove_rejected = matches!(
+        VerifiedChain::verify(
+            &[
+                genesis.clone(),
+                add_self_built.clone(),
+                add_b,
+                add_c,
+                rogue_remove_b,
+            ],
+            ws,
+            Some(&genesis_hash),
+            None
+        ),
+        Err(ChainError::Core(CoreChainError {
+            fault: ChainFault::Others,
+            ..
+        }))
+    );
+
+    // 7. Rollback detection: pinning a head absent from the served chain fails closed.
+    let rollback_rejected = matches!(
+        VerifiedChain::verify(
+            std::slice::from_ref(&genesis),
+            ws,
+            Some(&genesis_hash),
+            Some(&verified.head_hash)
+        ),
+        Err(ChainError::Core(CoreChainError {
+            fault: ChainFault::Rollback(_),
+            ..
+        }))
     );
 
     let all_ok = wrong_ws_rejected
         && last_member_protected
         && enrolled_ok
-        && cross_member_hijack_rejected
-        && policy_gate_ok;
+        && missing_pop_rejected
+        && machine_approver_rejected
+        && cross_member_remove_rejected
+        && rollback_rejected;
     let out = serde_json::json!({
+        "format": "steery.trust.v1",
         "wrong_workspace_rejected": wrong_ws_rejected,
         "last_member_removal_rejected": last_member_protected,
         "self_built_enrolled_with_member_go": enrolled_ok,
-        "cross_member_hijack_rejected": cross_member_hijack_rejected,
-        "policy_disabled_rejected": policy_gate_ok,
+        "missing_pop_rejected": missing_pop_rejected,
+        "machine_approver_rejected": machine_approver_rejected,
+        "cross_member_remove_rejected": cross_member_remove_rejected,
+        "rollback_rejected": rollback_rejected,
         "head_hash": verified.head_hash,
-        "live_key_count": verified.live_keys.len(),
+        "live_key_count": verified.live_key_count(),
         "verdict": if all_ok { "VERIFIED" } else { "FAILED" },
     });
     if as_json {
@@ -916,7 +1029,8 @@ fn run_enroll_self_built(
     as_json: bool,
 ) {
     let raw = std::fs::read_to_string(&chain_path).expect("read trust_chain JSON");
-    let mut entries: Vec<ChainEntry> = serde_json::from_str(&raw).expect("parse trust_chain JSON");
+    let mut entries: Vec<Envelope<ChainEntry>> =
+        serde_json::from_str(&raw).expect("parse canonical steery.trust.v1 trust_chain JSON");
     let before = VerifiedChain::verify(
         &entries,
         workspace_id,
@@ -929,29 +1043,40 @@ fn run_enroll_self_built(
         .decode(&approver_priv_b64)
         .expect("decode approver private key base64url");
     let approver_sk = SigningKey::from_slice(&priv_bytes).expect("parse P-256 private scalar");
+    let approver_pk_b64 = encode_uncompressed_p256_pub(&approver_sk);
+    if !approver_key_id.is_empty()
+        && let Some(device) = before.chain.device(&approver_pk_b64)
+        && let Some(label) = device.label.as_deref()
+        && approver_key_id != approver_pk_b64
+        && approver_key_id != label
+        && approver_key_id != device.signer.to_string()
+    {
+        panic!("approver private key does not match --approver-key-id `{approver_key_id}`");
+    }
 
     let new_sk = generate_p256_key();
-    let new_pk_b64 = URL_SAFE_NO_PAD.encode(new_sk.verifying_key().to_sec1_bytes());
+    let new_pk_b64 = encode_uncompressed_p256_pub(&new_sk);
     let new_sk_b64 = URL_SAFE_NO_PAD.encode(new_sk.to_bytes());
+    let signer_id = Uuid::now_v7();
 
-    let mut entry = ChainEntry {
-        v: CHAIN_VERSION,
-        prev_head: before.head_hash.clone(),
-        body: ChainEntryBody::DeviceAdded {
+    let mut entry = Envelope::new(
+        ChainEntry::DeviceAdded {
             member: member_id,
-            key_id: device_key_id.clone(),
-            public_key_sec1_b64: new_pk_b64.clone(),
-            level: KeyLevel::Member,
-            class: DeviceClass::SelfBuiltDevice,
+            keys: vec![Key {
+                signer: signer_id,
+                key: new_pk_b64.clone(),
+                level: Level::Member,
+                seal: None,
+                label: Some(device_key_id.clone()),
+            }],
         },
-        signatures: vec![],
-    };
-    entry
-        .signatures
-        .push(entry.sign_for_key(&approver_key_id, &approver_sk));
-    entry
-        .signatures
-        .push(entry.sign_for_key(&device_key_id, &new_sk));
+        Level::Member,
+        before.head_hash.clone(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    entry.sign(&approver_sk);
+    entry.sign(&new_sk);
     entries.push(entry);
 
     let after = VerifiedChain::verify(
@@ -960,7 +1085,7 @@ fn run_enroll_self_built(
         Some(&before.genesis_hash),
         Some(&before.head_hash),
     )
-    .expect("verify updated trust_chain with self_built_device");
+    .expect("verify updated canonical steery.trust.v1 trust_chain");
 
     if let Some(dest) = out_path {
         std::fs::write(&dest, serde_json::to_string_pretty(&entries).unwrap())
@@ -969,13 +1094,15 @@ fn run_enroll_self_built(
 
     let report = serde_json::json!({
         "verdict": "ENROLLED",
+        "format": "steery.trust.v1",
         "device_class": "self_built_device",
+        "device_signer_id": signer_id,
         "device_key_id": device_key_id,
         "device_public_key_sec1_b64": new_pk_b64,
         "device_private_key_b64": new_sk_b64,
         "workspace_id": after.workspace_id,
         "new_head_hash": after.head_hash,
-        "live_key_count": after.live_keys.len(),
+        "live_key_count": after.live_key_count(),
     });
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -2156,26 +2283,47 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         canary_hits += raw_text.matches(&canary).count();
         secret_hits += raw_text.matches(&secret_token).count();
 
-        // Parse the transmitted HTTP body and prove AES-256-GCM round-trip decryption recovers
-        // both the exact canary AND the Guard-resolved secret_handle value.
+        // Parse the transmitted HTTP body and prove canonical steery:zk:v2 TrustEnvelope
+        // AES-256-GCM round-trip decryption recovers both the exact canary AND the resolved secret.
         if let Some((_, body_str)) = raw_text.split_once("\r\n\r\n")
             && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
             && let Some(env_val) = parsed["body"]["envelope"].as_object()
-            && parsed["body"]["$steery_zk"] == 2
-            && let Ok(env) =
-                serde_json::from_value::<GuardEnvelope>(serde_json::Value::Object(env_val.clone()))
-            && let Ok(plain_bytes) = env.open(&root, "guard_field:cards.put:body")
+            && parsed["body"][ZK_RESOURCE_MARKER] == TRUST_ENVELOPE_V2
+            && let Ok(env) = serde_json::from_value::<TrustEnvelope<serde_json::Value>>(
+                serde_json::Value::Object(env_val.clone()),
+            )
+            && let Ok(plain_bytes) = open_workspace_envelope(
+                &env,
+                &root,
+                workspace_id,
+                epoch,
+                "guard_field:cards.put:body",
+            )
             && let Ok(plain_val) = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
             && let Some(sec_env_val) = parsed["secret_note"]["envelope"].as_object()
-            && parsed["secret_note"]["$steery_zk"] == 2
-            && let Ok(sec_env) = serde_json::from_value::<GuardEnvelope>(serde_json::Value::Object(
-                sec_env_val.clone(),
-            ))
-            && let Ok(sec_bytes) = sec_env.open(&root, "guard_field:cards.put:secret_note")
+            && parsed["secret_note"][ZK_RESOURCE_MARKER] == TRUST_ENVELOPE_V2
+            && let Ok(sec_env) = serde_json::from_value::<TrustEnvelope<serde_json::Value>>(
+                serde_json::Value::Object(sec_env_val.clone()),
+            )
+            && let Ok(sec_bytes) = open_workspace_envelope(
+                &sec_env,
+                &root,
+                workspace_id,
+                epoch,
+                "guard_field:cards.put:secret_note",
+            )
             && let Ok(sec_val) = serde_json::from_slice::<serde_json::Value>(&sec_bytes)
         {
+            let text_roundtrip =
+                seal_workspace_text(&root, workspace_id, epoch, "", "log_line", &canary)
+                    .ok()
+                    .and_then(|sealed| {
+                        open_workspace_text(&sealed, &root, workspace_id, epoch, "log_line").ok()
+                    })
+                    .is_some_and(|opened| opened.as_str() == canary);
             roundtrip_decrypted_ok = plain_val == serde_json::json!(canary)
-                && sec_val == serde_json::json!(secret_token);
+                && sec_val == serde_json::json!(secret_token)
+                && text_roundtrip;
         }
     }
 
@@ -2581,8 +2729,11 @@ fn verify_card_answer_egress_hardening(
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use p256::ecdsa::{Signature, SigningKey, signature::Signer, signature::Verifier};
-    use steery_guard_core::chain::{ChainEntry, ChainEntryBody, VerifiedChain};
-    use steery_guard_core::crypto::GuardEnvelope;
+    use steery_guard_core::chain::{ChainEntry, Envelope, Key, Level, Timestamp, VerifiedChain};
+    use steery_guard_core::crypto::{
+        TRUST_ENVELOPE_V2, TrustEnvelope, ZK_RESOURCE_MARKER, open_workspace_envelope,
+        seal_workspace_envelope,
+    };
     use steery_guard_core::egress::{
         CardAnswerBody, CardAnswerFile, CardResponseBody, CardResponseEnvelope, CardResponseLevel,
         CardResponseSignature, CardResponseStance, GuardEgressGate, SealCardAnswerRequest,
@@ -2601,21 +2752,25 @@ fn verify_card_answer_egress_hardening(
     let rogue_vk = *rogue_sk.verifying_key();
     let rogue_pub_b64 = URL_SAFE_NO_PAD.encode(rogue_vk.to_sec1_point(false).as_bytes());
 
-    // Build a real VerifiedChain authorizing trusted_vk at Member level.
-    let mut genesis = ChainEntry {
-        v: 1,
-        prev_head: String::new(),
-        body: ChainEntryBody::Genesis {
-            workspace_id,
+    // Build a real canonical steery.trust.v1 VerifiedChain authorizing trusted_vk at Member level.
+    let mut genesis = Envelope::new(
+        ChainEntry::Genesis {
+            workspace: workspace_id,
             creator: member_id,
-            key_id: "member-hw-1".into(),
-            public_key_sec1_b64: trusted_pub_b64.clone(),
-            allow_self_built_devices: false,
+            keys: vec![Key {
+                signer: signer_id,
+                key: trusted_pub_b64.clone(),
+                level: Level::Member,
+                seal: None,
+                label: Some("member-hw-1".into()),
+            }],
         },
-        signatures: vec![],
-    };
-    let g_sig = genesis.sign_for_key("member-hw-1", &trusted_sk);
-    genesis.signatures.push(g_sig);
+        Level::Member,
+        String::new(),
+        Timestamp::now(),
+        Uuid::now_v7(),
+    );
+    genesis.sign(&trusted_sk);
     let verified_chain =
         VerifiedChain::verify(&[genesis], workspace_id, None, None).expect("genesis verifies");
     let chain_head = verified_chain.head_hash.clone();
@@ -2766,9 +2921,18 @@ fn verify_card_answer_egress_hardening(
     let wire_secret_roundtrip = {
         let env_val =
             &valid_prepared.arguments["response"]["answer"]["values"]["api_secret"]["envelope"];
-        serde_json::from_value::<GuardEnvelope>(env_val.clone())
+        serde_json::from_value::<TrustEnvelope<serde_json::Value>>(env_val.clone())
             .ok()
-            .and_then(|e| e.open(root, "guard_field:cards.answer:api_secret").ok())
+            .and_then(|e| {
+                open_workspace_envelope(
+                    &e,
+                    root,
+                    workspace_id,
+                    epoch,
+                    "guard_field:cards.answer:api_secret",
+                )
+                .ok()
+            })
             .and_then(|pt| serde_json::from_slice::<String>(&pt).ok())
             .is_some_and(|s| s == secret_token)
     };
@@ -3035,11 +3199,13 @@ fn verify_card_answer_egress_hardening(
     let direct_long_key_answer = CardAnswerBody {
         values: {
             let kind = format!("guard_field:cards.answer:{long_card_key}");
-            let env = GuardEnvelope::seal(root, workspace_id, epoch, &kind, b"\"x\"").unwrap();
+            let env =
+                seal_workspace_envelope(root, workspace_id, epoch, &chain_head, &kind, b"\"x\"")
+                    .unwrap();
             let mut m = serde_json::Map::new();
             m.insert(
                 long_card_key,
-                serde_json::json!({ "$steery_zk": 2, "envelope": env }),
+                serde_json::json!({ ZK_RESOURCE_MARKER: TRUST_ENVELOPE_V2, "envelope": env }),
             );
             m
         },
@@ -3065,8 +3231,19 @@ fn verify_card_answer_egress_hardening(
             .map(|i| {
                 let k = format!("f_{i}");
                 let kind = format!("guard_field:cards.answer:{k}");
-                let env = GuardEnvelope::seal(root, workspace_id, epoch, &kind, b"\"x\"").unwrap();
-                (k, serde_json::json!({ "$steery_zk": 2, "envelope": env }))
+                let env = seal_workspace_envelope(
+                    root,
+                    workspace_id,
+                    epoch,
+                    &chain_head,
+                    &kind,
+                    b"\"x\"",
+                )
+                .unwrap();
+                (
+                    k,
+                    serde_json::json!({ ZK_RESOURCE_MARKER: TRUST_ENVELOPE_V2, "envelope": env }),
+                )
             })
             .collect(),
         payload: None,

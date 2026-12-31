@@ -17,7 +17,7 @@ use steery_guard_ipc::{ErrorCode, GuardMode, NetCatalogCall, TargetRole};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::chain::{ChainEntry, VerifiedChain};
+use crate::chain::{ChainEntry, Envelope, VerifiedChain};
 use crate::confinement::verify_peer_confinement;
 use crate::crypto::RootKey;
 use crate::egress::{
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn steery_guard_verify_chain_json(
             uuid::Uuid::parse_str(&ws_raw).map_err(|e| format!("invalid workspace UUID: {e}"))?;
         let genesis = cstr_opt(pinned_genesis)?;
         let head = cstr_opt(pinned_head)?;
-        let entries: Vec<ChainEntry> =
+        let entries: Vec<Envelope<ChainEntry>> =
             serde_json::from_str(&raw).map_err(|e| format!("invalid entries JSON: {e}"))?;
         let verified =
             VerifiedChain::verify(&entries, expected_ws, genesis.as_deref(), head.as_deref())
@@ -59,8 +59,7 @@ pub unsafe extern "C" fn steery_guard_verify_chain_json(
             "workspace_id": verified.workspace_id,
             "genesis_hash": verified.genesis_hash,
             "head_hash": verified.head_hash,
-            "allow_self_built_devices": verified.allow_self_built_devices,
-            "live_key_count": verified.live_keys.len(),
+            "live_key_count": verified.live_key_count(),
         }))
     })();
     into_c_string(match res {
@@ -449,7 +448,7 @@ pub unsafe extern "C" fn steery_guard_egress_set_verified_chain_json(
             Uuid::parse_str(&ws_raw).map_err(|e| format!("invalid workspace UUID: {e}"))?;
         let genesis = cstr_opt(pinned_genesis)?;
         let head = cstr_opt(pinned_head)?;
-        let entries: Vec<ChainEntry> =
+        let entries: Vec<Envelope<ChainEntry>> =
             serde_json::from_str(&raw).map_err(|e| format!("invalid entries JSON: {e}"))?;
         let verified =
             VerifiedChain::verify(&entries, expected_ws, genesis.as_deref(), head.as_deref())
@@ -459,8 +458,7 @@ pub unsafe extern "C" fn steery_guard_egress_set_verified_chain_json(
             "workspace_id": verified.workspace_id,
             "genesis_hash": verified.genesis_hash,
             "head_hash": verified.head_hash,
-            "allow_self_built_devices": verified.allow_self_built_devices,
-            "live_key_count": verified.live_keys.len(),
+            "live_key_count": verified.live_key_count(),
         });
         let mut gate = h.0.lock().unwrap_or_else(|e| e.into_inner());
         gate.set_verified_chain(verified);

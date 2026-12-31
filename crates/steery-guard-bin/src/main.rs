@@ -3019,10 +3019,10 @@ fn verify_card_answer_egress_hardening(
     // 13. CardAnswerBody.files MUST cap at MAX_CARD_ANSWER_FILES (32), reject 33 files and control chars,
     //     while accepting 32 valid files alongside a valid Member-level payload_signature.
     let make_file = |idx: usize| -> CardAnswerFile {
-        let digest = hex::encode(Sha256::digest(format!("file-{idx}").as_bytes()));
+        let file_hash = hex::encode(Sha256::digest(format!("file-{idx}").as_bytes()));
         CardAnswerFile {
-            id: format!("sha256-{digest}"),
-            sha256: digest,
+            id: format!("sha256-{file_hash}"),
+            sha256: file_hash,
             media_type: "application/octet-stream".into(),
             name: format!("attachment-{idx}.bin"),
         }

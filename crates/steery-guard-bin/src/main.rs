@@ -2852,54 +2852,167 @@ fn verify_card_for_answer_derivation() -> bool {
 fn verify_binary_pin_hardening() -> bool {
     use steery_guard_core::confinement::BinaryPin;
 
-    let reject_not_set = router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
-        path: PathBuf::from("/bin/echo"),
-        team_id: "not set".into(),
-    })
-    .is_err();
+    let reject_invalid_team_ids = [
+        "not set",
+        "",
+        "APPLE1234",
+        "apple12345",
+        "APPLE12345\n",
+        "APPLE12345\" or true or \"",
+    ]
+    .iter()
+    .all(|bad_team| {
+        router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+            path: PathBuf::from("/bin/echo"),
+            team_id: (*bad_team).into(),
+        })
+        .is_err()
+    });
 
     #[cfg(target_os = "macos")]
     let platform_ok = {
-        let tmp = std::env::temp_dir().join(format!("steery-guard-tamper-{}", Uuid::now_v7()));
-        let tampered_rejected = if let Ok(mut data) = std::fs::read("/bin/echo") {
-            if data.len() > 4096 {
-                data[4096] ^= 0xff;
-            }
-            let wrote = std::fs::write(&tmp, &data).is_ok();
-            let res = if wrote {
-                router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
-                    path: tmp.clone(),
-                    team_id: "APPLE00001".into(),
-                })
-                .is_err()
+        use std::os::unix::fs::symlink;
+        use std::process::{Command, Stdio};
+
+        let base_tmp = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| PathBuf::from("/private/tmp"));
+        let probe_dir = base_tmp.join(format!("steery-guard-pin-audit-{}", Uuid::now_v7()));
+        let created = std::fs::create_dir_all(&probe_dir).is_ok();
+        let res = if created {
+            let echo_bytes = std::fs::read("/bin/echo").ok();
+
+            let tampered_rejected = if let Some(mut data) = echo_bytes.clone() {
+                if data.len() > 4096 {
+                    data[4096] ^= 0xff;
+                }
+                let tampered_path = probe_dir.join("tampered-echo");
+                std::fs::write(&tampered_path, &data).is_ok()
+                    && router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                        path: tampered_path,
+                        team_id: "APPLE00001".into(),
+                    })
+                    .is_err()
             } else {
                 false
             };
-            let _ = std::fs::remove_file(&tmp);
-            res
+
+            let adhoc_identifier_spoof_rejected = if let Some(data) = echo_bytes.as_ref() {
+                let spoof_path = probe_dir.join("adhoc-id-spoof");
+                let signed = std::fs::write(&spoof_path, data).is_ok()
+                    && std::fs::set_permissions(
+                        &spoof_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .is_ok()
+                    && Command::new("/usr/bin/codesign")
+                        .env_clear()
+                        .args([
+                            "-f",
+                            "-s",
+                            "-",
+                            "-i",
+                            "com.evil.app\nTeamIdentifier=APPLE12345\nfoo",
+                            "--",
+                        ])
+                        .arg(&spoof_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                signed
+                    && router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                        path: spoof_path,
+                        team_id: "APPLE12345".into(),
+                    })
+                    .is_err()
+            } else {
+                false
+            };
+
+            let adhoc_path_spoof_rejected = if let Some(data) = echo_bytes.as_ref() {
+                let spoof_path = probe_dir.join("evil\nTeamIdentifier=APPLE12345\nbin");
+                let signed = std::fs::write(&spoof_path, data).is_ok()
+                    && std::fs::set_permissions(
+                        &spoof_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .is_ok()
+                    && Command::new("/usr/bin/codesign")
+                        .env_clear()
+                        .args(["-f", "-s", "-", "--"])
+                        .arg(&spoof_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                signed
+                    && router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                        path: spoof_path,
+                        team_id: "APPLE12345".into(),
+                    })
+                    .is_err()
+            } else {
+                false
+            };
+
+            let apple_system_no_ou_rejected =
+                router::verify_binary_pin(&BinaryPin::MacPathAndTeamId {
+                    path: PathBuf::from("/bin/echo"),
+                    team_id: "APPLE12345".into(),
+                })
+                .is_err();
+
+            let real_subdir = probe_dir.join("real");
+            let sym_subdir = probe_dir.join("sym");
+            let sha_tmp = real_subdir.join("steery-guard-sha");
+            let sha_file_sym = real_subdir.join("steery-guard-sha-link");
+            let payload = b"steery-guard-pin-probe";
+            let sha_and_nofollow_any_ok = if std::fs::create_dir_all(&real_subdir).is_ok()
+                && std::fs::write(&sha_tmp, payload).is_ok()
+                && symlink(&real_subdir, &sym_subdir).is_ok()
+                && symlink(&sha_tmp, &sha_file_sym).is_ok()
+            {
+                let expected = hex::encode(Sha256::digest(payload));
+                let good = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                    path: sha_tmp.clone(),
+                    sha256_hex: expected.clone(),
+                })
+                .is_ok();
+                let bad = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                    path: sha_tmp,
+                    sha256_hex: "0".repeat(64),
+                })
+                .is_err();
+                let parent_symlink_rejected =
+                    router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                        path: sym_subdir.join("steery-guard-sha"),
+                        sha256_hex: expected.clone(),
+                    })
+                    .is_err();
+                let leaf_symlink_rejected = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
+                    path: sha_file_sym,
+                    sha256_hex: expected,
+                })
+                .is_err();
+                good && bad && parent_symlink_rejected && leaf_symlink_rejected
+            } else {
+                false
+            };
+
+            tampered_rejected
+                && adhoc_identifier_spoof_rejected
+                && adhoc_path_spoof_rejected
+                && apple_system_no_ou_rejected
+                && sha_and_nofollow_any_ok
         } else {
             false
         };
-        let sha_tmp = std::env::temp_dir().join(format!("steery-guard-sha-{}", Uuid::now_v7()));
-        let payload = b"steery-guard-pin-probe";
-        let sha_ok = if std::fs::write(&sha_tmp, payload).is_ok() {
-            let expected = hex::encode(Sha256::digest(payload));
-            let good = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
-                path: sha_tmp.clone(),
-                sha256_hex: expected,
-            })
-            .is_ok();
-            let bad = router::verify_binary_pin(&BinaryPin::PathAndSha256 {
-                path: sha_tmp.clone(),
-                sha256_hex: "0".repeat(64),
-            })
-            .is_err();
-            let _ = std::fs::remove_file(&sha_tmp);
-            good && bad
-        } else {
-            false
-        };
-        tampered_rejected && sha_ok
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        res
     };
 
     #[cfg(not(target_os = "macos"))]
@@ -2919,7 +3032,7 @@ fn verify_binary_pin_hardening() -> bool {
         res
     };
 
-    reject_not_set && platform_ok
+    reject_invalid_team_ids && platform_ok
 }
 
 #[cfg(target_os = "macos")]

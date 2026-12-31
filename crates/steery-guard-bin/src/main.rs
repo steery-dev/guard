@@ -1434,7 +1434,44 @@ fn verify_open_url_spoofed_source_hardening() -> bool {
         EnvelopePayload::Error { ref body, .. } if body.code == ErrorCode::UnknownUrlCancelled
     );
 
-    spoofed_blocked && verified_allowed && tampered_blocked && strict_blocked
+    // Verify UrlPolicy invariants: shortened-link fragment/query/control-char rejection and FIFO cap.
+    let mut policy = steery_guard_ipc::url_policy::UrlPolicy::default();
+    policy.record_guard_decrypted_url("https://GitHub.com/steery-dev/guard/pull/42");
+    let policy_invariants_ok = matches!(
+        policy.evaluate("https://github.com/steery-dev/guard", false),
+        steery_guard_ipc::url_policy::UrlDecision::Allow { .. }
+    ) && matches!(
+        policy.evaluate("https://github.com/steery-dev/guard#secret=1", false),
+        steery_guard_ipc::url_policy::UrlDecision::PromptFullUrl { .. }
+    ) && matches!(
+        policy.evaluate("https://github.com/steery-dev/guard\n", false),
+        steery_guard_ipc::url_policy::UrlDecision::Deny { .. }
+    ) && matches!(
+        policy.evaluate(
+            "x-apple.systempreferences:com.apple.preference.security",
+            false
+        ),
+        steery_guard_ipc::url_policy::UrlDecision::PromptFullUrl { .. }
+    ) && policy
+        .is_guard_verified_url("https://github.com/steery-dev/guard/pull/42")
+        && !policy.is_guard_verified_url("https://github.com/steery-dev/guard/pull/42#frag");
+
+    for i in 0..steery_guard_ipc::url_policy::MAX_VERIFIED_URLS {
+        policy.record_guard_decrypted_url(&format!("https://example.com/item/{i}"));
+    }
+    let fifo_evicted_ok = !policy
+        .is_guard_verified_url("https://github.com/steery-dev/guard/pull/42")
+        && policy.is_guard_verified_url(&format!(
+            "https://example.com/item/{}",
+            steery_guard_ipc::url_policy::MAX_VERIFIED_URLS - 1
+        ));
+
+    spoofed_blocked
+        && verified_allowed
+        && tampered_blocked
+        && strict_blocked
+        && policy_invariants_ok
+        && fifo_evicted_ok
 }
 
 fn run_audit(live: bool, as_json: bool) {

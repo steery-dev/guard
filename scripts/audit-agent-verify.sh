@@ -153,13 +153,13 @@ fi
 #       allowedSystemOwners) and excludes ONLY targetWindowNumber (never skipping all ownerPID == selfPID).
 WATCHDOG_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/WindowOverlapWatchdog.swift"
 if [ -f "$WATCHDOG_SWIFT" ]; then
-  if grep -Fq "allowedSystemOwners" "$WATCHDOG_SWIFT" \
-    || grep -Fq "ownerPID == selfPID" "$WATCHDOG_SWIFT" \
-    || ! grep -Fq "Darwin.proc_pidpath" "$WATCHDOG_SWIFT" \
-    || ! grep -Fq "allowedSystemExecutablePaths" "$WATCHDOG_SWIFT" \
-    || ! grep -Fq "isVerifiedSystemOwner" "$WATCHDOG_SWIFT" \
-    || ! grep -Fq "targetWindowNumber" "$WATCHDOG_SWIFT" \
-    || ! grep -Fq "findOverlappingHit" "$WATCHDOG_SWIFT"; then
+  if grep -F "allowedSystemOwners" "$WATCHDOG_SWIFT" >/dev/null \
+    || grep -F "ownerPID == selfPID" "$WATCHDOG_SWIFT" >/dev/null \
+    || ! grep -F "Darwin.proc_pidpath" "$WATCHDOG_SWIFT" >/dev/null \
+    || ! grep -F "allowedSystemExecutablePaths" "$WATCHDOG_SWIFT" >/dev/null \
+    || ! grep -F "isVerifiedSystemOwner" "$WATCHDOG_SWIFT" >/dev/null \
+    || ! grep -F "targetWindowNumber" "$WATCHDOG_SWIFT" >/dev/null \
+    || ! grep -F "findOverlappingHit" "$WATCHDOG_SWIFT" >/dev/null; then
     STATIC_OK=false
     STATIC_NOTES+=("WindowOverlapWatchdog must reject string-only allowedSystemOwners, avoid ownerPID == selfPID skips, and verify system owners via Darwin.proc_pidpath while excluding only targetWindowNumber")
   fi
@@ -172,10 +172,10 @@ UPDATE_SHEET_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/GuardUpdateApprovalSheet.sw
 SHEET_GATE_SWIFT="$SWIFT_PKG/Sources/SteeryGuardUI/GuardInteractiveSheetGate.swift"
 if [ -f "$TOUCHID_SWIFT" ]; then
   if [ ! -f "$SHEET_GATE_SWIFT" ] \
-    || ! grep -Fq "sheetGate.tryAcquire(.touchID)" "$TOUCHID_SWIFT" \
-    || ! grep -Fq "sheetGate.tryAcquire(.secretEntry)" "$SECRET_PANEL_SWIFT" \
-    || ! grep -Fq "sheetGate.tryAcquire(.urlConsent)" "$URL_CONSENT_SWIFT" \
-    || ! grep -Fq "sheetGate.tryAcquire(.updateApproval)" "$UPDATE_SHEET_SWIFT"; then
+    || ! grep -F "sheetGate.tryAcquire(.touchID)" "$TOUCHID_SWIFT" >/dev/null \
+    || ! grep -F "sheetGate.tryAcquire(.secretEntry)" "$SECRET_PANEL_SWIFT" >/dev/null \
+    || ! grep -F "sheetGate.tryAcquire(.urlConsent)" "$URL_CONSENT_SWIFT" >/dev/null \
+    || ! grep -F "sheetGate.tryAcquire(.updateApproval)" "$UPDATE_SHEET_SWIFT" >/dev/null; then
     STATIC_OK=false
     STATIC_NOTES+=("Guard interactive sheets must enforce shared GuardInteractiveSheetGate single-flight serialization")
   fi

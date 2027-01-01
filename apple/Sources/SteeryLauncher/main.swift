@@ -27,6 +27,7 @@ private func c_sandbox_free_error(_ errorbuf: UnsafeMutablePointer<CChar>)
 struct SteeryLauncherMain {
     static func main() {
         let args = CommandLine.arguments
+        let inheritedIPCFD = argValue("--ipc-fd", in: args).flatMap { Int32($0) }
         let socketPath = argValue("--socket", in: args)
             ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/steery/run/guard.sock"
         let profilePath = argValue("--profile", in: args)
@@ -51,9 +52,24 @@ struct SteeryLauncherMain {
         }
         let profileHash = SHA256.hash(data: Data(profileText.utf8)).map { String(format: "%02x", $0) }.joined()
 
-        guard let sockFD = try? GuardIpcTransport.connectUnixSocket(path: socketPath), sockFD >= 0 else {
-            fputs("SteeryLauncher: cannot connect to SteeryGuard socket at \(socketPath)\n", stderr)
-            _exit(71)
+        let sockFD: Int32
+        if let fd = inheritedIPCFD {
+            var sa = sockaddr()
+            var saLen = socklen_t(MemoryLayout<sockaddr>.size)
+            guard fd >= 3,
+                  Darwin.fcntl(fd, F_GETFD) >= 0,
+                  Darwin.getsockname(fd, &sa, &saLen) == 0,
+                  sa.sa_family == sa_family_t(AF_UNIX) else {
+                fputs("SteeryLauncher: invalid inherited --ipc-fd \(fd)\n", stderr)
+                _exit(71)
+            }
+            sockFD = fd
+        } else {
+            guard let connectedFD = try? GuardIpcTransport.connectUnixSocket(path: socketPath), connectedFD >= 0 else {
+                fputs("SteeryLauncher: cannot connect to SteeryGuard socket at \(socketPath)\n", stderr)
+                _exit(71)
+            }
+            sockFD = connectedFD
         }
 
         // Move connected Guard IPC socket onto FD 3 safely (avoid closing if sockFD == 3).

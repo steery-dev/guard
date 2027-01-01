@@ -77,6 +77,11 @@ build_once() {
   )
 
   cp "$target_dir/$profile_subdir/steery-guard" "$dest_dir/steery-guard"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    # Sign self-built Guard with Hardened Runtime (CS_RUNTIME|CS_ENFORCEMENT|CS_KILL) so
+    # DYLD_INSERT_LIBRARIES is blocked by the kernel; hash_file strips LC_CODE_SIGNATURE for determinism.
+    codesign --force --sign - --options runtime "$dest_dir/steery-guard" >/dev/null 2>&1
+  fi
   cp "$target_dir/$profile_subdir/libsteery_guard_core.a" "$dest_dir/libsteery_guard_core.a"
 
   if [ "$WITH_MAC" = "1" ] && [ "$(uname -s)" = "Darwin" ] && [ -n "$SWIFT_PKG" ]; then
@@ -110,7 +115,7 @@ build_once() {
             ;;
         esac
       done < <(otool -l "$dest_dir/$b" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
-      codesign --force --sign - "$dest_dir/$b" >/dev/null 2>&1
+      codesign --force --sign - --options runtime "$dest_dir/$b" >/dev/null 2>&1
     done
   fi
 }

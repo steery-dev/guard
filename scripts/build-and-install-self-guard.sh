@@ -136,8 +136,11 @@ ENT
 ENT
   fi
 
-  codesign --force --sign "$SIGN_IDENTITY" --entitlements "$WORK/webhost.entitlements" "$WEB_APP"
-  codesign --force --sign "$SIGN_IDENTITY" --entitlements "$WORK/guard.entitlements" "$APP"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime "$INSTALL_DIR/bin/steery-guard"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime "$APP/Contents/MacOS/SteeryLauncher"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime "$APP/Contents/MacOS/steery-guard"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$WORK/webhost.entitlements" "$WEB_APP"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$WORK/guard.entitlements" "$APP"
   codesign --verify --deep --strict "$APP"
 
   "$ROOT/scripts/verify-macos-macho.sh" "$APP"

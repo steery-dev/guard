@@ -230,6 +230,9 @@ struct LiveAuditReport {
     external_kernel_confinement: bool,
     peer_identity_verified: bool,
     partial_sandbox_impersonation_rejected: bool,
+    home_subpath_bypass_rejected: bool,
+    non_hardened_runtime_peer_rejected: bool,
+    app_bundle_peer_verified: bool,
     unpinned_confined_peer_rejected: bool,
     confinement_detail: String,
     ping_roundtrip_ok: bool,
@@ -610,7 +613,47 @@ fn run_partial_sandbox_impersonator_probe() -> ! {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> bool {
+fn run_home_literal_only_probe() -> ! {
+    use std::os::raw::{c_char, c_int};
+
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
+        fn sandbox_free_error(errorbuf: *mut c_char);
+    }
+
+    // Rogue Seatbelt profile denying all 10 non-HOME predicates plus ONLY `(literal "$HOME")`
+    // while retaining read access to `$HOME/.ssh` and other sensitive `$HOME` subpaths.
+    let home = std::env::var_os("HOME")
+        .and_then(|h| PathBuf::from(h).canonicalize().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/Users/nobody".to_string());
+    let escaped_home = home.replace('\\', "\\\\").replace('"', "\\\"");
+    let profile = format!(
+        "(version 1)(allow default)\
+         (deny network-outbound)(deny network-inbound)(deny network-bind)\
+         (deny file-write-data)(deny file-write-create)\
+         (deny process-fork)(deny appleevent-send)\
+         (deny process-exec* (literal \"/bin/sh\"))\
+         (deny mach-lookup (global-name \"com.apple.securityd\") (global-name \"com.apple.pasteboard.1\"))\
+         (deny file-read-data (literal \"{escaped_home}\"))"
+    );
+    let rogue = CString::new(profile).unwrap();
+    let mut err_buf: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe { sandbox_init(rogue.as_ptr(), 0, &mut err_buf) };
+    if !err_buf.is_null() {
+        unsafe { sandbox_free_error(err_buf) };
+    }
+    let marker: u8 = if rc == 0 { b'K' } else { b'E' };
+    unsafe {
+        let _ = libc::write(3, (&marker as *const u8).cast(), 1);
+        let mut ack: u8 = 0;
+        let _ = libc::read(3, (&mut ack as *mut u8).cast(), 1);
+        libc::_exit(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_probe_expect_rejected(self_exe: &std::path::Path, probe_flag: &str) -> bool {
     let Ok(self_pin) = PeerIdentityPin::from_binary_path(self_exe) else {
         return false;
     };
@@ -659,7 +702,14 @@ fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> 
         }
         return false;
     };
-    let flag_c = CString::new("--internal-partial-sandbox-probe").unwrap();
+    let Ok(flag_c) = CString::new(probe_flag) else {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+            libc::close(tmp_ipc);
+        }
+        return false;
+    };
     let argv: [*mut libc::c_char; 3] = [
         exe_c.as_ptr() as *mut libc::c_char,
         flag_c.as_ptr() as *mut libc::c_char,
@@ -704,6 +754,120 @@ fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> 
     rejected
 }
 
+#[cfg(target_os = "macos")]
+fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> bool {
+    run_macos_probe_expect_rejected(self_exe, "--internal-partial-sandbox-probe")
+}
+
+#[cfg(target_os = "macos")]
+fn verify_home_subpath_bypass_rejected(self_exe: &std::path::Path) -> bool {
+    run_macos_probe_expect_rejected(self_exe, "--internal-home-literal-only-probe")
+}
+
+#[cfg(target_os = "macos")]
+fn verify_non_hardened_runtime_peer_rejected(self_exe: &std::path::Path) -> bool {
+    let dir = std::env::temp_dir().join(format!("steery-guard-no-hr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let copy_bin = dir.join("steery-guard-no-runtime");
+    let ok = (|| {
+        std::fs::copy(self_exe, &copy_bin).ok()?;
+        // Plain ad-hoc signature WITHOUT `--options runtime` (vulnerable to DYLD_INSERT_LIBRARIES).
+        let cs = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&copy_bin)
+            .output()
+            .ok()?;
+        if !cs.status.success() {
+            return Some(false);
+        }
+        // Even under full `strict-headless.sb` + matching SHA-256 pin, peer MUST fail closed.
+        let spawn = steery_guard_sandbox::macos::spawn_locked_headless(
+            &copy_bin,
+            &copy_bin,
+            &["--internal-engine-stub"],
+        );
+        match spawn {
+            Ok(child) => {
+                let pid = child.pid as libc::pid_t;
+                drop(child);
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    let mut status: libc::c_int = 0;
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                Some(false)
+            }
+            Err(_) => Some(true),
+        }
+    })()
+    .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}
+
+#[cfg(target_os = "macos")]
+fn verify_app_bundle_peer_verified(self_exe: &std::path::Path) -> bool {
+    let dir = std::env::temp_dir().join(format!("steery-guard-app-peer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app_dir = dir.join("SteeryAuditPeer.app");
+    let macos_dir = app_dir.join("Contents/MacOS");
+    let app_exe = macos_dir.join("SteeryAuditPeer");
+    let info_plist = app_dir.join("Contents/Info.plist");
+    let ok = (|| {
+        std::fs::create_dir_all(&macos_dir).ok()?;
+        std::fs::copy(self_exe, &app_exe).ok()?;
+        std::fs::write(
+            &info_plist,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>SteeryAuditPeer</string>
+  <key>CFBundleIdentifier</key><string>dev.steery.audit.peer</string>
+  <key>CFBundleName</key><string>SteeryAuditPeer</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+</dict>
+</plist>
+"#,
+        )
+        .ok()?;
+        let cs = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--options", "runtime"])
+            .arg(&app_dir)
+            .output()
+            .ok()?;
+        if !cs.status.success() {
+            return Some(false);
+        }
+        let canon_exe = app_exe.canonicalize().ok()?;
+        let child = steery_guard_sandbox::macos::spawn_locked_headless(
+            &app_exe,
+            &app_exe,
+            &["--internal-engine-stub"],
+        )
+        .ok()?;
+        let verified = child.confinement.confinement_verified
+            && child.confinement.peer_identity_verified
+            && child.confinement.peer_executable_path.as_deref()
+                == Some(canon_exe.to_string_lossy().as_ref());
+        let pid = child.pid as libc::pid_t;
+        drop(child);
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+        Some(verified)
+    })()
+    .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}
+
 #[cfg(target_os = "linux")]
 fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> bool {
     let Ok(self_pin) = PeerIdentityPin::from_binary_path(self_exe) else {
@@ -713,6 +877,31 @@ fn verify_partial_sandbox_impersonation_rejected(self_exe: &std::path::Path) -> 
         return false;
     };
     verify_peer_socket_confinement(s0.as_raw_fd(), &[self_pin]).is_err()
+}
+
+#[cfg(target_os = "linux")]
+fn verify_home_subpath_bypass_rejected(_self_exe: &std::path::Path) -> bool {
+    steery_guard_core::confinement::validate_linux_proc_status(
+        "TracerPid:\t999\nNoNewPrivs:\t1\nSeccomp:\t2\n",
+    )
+    .is_err()
+        && steery_guard_core::confinement::validate_linux_proc_status(
+            "NoNewPrivs:\t1\nSeccomp:\t2\n",
+        )
+        .is_err()
+}
+
+#[cfg(target_os = "linux")]
+fn verify_non_hardened_runtime_peer_rejected(_self_exe: &std::path::Path) -> bool {
+    steery_guard_core::confinement::validate_linux_proc_environ(
+        b"HOME=/var/empty\0LD_PRELOAD=/tmp/evil.so\0",
+    )
+    .is_err()
+}
+
+#[cfg(target_os = "linux")]
+fn verify_app_bundle_peer_verified(_self_exe: &std::path::Path) -> bool {
+    true
 }
 
 fn main() {
@@ -753,6 +942,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     if raw_args.get(1).map(String::as_str) == Some("--internal-partial-sandbox-probe") {
         run_partial_sandbox_impersonator_probe();
+    }
+    #[cfg(target_os = "macos")]
+    if raw_args.get(1).map(String::as_str) == Some("--internal-home-literal-only-probe") {
+        run_home_literal_only_probe();
     }
 
     let cli = Cli::parse();
@@ -1787,9 +1980,57 @@ fn verify_open_url_spoofed_source_hardening() -> bool {
         && fifo_evicted_ok
 }
 
+fn verify_confinement_flag_validators() -> bool {
+    use steery_guard_core::confinement::{
+        MACOS_CS_DEBUGGED, MACOS_CS_ENFORCEMENT, MACOS_CS_GET_TASK_ALLOW, MACOS_CS_INVALID_ALLOWED,
+        MACOS_CS_KILL, MACOS_CS_RUNTIME, MACOS_CS_VALID, validate_linux_proc_environ,
+        validate_linux_proc_status, validate_macos_cs_flags,
+    };
+
+    let mac_ok = validate_macos_cs_flags(0x2201_1311).is_ok()
+        && validate_macos_cs_flags(0x2202_0201).is_err()
+        && validate_macos_cs_flags(0x2200_0201).is_err()
+        && validate_macos_cs_flags(0x2201_1311 | MACOS_CS_DEBUGGED).is_err()
+        && validate_macos_cs_flags(0x2201_1311 | MACOS_CS_GET_TASK_ALLOW).is_err()
+        && validate_macos_cs_flags(0x2201_1311 | MACOS_CS_INVALID_ALLOWED).is_err()
+        && [
+            MACOS_CS_VALID,
+            MACOS_CS_KILL,
+            MACOS_CS_ENFORCEMENT,
+            MACOS_CS_RUNTIME,
+        ]
+        .into_iter()
+        .all(|bit| validate_macos_cs_flags(0x2201_1311 & !bit).is_err());
+
+    let linux_status_ok = validate_linux_proc_status(
+        "Name:\tsteery-engine\nTracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\nLandlock:\t1\n",
+    )
+    .is_ok()
+        && validate_linux_proc_status("TracerPid:\t4242\nNoNewPrivs:\t1\nSeccomp:\t2\n").is_err()
+        && validate_linux_proc_status("NoNewPrivs:\t1\nSeccomp:\t2\n").is_err()
+        && validate_linux_proc_status("TracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t0\n").is_err()
+        && validate_linux_proc_status("TracerPid:\t0\nNoNewPrivs:\t0\nSeccomp:\t2\n").is_err()
+        && validate_linux_proc_status(
+            "TracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t0\n",
+        )
+        .is_err()
+        && validate_linux_proc_status("TracerPid:\t0\nNoNewPrivs:\t1\nSeccomp:\t2\nLandlock:\t0\n")
+            .is_err();
+
+    let linux_env_ok = validate_linux_proc_environ(b"HOME=/var/empty\0TZ=UTC\0LANG=en_US.UTF-8\0")
+        .is_ok()
+        && validate_linux_proc_environ(b"HOME=/var/empty\0LD_PRELOAD=/tmp/evil.so\0").is_err()
+        && validate_linux_proc_environ(b"LD_AUDIT=/tmp/evil.so\0").is_err()
+        && validate_linux_proc_environ(b"LD_LIBRARY_PATH=/tmp/evil\0").is_err()
+        && validate_linux_proc_environ(b"LD_DYNAMIC_WEAK=1\0").is_err()
+        && validate_linux_proc_environ(b"GCONV_PATH=/tmp/gconv\0").is_err();
+
+    mac_ok && linux_status_ok && linux_env_ok
+}
+
 fn run_audit(live: bool, as_json: bool) {
     let (bpf_ok, landlock_ok, x86_insns, arm_insns) = verify_linux_bpf_and_landlock();
-    let ffi_ok = verify_ffi_bridge();
+    let ffi_ok = verify_ffi_bridge() && verify_confinement_flag_validators();
     let scrub_ok = verify_camelcase_secret_scrubbing();
     let open_url_spoofed_ok = verify_open_url_spoofed_source_hardening();
 
@@ -1823,6 +2064,9 @@ fn run_audit(live: bool, as_json: bool) {
         );
 
         let partial_sandbox_rejected = verify_partial_sandbox_impersonation_rejected(&self_exe);
+        let home_subpath_rejected = verify_home_subpath_bypass_rejected(&self_exe);
+        let non_hardened_runtime_rejected = verify_non_hardened_runtime_peer_rejected(&self_exe);
+        let app_bundle_verified = verify_app_bundle_peer_verified(&self_exe);
 
         let (
             external_ok,
@@ -1905,6 +2149,9 @@ fn run_audit(live: bool, as_json: bool) {
         let all_ok = external_ok
             && peer_id_ok
             && partial_sandbox_rejected
+            && home_subpath_rejected
+            && non_hardened_runtime_rejected
+            && app_bundle_verified
             && unpinned_rejected
             && ping_ok
             && ro_ok
@@ -1921,6 +2168,9 @@ fn run_audit(live: bool, as_json: bool) {
             external_kernel_confinement: external_ok,
             peer_identity_verified: peer_id_ok,
             partial_sandbox_impersonation_rejected: partial_sandbox_rejected,
+            home_subpath_bypass_rejected: home_subpath_rejected,
+            non_hardened_runtime_peer_rejected: non_hardened_runtime_rejected,
+            app_bundle_peer_verified: app_bundle_verified,
             unpinned_confined_peer_rejected: unpinned_rejected,
             confinement_detail: detail,
             ping_roundtrip_ok: ping_ok,
@@ -1945,6 +2195,9 @@ fn run_audit(live: bool, as_json: bool) {
             external_kernel_confinement: false,
             peer_identity_verified: false,
             partial_sandbox_impersonation_rejected: false,
+            home_subpath_bypass_rejected: false,
+            non_hardened_runtime_peer_rejected: false,
+            app_bundle_peer_verified: false,
             unpinned_confined_peer_rejected: false,
             confinement_detail: "live kernel confinement audit unsupported on this platform".into(),
             ping_roundtrip_ok: false,

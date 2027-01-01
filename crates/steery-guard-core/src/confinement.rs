@@ -361,11 +361,125 @@ pub struct ExternalConfinementReport {
     pub detail: String,
 }
 
+/// macOS dynamic code-signing status flags (`<System/sys/codesign.h>`).
+pub const MACOS_CS_VALID: u32 = 0x0000_0001;
+pub const MACOS_CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
+pub const MACOS_CS_INVALID_ALLOWED: u32 = 0x0000_0020;
+pub const MACOS_CS_KILL: u32 = 0x0000_0200;
+pub const MACOS_CS_ENFORCEMENT: u32 = 0x0000_1000;
+pub const MACOS_CS_RUNTIME: u32 = 0x0001_0000;
+pub const MACOS_CS_DEBUGGED: u32 = 0x1000_0000;
+
+/// Dynamic macOS CS flags required on every confined IPC peer.
+/// Blocks ad-hoc/linker-signed binaries lacking Hardened Runtime (`DYLD_INSERT_LIBRARIES`).
+pub const MACOS_REQUIRED_CS_FLAGS: u32 =
+    MACOS_CS_VALID | MACOS_CS_KILL | MACOS_CS_ENFORCEMENT | MACOS_CS_RUNTIME;
+
+/// Dynamic macOS CS flags that must never be set on a confined IPC peer.
+pub const MACOS_FORBIDDEN_CS_FLAGS: u32 =
+    MACOS_CS_DEBUGGED | MACOS_CS_GET_TASK_ALLOW | MACOS_CS_INVALID_ALLOWED;
+
+/// macOS entitlements that weaken Hardened Runtime or allow task/dylib injection.
+pub const MACOS_FORBIDDEN_PEER_ENTITLEMENTS: &[&str] = &[
+    "com.apple.security.get-task-allow",
+    "get-task-allow",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.debugger",
+];
+
+/// Validates kernel-reported macOS dynamic code-signing flags (`csops_audittoken` / `CS_OPS_STATUS`).
+pub fn validate_macos_cs_flags(flags: u32) -> Result<(), String> {
+    let missing = MACOS_REQUIRED_CS_FLAGS & !flags;
+    if missing != 0 {
+        return Err(format!(
+            "peer dynamic CS flags 0x{flags:08x} missing required bits 0x{missing:08x} (CS_VALID|CS_ENFORCEMENT|CS_KILL|CS_RUNTIME)"
+        ));
+    }
+    let forbidden = flags & MACOS_FORBIDDEN_CS_FLAGS;
+    if forbidden != 0 {
+        return Err(format!(
+            "peer dynamic CS flags 0x{flags:08x} carry forbidden bits 0x{forbidden:08x} (CS_DEBUGGED/CS_GET_TASK_ALLOW/CS_INVALID_ALLOWED)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates Linux `/proc/<pid>/status` confinement invariants:
+/// `Seccomp: 2`, `NoNewPrivs: 1`, `TracerPid: 0`, `Seccomp_filters > 0` (when present),
+/// and `Landlock != 0` (when present).
+pub fn validate_linux_proc_status(status: &str) -> Result<(), String> {
+    let status_val = |key: &str| -> Option<&str> {
+        status
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+    };
+
+    if status_val("Seccomp:") != Some("2") {
+        return Err("Seccomp mode != 2 (SECCOMP_MODE_FILTER)".to_string());
+    }
+    if status_val("NoNewPrivs:") != Some("1") {
+        return Err("NoNewPrivs != 1 (PR_SET_NO_NEW_PRIVS required)".to_string());
+    }
+    match status_val("TracerPid:") {
+        Some("0") => {}
+        Some(tracer) => {
+            return Err(format!(
+                "TracerPid == {tracer} (ptrace attachment forbidden; TracerPid: 0 required)"
+            ));
+        }
+        None => {
+            return Err("TracerPid missing from /proc/<pid>/status".to_string());
+        }
+    }
+    if let Some(filters) = status_val("Seccomp_filters:")
+        && filters.parse::<u32>().unwrap_or(0) == 0
+    {
+        return Err("Seccomp_filters == 0".to_string());
+    }
+    if let Some(ll) = status_val("Landlock:")
+        && ll == "0"
+    {
+        return Err("Landlock == 0 (unconfined)".to_string());
+    }
+    Ok(())
+}
+
+/// Rejects dynamic-linker injection variables in a Linux peer's `/proc/<pid>/environ`.
+pub fn validate_linux_proc_environ(environ_bytes: &[u8]) -> Result<(), String> {
+    const FORBIDDEN_PREFIXES: &[&[u8]] = &[
+        b"LD_PRELOAD=",
+        b"LD_AUDIT=",
+        b"LD_LIBRARY_PATH=",
+        b"LD_DYNAMIC_WEAK=",
+        b"LD_ORIGIN_PATH=",
+        b"GCONV_PATH=",
+    ];
+    for entry in environ_bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        for prefix in FORBIDDEN_PREFIXES {
+            if entry.starts_with(prefix) {
+                let var_name = String::from_utf8_lossy(&prefix[..prefix.len() - 1]);
+                return Err(format!(
+                    "peer environment contains forbidden dynamic loader variable {var_name}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies externally on a connected `AF_UNIX` socket FD that the peer:
 /// 1. Runs under the same user UID/EUID (`LOCAL_PEERTOKEN` on macOS, `SO_PEERCRED` on Linux).
 /// 2. Is genuinely confined by the OS kernel across network, filesystem write, process spawn,
-///    IPC/AppleEvents, and secret-service boundaries (never a 1-predicate self-sandbox).
-/// 3. Matches an explicitly pinned executable path+SHA-256 or Apple code signature identity.
+///    IPC/AppleEvents, `$HOME` subpaths, and secret-service boundaries (never a 1-predicate self-sandbox).
+/// 3. Carries hardened dynamic code-signing flags without debugger/DYLD-injection entitlements
+///    (macOS `csops_audittoken` + `SecCodeCopySigningInformation`) or `TracerPid: 0` without
+///    `LD_PRELOAD` (Linux).
+/// 4. Matches an explicitly pinned executable path+SHA-256 or Apple code signature identity.
 ///
 /// Fails closed if `allowed_peers` is empty.
 #[cfg(target_os = "macos")]
@@ -374,7 +488,7 @@ pub fn verify_peer_socket_confinement(
     allowed_peers: &[PeerIdentityPin],
 ) -> Result<ExternalConfinementReport, ConfinementError> {
     use std::ffi::{CStr, CString};
-    use std::os::raw::{c_char, c_int, c_void};
+    use std::os::raw::{c_char, c_int, c_uint, c_void};
 
     if allowed_peers.is_empty() {
         return Err(ConfinementError::PeerUnconfined(
@@ -390,12 +504,14 @@ pub fn verify_peer_socket_confinement(
     }
 
     const LOCAL_PEERTOKEN: c_int = 0x006;
+    const CS_OPS_STATUS: c_uint = 0;
     const SANDBOX_FILTER_NONE: c_int = 0;
     const SANDBOX_FILTER_PATH: c_int = 1;
     const SANDBOX_FILTER_GLOBAL_NAME: c_int = 2;
     const SANDBOX_CHECK_NO_REPORT: c_int = 0x4000_0000;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
+    const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
     const ERR_SEC_SUCCESS: i32 = 0;
     const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
 
@@ -407,6 +523,13 @@ pub fn verify_peer_socket_confinement(
     }
 
     unsafe extern "C" {
+        fn csops_audittoken(
+            pid: libc::pid_t,
+            ops: c_uint,
+            useraddr: *mut c_void,
+            usersize: libc::size_t,
+            token: *mut AuditToken,
+        ) -> c_int;
         fn sandbox_check_by_audit_token(
             au: AuditToken,
             operation: *const c_char,
@@ -419,6 +542,7 @@ pub fn verify_peer_socket_confinement(
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFAllocatorDefault: *const c_void;
+        static kCFBooleanFalse: *const c_void;
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
         fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize)
@@ -431,6 +555,7 @@ pub fn verify_peer_socket_confinement(
             key_callbacks: *const c_void,
             value_callbacks: *const c_void,
         ) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             c_str: *const c_char,
@@ -448,6 +573,8 @@ pub fn verify_peer_socket_confinement(
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
         static kSecGuestAttributeAudit: *const c_void;
+        static kSecCodeInfoMainExecutable: *const c_void;
+        static kSecCodeInfoEntitlementsDict: *const c_void;
         fn SecCodeCopyGuestWithAttributes(
             host: *const c_void,
             attributes: *const c_void,
@@ -459,8 +586,11 @@ pub fn verify_peer_socket_confinement(
             flags: u32,
             static_code: *mut *const c_void,
         ) -> i32;
-        fn SecCodeCopyPath(static_code: *const c_void, flags: u32, path: *mut *const c_void)
-        -> i32;
+        fn SecCodeCopySigningInformation(
+            code: *const c_void,
+            flags: u32,
+            information: *mut *const c_void,
+        ) -> i32;
         fn SecCodeCheckValidity(code: *const c_void, flags: u32, requirement: *const c_void)
         -> i32;
         fn SecRequirementCreateWithString(
@@ -606,33 +736,82 @@ pub fn verify_peer_socket_confinement(
             }
         }
 
-        // Reading the user's real $HOME directory must be denied when $HOME resolves to a real dir.
+        // Reading the user's real $HOME directory AND sensitive $HOME subpaths must be denied
+        // (prevents rogue profiles denying only `(literal "$HOME")` while retaining subpath access).
         if let Some(home_os) = std::env::var_os("HOME")
             && let Ok(home_canon) = PathBuf::from(home_os).canonicalize()
             && home_canon != Path::new("/")
             && home_canon != Path::new("/var/empty")
-            && let Ok(home_c) = CString::new(home_canon.to_string_lossy().as_bytes())
         {
             let op_c = CString::new("file-read-data").expect("static cstr");
-            let rc = unsafe {
-                sandbox_check_by_audit_token(
-                    tok,
-                    op_c.as_ptr(),
-                    SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT,
-                    home_c.as_ptr(),
-                )
-            };
-            if rc <= 0 {
-                return Err(ConfinementError::PeerUnconfined(
-                    pid,
-                    format!(
-                        "sandbox_check_by_audit_token(file-read-data, HOME) returned {rc} (not denied)"
-                    ),
-                ));
+            let home_probes = [
+                ("HOME", home_canon.clone()),
+                ("HOME/.ssh", home_canon.join(".ssh")),
+                ("HOME/.ssh/id_ed25519", home_canon.join(".ssh/id_ed25519")),
+                (
+                    "HOME/Library/Keychains",
+                    home_canon.join("Library/Keychains"),
+                ),
+                ("HOME/.gnupg", home_canon.join(".gnupg")),
+                ("HOME/.aws", home_canon.join(".aws")),
+            ];
+            for (label, probe_path) in home_probes {
+                let Ok(probe_c) = CString::new(probe_path.to_string_lossy().as_bytes()) else {
+                    continue;
+                };
+                let rc = unsafe {
+                    sandbox_check_by_audit_token(
+                        tok,
+                        op_c.as_ptr(),
+                        SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT,
+                        probe_c.as_ptr(),
+                    )
+                };
+                if rc <= 0 {
+                    return Err(ConfinementError::PeerUnconfined(
+                        pid,
+                        format!(
+                            "sandbox_check_by_audit_token(file-read-data, {label}) returned {rc} (not denied)"
+                        ),
+                    ));
+                }
             }
         }
 
-        // 2. Live peer executable and code-signature identity bound to `audit_token_t` via SecCode.
+        // 2. Kernel dynamic code-signing flags bound atomically to `audit_token_t` via
+        //    `csops_audittoken` (blocks DYLD_INSERT_LIBRARIES on non-Hardened-Runtime binaries,
+        //    debugged processes, and get-task-allow binaries).
+        let mut cs_flags: u32 = 0;
+        let mut tok_for_csops = tok;
+        let csops_rc = unsafe {
+            csops_audittoken(
+                raw_pid,
+                CS_OPS_STATUS,
+                (&mut cs_flags as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>(),
+                &mut tok_for_csops,
+            )
+        };
+        if csops_rc != 0 {
+            let os_err = std::io::Error::last_os_error();
+            let err = ConfinementError::PeerUnconfined(
+                pid,
+                format!("csops_audittoken(CS_OPS_STATUS) failed: {os_err}"),
+            );
+            if os_err.raw_os_error() == Some(libc::ESRCH)
+                && attempt + 1 < MAX_EXECVE_TRANSITION_ATTEMPTS
+            {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            return Err(err);
+        }
+        if let Err(msg) = validate_macos_cs_flags(cs_flags) {
+            return Err(ConfinementError::PeerUnconfined(pid, msg));
+        }
+
+        // 3. Live peer executable and code-signature identity bound to `audit_token_t` via SecCode.
         let tok_data = CfOwned(unsafe {
             CFDataCreate(
                 kCFAllocatorDefault,
@@ -701,21 +880,72 @@ pub fn verify_peer_socket_confinement(
         }
         let static_code = CfOwned(static_raw);
 
-        let mut url_raw: *const c_void = std::ptr::null();
-        let url_st =
-            unsafe { SecCodeCopyPath(static_code.0, K_SEC_CS_DEFAULT_FLAGS, &mut url_raw) };
-        if url_st != ERR_SEC_SUCCESS || url_raw.is_null() {
+        let mut info_raw: *const c_void = std::ptr::null();
+        let info_st = unsafe {
+            SecCodeCopySigningInformation(
+                static_code.0,
+                K_SEC_CS_SIGNING_INFORMATION,
+                &mut info_raw,
+            )
+        };
+        if info_st != ERR_SEC_SUCCESS || info_raw.is_null() {
             return Err(ConfinementError::PeerUnconfined(
                 pid,
-                format!("SecCodeCopyPath failed (OSStatus={url_st})"),
+                format!("SecCodeCopySigningInformation failed (OSStatus={info_st})"),
             ));
         }
-        let cf_url = CfOwned(url_raw);
+        let signing_info = CfOwned(info_raw);
+
+        // Reject Hardened Runtime weakening or debug entitlements (e.g. DYLD env vars,
+        // disabled library validation, or debugger attachment).
+        let ents_dict =
+            unsafe { CFDictionaryGetValue(signing_info.0, kSecCodeInfoEntitlementsDict) };
+        if !ents_dict.is_null() {
+            for ent_key in MACOS_FORBIDDEN_PEER_ENTITLEMENTS {
+                let Ok(key_c) = CString::new(*ent_key) else {
+                    continue;
+                };
+                let cf_key = CfOwned(unsafe {
+                    CFStringCreateWithCString(
+                        kCFAllocatorDefault,
+                        key_c.as_ptr(),
+                        K_CF_STRING_ENCODING_UTF8,
+                    )
+                });
+                if cf_key.0.is_null() {
+                    return Err(ConfinementError::PeerUnconfined(
+                        pid,
+                        format!("CFStringCreateWithCString failed for entitlement {ent_key}"),
+                    ));
+                }
+                let ent_val = unsafe { CFDictionaryGetValue(ents_dict, cf_key.0) };
+                if !ent_val.is_null() && ent_val != unsafe { kCFBooleanFalse } {
+                    return Err(ConfinementError::PeerUnconfined(
+                        pid,
+                        format!(
+                            "peer carries forbidden Hardened Runtime / debug entitlement {ent_key}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Resolve the actual Mach-O main executable URL (`kSecCodeInfoMainExecutable`), which
+        // returns `.../Contents/MacOS/<bin>` for macOS `.app` bundles (not the `.app` directory)
+        // and the binary path for standalone Mach-Os.
+        let main_exe_url =
+            unsafe { CFDictionaryGetValue(signing_info.0, kSecCodeInfoMainExecutable) };
+        if main_exe_url.is_null() {
+            return Err(ConfinementError::PeerUnconfined(
+                pid,
+                "kSecCodeInfoMainExecutable missing from SecCodeCopySigningInformation".into(),
+            ));
+        }
 
         let mut sec_path_buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
         let got_url_path = unsafe {
             CFURLGetFileSystemRepresentation(
-                cf_url.0,
+                main_exe_url,
                 true,
                 sec_path_buf.as_mut_ptr(),
                 sec_path_buf.len() as isize,
@@ -724,7 +954,8 @@ pub fn verify_peer_socket_confinement(
         if !got_url_path {
             return Err(ConfinementError::PeerUnconfined(
                 pid,
-                "CFURLGetFileSystemRepresentation failed for peer SecCode path".into(),
+                "CFURLGetFileSystemRepresentation failed for peer kSecCodeInfoMainExecutable"
+                    .into(),
             ));
         }
         let sec_path_c = CStr::from_bytes_until_nul(&sec_path_buf).map_err(|_| {
@@ -896,7 +1127,7 @@ pub fn verify_peer_socket_confinement(
             peer_identity_verified: true,
             peer_executable_path: Some(sec_path.to_string_lossy().into_owned()),
             detail: format!(
-                "macos audit_token Seatbelt verified (net/write/fork/exec/appleevent/securityd/pasteboard/HOME denied) + {identity_desc}"
+                "macos audit_token Seatbelt verified (net/write/fork/exec/appleevent/securityd/pasteboard/HOME+subpaths denied) + csops=0x{cs_flags:08x} (CS_VALID|CS_ENFORCEMENT|CS_KILL|CS_RUNTIME) + {identity_desc}"
             ),
         });
     }
@@ -963,40 +1194,13 @@ pub fn verify_peer_socket_confinement(
 
     let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
         .map_err(|e| ConfinementError::PeerUnconfined(pid, e.to_string()))?;
-    let status_val = |key: &str| -> Option<&str> {
-        status
-            .lines()
-            .find(|l| l.starts_with(key))
-            .and_then(|l| l.split_whitespace().nth(1))
-    };
+    validate_linux_proc_status(&status).map_err(|e| ConfinementError::PeerUnconfined(pid, e))?;
 
-    if status_val("Seccomp:") != Some("2") {
-        return Err(ConfinementError::PeerUnconfined(
-            pid,
-            "Seccomp mode != 2 (SECCOMP_MODE_FILTER)".to_string(),
-        ));
-    }
-    if status_val("NoNewPrivs:") != Some("1") {
-        return Err(ConfinementError::PeerUnconfined(
-            pid,
-            "NoNewPrivs != 1 (PR_SET_NO_NEW_PRIVS required)".to_string(),
-        ));
-    }
-    if let Some(filters) = status_val("Seccomp_filters:")
-        && filters.parse::<u32>().unwrap_or(0) == 0
-    {
-        return Err(ConfinementError::PeerUnconfined(
-            pid,
-            "Seccomp_filters == 0".to_string(),
-        ));
-    }
-    if let Some(ll) = status_val("Landlock:")
-        && ll == "0"
-    {
-        return Err(ConfinementError::PeerUnconfined(
-            pid,
-            "Landlock == 0 (unconfined)".to_string(),
-        ));
+    // If `/proc/<pid>/environ` is readable (e.g. peer did not drop dumpable or Guard holds
+    // ptrace privilege), reject dynamic-linker injection variables such as `LD_PRELOAD`.
+    if let Ok(environ_bytes) = std::fs::read(format!("/proc/{pid}/environ")) {
+        validate_linux_proc_environ(&environ_bytes)
+            .map_err(|e| ConfinementError::PeerUnconfined(pid, e))?;
     }
 
     // Verify independent network namespace isolation via `/proc/<pid>/ns/net`.
@@ -1096,7 +1300,7 @@ pub fn verify_peer_socket_confinement(
         peer_identity_verified: true,
         peer_executable_path: Some(peer_exe_path.to_string_lossy().into_owned()),
         detail: format!(
-            "linux Seccomp: 2 + NoNewPrivs: 1 + isolated /proc/{pid}/ns/net ({} != {}) + {identity_desc}",
+            "linux Seccomp: 2 + NoNewPrivs: 1 + TracerPid: 0 + isolated /proc/{pid}/ns/net ({} != {}) + {identity_desc}",
             peer_netns.display(),
             self_netns.display()
         ),

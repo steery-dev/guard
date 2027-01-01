@@ -59,6 +59,9 @@ fi
 
 if [ "$SKIP_BUILD" != "1" ]; then
   (cd "$ROOT" && cargo build --locked -p steery-guard-core -p steery-guard-bin >/dev/null 2>&1)
+  if [ "$(uname -s)" = "Darwin" ] && [ -x "$ROOT/target/debug/steery-guard" ]; then
+    codesign --force --sign - --options runtime "$ROOT/target/debug/steery-guard" >/dev/null 2>&1
+  fi
 fi
 
 GUARD_BIN="$ROOT/target/debug/steery-guard"
@@ -229,17 +232,29 @@ if [ -f "$GUARD_BIN_MAIN" ]; then
 fi
 GUARD_CORE_CONFINEMENT="$ROOT/crates/steery-guard-core/src/confinement.rs"
 if [ -f "$GUARD_CORE_CONFINEMENT" ]; then
-  if ! grep -Fq "LOCAL_PEERTOKEN" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "sandbox_check_by_audit_token" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "SecCodeCopyGuestWithAttributes" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "file-write-data" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "process-exec*" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "appleevent-send" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "NoNewPrivs:" "$GUARD_CORE_CONFINEMENT" \
-    || ! grep -Fq "/proc/{pid}/exe" "$GUARD_CORE_CONFINEMENT"; then
+  if ! grep -F "LOCAL_PEERTOKEN" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "sandbox_check_by_audit_token" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "csops_audittoken" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "MACOS_REQUIRED_CS_FLAGS" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "kSecCodeInfoMainExecutable" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || grep -F "SecCodeCopyPath" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "HOME/.ssh" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "SecCodeCopyGuestWithAttributes" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "file-write-data" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "process-exec*" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "appleevent-send" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "NoNewPrivs:" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "TracerPid:" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "LD_PRELOAD=" "$GUARD_CORE_CONFINEMENT" >/dev/null \
+    || ! grep -F "/proc/{pid}/exe" "$GUARD_CORE_CONFINEMENT" >/dev/null; then
     STATIC_OK=false
-    STATIC_NOTES+=("steery-guard-core confinement.rs missing audit_token multi-predicate Seatbelt checks, SecCode identity verification, Linux NoNewPrivs, or /proc/<pid>/exe SHA-256 verification")
+    STATIC_NOTES+=("steery-guard-core confinement.rs missing audit_token multi-predicate Seatbelt+HOME/.ssh checks, csops_audittoken Hardened Runtime flags, kSecCodeInfoMainExecutable, Linux NoNewPrivs+TracerPid:0+LD_PRELOAD check, or /proc/<pid>/exe SHA-256 verification")
   fi
+fi
+REPRO_SH="$ROOT/scripts/build-guard-repro.sh"
+if [ -f "$REPRO_SH" ] && ! grep -F -- "--options runtime" "$REPRO_SH" >/dev/null; then
+  STATIC_OK=false
+  STATIC_NOTES+=("scripts/build-guard-repro.sh must sign macOS binaries with --options runtime")
 fi
 GUARD_BIN_ROUTER="$ROOT/crates/steery-guard-bin/src/router.rs"
 if [ -f "$GUARD_BIN_ROUTER" ]; then
@@ -378,6 +393,11 @@ if [ "$IS_MACOS" = "1" ]; then
     fi
     BINDIR="$(swift build --package-path "$SWIFT_PKG" --show-bin-path 2>/dev/null || true)"
     if [ -n "$BINDIR" ] && [ -x "$BINDIR/steery-guard-host" ] && [ -x "$BINDIR/steery-launcher" ] && [ -x "$BINDIR/steery-web-host" ]; then
+      if [ "$SKIP_BUILD" != "1" ]; then
+        for b in steery-guard-host steery-launcher steery-web-host; do
+          codesign --force --sign - --options runtime "$BINDIR/$b" >/dev/null 2>&1 || true
+        done
+      fi
       STEP3_HOST="$(run_capture_json "$BINDIR/steery-guard-host" --self-verify)"
       STEP3_LAUNCHER="$(run_capture_json "$BINDIR/steery-guard-host" --verify-launcher "$BINDIR/steery-launcher" "$PROFILES_DIR/gui-windowserver.sb")"
       STEP3_WEB="$(run_capture_json "$BINDIR/steery-web-host" --self-verify)"
@@ -453,6 +473,9 @@ required_rust_bools = (
     "external_kernel_confinement",
     "peer_identity_verified",
     "partial_sandbox_impersonation_rejected",
+    "home_subpath_bypass_rejected",
+    "non_hardened_runtime_peer_rejected",
+    "app_bundle_peer_verified",
     "unpinned_confined_peer_rejected",
     "ping_roundtrip_ok",
     "scm_rights_readonly_fd_ok",

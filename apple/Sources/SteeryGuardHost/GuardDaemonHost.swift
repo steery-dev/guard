@@ -68,6 +68,78 @@ public enum GuardDisclaimedSpawner {
         }
         return pid
     }
+
+    /// Spawns a disclaimed helper (`SteeryLauncher` / locked `SteeryUI`) connected directly over
+    /// a Guard-owned private kernel `socketpair(AF_UNIX)` inherited on `ipcFD` (default FD 3)
+    /// with `POSIX_SPAWN_CLOEXEC_DEFAULT` (no ambient filesystem `guard.sock` listener exposed).
+    public static func spawnDisclaimedWithSocketPair(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        ipcFD: Int32 = 3
+    ) throws -> (pid: pid_t, guardFD: Int32) {
+        let (guardFD, childFD) = try GuardIpcTransport.createSocketPair()
+        let tmpIPC = Darwin.fcntl(childFD, F_DUPFD_CLOEXEC, max(4, ipcFD + 1))
+        Darwin.close(childFD)
+        guard tmpIPC >= 0 else {
+            let err = errno
+            Darwin.close(guardFD)
+            throw GuardTransportError.posix(err, "F_DUPFD_CLOEXEC failed for socketpair child FD")
+        }
+        defer { Darwin.close(tmpIPC) }
+
+        var attr: posix_spawnattr_t?
+        if posix_spawnattr_init(&attr) != 0 {
+            let err = errno
+            Darwin.close(guardFD)
+            throw GuardTransportError.posix(err, "posix_spawnattr_init failed")
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        let flagsRC = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+        if flagsRC != 0 {
+            Darwin.close(guardFD)
+            throw GuardTransportError.posix(
+                flagsRC,
+                "posix_spawnattr_setflags(POSIX_SPAWN_CLOEXEC_DEFAULT) failed"
+            )
+        }
+
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_spawnattrs_setdisclaim") {
+            let fn = unsafeBitCast(sym, to: DisclaimFn.self)
+            _ = fn(&attr, 1)
+        }
+
+        var actions: posix_spawn_file_actions_t?
+        if posix_spawn_file_actions_init(&actions) != 0 {
+            let err = errno
+            Darwin.close(guardFD)
+            throw GuardTransportError.posix(err, "posix_spawn_file_actions_init failed")
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        let dupRC = posix_spawn_file_actions_adddup2(&actions, tmpIPC, ipcFD)
+        if dupRC != 0 {
+            Darwin.close(guardFD)
+            throw GuardTransportError.posix(dupRC, "posix_spawn_file_actions_adddup2 failed")
+        }
+
+        var argv: [UnsafeMutablePointer<CChar>?] = ([executablePath] + arguments).map { strdup($0) }
+        argv.append(nil)
+        defer { argv.forEach { if let p = $0 { free(p) } } }
+
+        var envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+        defer { envp.forEach { if let p = $0 { free(p) } } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, executablePath, &actions, &attr, &argv, &envp)
+        if rc != 0 {
+            Darwin.close(guardFD)
+            throw GuardTransportError.posix(rc, "posix_spawn disclaimed socketpair failed")
+        }
+        return (pid, guardFD)
+    }
 }
 
 /// Thread-safe per-peer IPC writer serializing replies and asynchronous Guard-pushed events

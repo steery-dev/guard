@@ -1363,13 +1363,12 @@ struct SteeryGuardHostMain {
             let selfPin = try SteeryGuardCoreFFI.PeerIdentityPin.forBinary(atPath: selfBin)
             host.allowedPeerPins = [launcherPin, selfPin]
 
-            let listenFD = try host.bindSocket()
             let env = [
                 "HOME": ProcessInfo.processInfo.environment["HOME"] ?? "/Users/nobody",
                 "TZ": "Europe/Amsterdam",
                 "LANG": "en_US.UTF-8",
             ]
-            // Plant a non-CLOEXEC inherited FD >= 256 to prove SteeryLauncher closes all FDs >= 4.
+            // Plant a non-CLOEXEC inherited FD >= 256 to prove Guard + SteeryLauncher close all FDs >= 4.
             let probeFD: Int32 = 300
             let rawNull = Darwin.open("/dev/null", O_RDONLY)
             var plantedHighFD = false
@@ -1383,10 +1382,12 @@ struct SteeryGuardHostMain {
             defer {
                 if plantedHighFD { Darwin.close(probeFD) }
             }
-            let childPID = try GuardDisclaimedSpawner.spawnDisclaimed(
+            // Prefer a Guard-spawned private kernel socketpair(AF_UNIX) on FD 3 over an ambient
+            // guard.sock filesystem listener whenever Guard spawns SteeryLauncher/SteeryUI.
+            let (childPID, clientFD) = try GuardDisclaimedSpawner.spawnDisclaimedWithSocketPair(
                 executablePath: launcherBin,
                 arguments: [
-                    "--socket", sockPath,
+                    "--ipc-fd", "3",
                     "--profile", profilePath,
                     "--bundle", binDir,
                     "--target", selfBin,
@@ -1398,8 +1399,6 @@ struct SteeryGuardHostMain {
                 Darwin.close(probeFD)
                 plantedHighFD = false
             }
-            let clientFD = Darwin.accept(listenFD, nil, nil)
-            guard clientFD >= 0 else { throw GuardTransportError.posix(errno, "accept failed") }
             defer { Darwin.close(clientFD) }
 
             let (hello, _) = try GuardIpcTransport.recvEnvelope(fd: clientFD)

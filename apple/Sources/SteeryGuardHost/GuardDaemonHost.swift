@@ -217,6 +217,7 @@ public final class GuardDaemonHost {
 
     public let vault: GuardSecretVault
     public let urlPolicy: GuardURLPolicyStore
+    public let sheetGate: GuardInteractiveSheetGate
     public let touchID: TouchIDConfirmationController
     public let secretEntry: GuardSecretEntryController
     public let urlConsent: GuardURLConsentController
@@ -254,21 +255,24 @@ public final class GuardDaemonHost {
         self.egressClient.setUpstream(baseURL: upstreamBaseURL, bearerToken: upstreamBearerToken)
         let vault = GuardSecretVault()
         let urlPolicy = GuardURLPolicyStore()
-        let touchID = TouchIDConfirmationController()
-        let secretEntry = GuardSecretEntryController(vault: vault)
-        let urlConsent = GuardURLConsentController(policy: urlPolicy)
+        let sheetGate = GuardInteractiveSheetGate()
+        let touchID = TouchIDConfirmationController(sheetGate: sheetGate)
+        let secretEntry = GuardSecretEntryController(vault: vault, sheetGate: sheetGate)
+        let urlConsent = GuardURLConsentController(policy: urlPolicy, sheetGate: sheetGate)
         self.vault = vault
         self.urlPolicy = urlPolicy
+        self.sheetGate = sheetGate
         self.touchID = touchID
         self.secretEntry = secretEntry
         self.urlConsent = urlConsent
-        self.updateApproval = GuardUpdateApprovalController(touchID: touchID)
+        self.updateApproval = GuardUpdateApprovalController(touchID: touchID, sheetGate: sheetGate)
         self.crashRecovery = GuardCrashRecoveryController()
         self.pasteHotkey = GuardPasteHotkeyController()
         self.features = GuardMacFeatureRouter(
             touchID: touchID,
             secretEntry: secretEntry,
-            urlConsent: urlConsent
+            urlConsent: urlConsent,
+            sheetGate: sheetGate
         )
     }
 
@@ -641,7 +645,8 @@ public final class GuardDaemonHost {
                 placeholder: placeholder,
                 allowedHosts: allowedHosts
             )
-            if let result = await features.requestSecretInput(inputReq) {
+            switch await features.requestSecretInputOutcome(inputReq) {
+            case .saved(let result):
                 return (
                     GuardWireEnvelope(
                         id: req.id,
@@ -654,16 +659,37 @@ public final class GuardDaemonHost {
                     ),
                     nil
                 )
+            case .busy:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "another Guard interactive confirmation is already active"
+                    ),
+                    nil
+                )
+            case .overlayTamperDetected(let hit):
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "overlay tamper detected above Guard Secret Entry panel (owner=\(hit.ownerName), pid=\(hit.ownerPID))"
+                    ),
+                    nil
+                )
+            case .cancelled:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .cancelled,
+                        message: "secret input cancelled"
+                    ),
+                    nil
+                )
             }
-            return (
-                GuardWireEnvelope.error(
-                    id: req.id,
-                    op: req.op,
-                    code: .cancelled,
-                    message: "secret input cancelled"
-                ),
-                nil
-            )
 
         case .trustRequestCardAnswer:
             // Never accept untrusted `response` payloads or peer-controlled signing hashes/stance
@@ -925,6 +951,16 @@ public final class GuardDaemonHost {
             switch approvalOutcome {
             case .approved:
                 break
+            case .busy:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "another Guard interactive confirmation is already active"
+                    ),
+                    nil
+                )
             case .cancelled:
                 return (
                     GuardWireEnvelope.error(
@@ -958,6 +994,17 @@ public final class GuardDaemonHost {
             }
 
             // Stage 2b: Hardware Touch ID / Secure Enclave sign over the sealed answer's steery.trust.v1 message.
+            guard sheetGate.tryAcquire(.hardwareSign) else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "another Guard interactive confirmation is already active"
+                    ),
+                    nil
+                )
+            }
             let signReq = GuardCardAnswerSignRequest(
                 workspaceID: wsID,
                 cardID: cardID,
@@ -978,6 +1025,7 @@ public final class GuardDaemonHost {
             )
             let derSignature: String
             do {
+                defer { sheetGate.release(.hardwareSign) }
                 derSignature = try await signer.sign(signReq)
             } catch {
                 return (
@@ -1099,28 +1147,60 @@ public final class GuardDaemonHost {
             // Every closed-box `os.open_url` is treated as closed-box-constructed unless Guard itself
             // verified exact canonical URL membership in Guard-decrypted payloads.
             let constructedByClosedBox = !urlPolicy.isGuardVerifiedURL(rawURL)
-            let opened = await features.openURL(
+            switch await features.openURLOutcome(
                 rawURL,
                 strictMode: mode == .strictByok,
                 constructedByClosedBox: constructedByClosedBox
-            )
-            if opened {
+            ) {
+            case .opened:
                 return (
                     GuardWireEnvelope(id: req.id, kind: .res, op: .osOpenUrl, body: ["opened": .bool(true)]),
                     nil
                 )
+            case .busy:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "another Guard interactive confirmation is already active"
+                    ),
+                    nil
+                )
+            case .overlayTamperDetected(let hit):
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "overlay tamper detected above Guard URL Consent sheet (owner=\(hit.ownerName), pid=\(hit.ownerPID))"
+                    ),
+                    nil
+                )
+            case .cancelled, .denied:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .unknownUrlCancelled,
+                        message: "URL open declined or denied"
+                    ),
+                    nil
+                )
             }
-            return (
-                GuardWireEnvelope.error(
-                    id: req.id,
-                    op: req.op,
-                    code: .unknownUrlCancelled,
-                    message: "URL open declined or denied"
-                ),
-                nil
-            )
 
         case .osPickOpenFiles:
+            guard !sheetGate.isBusy else {
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "another Guard interactive confirmation is already active"
+                    ),
+                    nil
+                )
+            }
             let allowDirs = req.body["allow_directories"]?.boolValue ?? false
             let allowMulti = req.body["allows_multiple"]?.boolValue ?? false
             let prompt = req.body["prompt"]?.stringValue ?? "Choose"
@@ -1216,18 +1296,50 @@ public final class GuardDaemonHost {
                 requester: "SteeryUI",
                 chainHeadWords: chainHeadWords
             )
-            if outcome == .approved {
+            switch outcome {
+            case .approved:
                 return (GuardWireEnvelope(id: req.id, kind: .res, op: .osOpenTerminal, body: ["approved": .bool(true)]), nil)
+            case .busy:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "another Guard interactive confirmation is already active"
+                    ),
+                    nil
+                )
+            case .overlayTamperDetected(let hit):
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .policyDenied,
+                        message: "overlay tamper detected above Guard Touch ID confirmation (owner=\(hit.ownerName), pid=\(hit.ownerPID))"
+                    ),
+                    nil
+                )
+            case .failed(let msg):
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .biometricFailed,
+                        message: "terminal launch Touch ID failed: \(msg)"
+                    ),
+                    nil
+                )
+            case .cancelled:
+                return (
+                    GuardWireEnvelope.error(
+                        id: req.id,
+                        op: req.op,
+                        code: .biometricCancelled,
+                        message: "terminal launch not approved"
+                    ),
+                    nil
+                )
             }
-            return (
-                GuardWireEnvelope.error(
-                    id: req.id,
-                    op: req.op,
-                    code: .biometricCancelled,
-                    message: "terminal launch not approved"
-                ),
-                nil
-            )
 
         case .osNotifyBadge:
             let count = req.body["unread_count"]?.intValue ?? 0

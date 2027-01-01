@@ -8,6 +8,7 @@ import SwiftUI
 public enum TouchIDApprovalOutcome: Sendable, Equatable {
     case approved
     case cancelled
+    case busy
     case failed(String)
     case overlayTamperDetected(OverlappingWindowHit)
 }
@@ -18,6 +19,7 @@ public enum TouchIDApprovalOutcome: Sendable, Equatable {
 /// evaluation immediately on show with zero extra click.
 @MainActor
 public final class TouchIDConfirmationController {
+    public let sheetGate: GuardInteractiveSheetGate
     private let watchdog = WindowOverlapWatchdog()
     private var panel: NSPanel?
     private var activeContext: LAContext?
@@ -29,14 +31,24 @@ public final class TouchIDConfirmationController {
     public var debugApprovalHandler: (@MainActor (GuardTouchIDApprovalRequest) async -> TouchIDApprovalOutcome)?
     #endif
 
-    public init() {}
+    public init(sheetGate: GuardInteractiveSheetGate = GuardInteractiveSheetGate()) {
+        self.sheetGate = sheetGate
+    }
 
     /// Presents the non-activating Guard confirmation panel and runs 3-moment overlap verification
     /// alongside immediate `LAContext` biometric evaluation.
+    /// Fails closed with `.busy` if any Guard interactive confirmation sheet is already active.
     public func requestApproval(
         _ request: GuardTouchIDApprovalRequest,
         evaluateBiometrics: Bool = true
     ) async -> TouchIDApprovalOutcome {
+        guard sheetGate.tryAcquire(.touchID) else {
+            return .busy
+        }
+        defer {
+            cleanup()
+            sheetGate.release(.touchID)
+        }
         #if DEBUG
         if let handler = debugApprovalHandler {
             return await handler(request)
@@ -50,19 +62,16 @@ public final class TouchIDConfirmationController {
 
         // Moment 1: Pre-show overlap check.
         if let hit = watchdog.detectOverlap(above: panel) {
-            cleanup()
             return .overlayTamperDetected(hit)
         }
 
         // Moment 2: Pre-Touch ID overlap check after compositor commits window frame.
         try? await Task.sleep(nanoseconds: 35_000_000)
         if let hit = watchdog.detectOverlap(above: panel) {
-            cleanup()
             return .overlayTamperDetected(hit)
         }
 
         guard evaluateBiometrics else {
-            cleanup()
             return .approved
         }
 
@@ -89,7 +98,8 @@ public final class TouchIDConfirmationController {
                     $0.code == .userCancel || $0.code == .appCancel || $0.code == .systemCancel
                 } ?? false
                 Task { @MainActor in
-                    if let hit = self?.lastTamperHit {
+                    if let hit = self?.lastTamperHit
+                        ?? self?.panel.flatMap({ self?.watchdog.detectOverlap(above: $0) }) {
                         cont.resume(returning: .overlayTamperDetected(hit))
                         return
                     }
@@ -104,7 +114,6 @@ public final class TouchIDConfirmationController {
             }
         }
 
-        cleanup()
         return outcome
     }
 

@@ -65,28 +65,57 @@ public final class GuardSecretVault: @unchecked Sendable {
     }
 }
 
+public enum GuardSecretEntryOutcome: Sendable, Equatable {
+    case saved(GuardSecretInputResult)
+    case cancelled
+    case busy
+    case overlayTamperDetected(OverlappingWindowHit)
+}
+
 /// Non-spoofable Guard-owned Secret Entry Panel replacing all 8 `SecureField` inputs in closed `SteeryUI`.
-/// Protected by `WindowOverlapWatchdog`; returns only `{ secretHandle, labelHint: "Given" }` to `SteeryUI`.
+/// Protected by `WindowOverlapWatchdog` and `GuardInteractiveSheetGate`; returns only
+/// `{ secretHandle, labelHint: "Given" }` to `SteeryUI`.
 @MainActor
 public final class GuardSecretEntryController {
     private let vault: GuardSecretVault
+    public let sheetGate: GuardInteractiveSheetGate
     private let watchdog = WindowOverlapWatchdog()
     private var panel: NSPanel?
+    private var closeDelegate: GuardSheetCloseDelegate?
 
-    public init(vault: GuardSecretVault) {
+    public init(
+        vault: GuardSecretVault,
+        sheetGate: GuardInteractiveSheetGate = GuardInteractiveSheetGate()
+    ) {
         self.vault = vault
+        self.sheetGate = sheetGate
     }
 
     public func promptSecret(_ request: GuardSecretInputRequest) async -> GuardSecretInputResult? {
-        await withCheckedContinuation { cont in
+        if case .saved(let result) = await promptSecretOutcome(request) {
+            return result
+        }
+        return nil
+    }
+
+    public func promptSecretOutcome(_ request: GuardSecretInputRequest) async -> GuardSecretEntryOutcome {
+        guard sheetGate.tryAcquire(.secretEntry) else {
+            return .busy
+        }
+        defer {
+            sheetGate.release(.secretEntry)
+        }
+        return await withCheckedContinuation { cont in
             var resumed = false
-            let finish: @MainActor (GuardSecretInputResult?) -> Void = { [weak self] result in
+            let finish: @MainActor (GuardSecretEntryOutcome) -> Void = { [weak self] outcome in
                 guard !resumed else { return }
                 resumed = true
                 self?.watchdog.stop()
+                self?.panel?.delegate = nil
+                self?.closeDelegate = nil
                 self?.panel?.orderOut(nil)
                 self?.panel = nil
-                cont.resume(returning: result)
+                cont.resume(returning: outcome)
             }
 
             let panel = NSPanel(
@@ -100,11 +129,17 @@ public final class GuardSecretEntryController {
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
 
+            let closeDelegate = GuardSheetCloseDelegate {
+                finish(.cancelled)
+            }
+            panel.delegate = closeDelegate
+            self.closeDelegate = closeDelegate
+
             let view = GuardSecretEntryView(
                 request: request,
                 onSave: { secretText in
                     guard !secretText.isEmpty else {
-                        finish(nil)
+                        finish(.cancelled)
                         return
                     }
                     let result = self.vault.store(
@@ -112,9 +147,9 @@ public final class GuardSecretEntryController {
                         kind: request.kind,
                         allowedHosts: request.allowedHosts
                     )
-                    finish(result)
+                    finish(.saved(result))
                 },
-                onCancel: { finish(nil) }
+                onCancel: { finish(.cancelled) }
             )
             panel.contentViewController = NSHostingController(rootView: view)
             self.panel = panel
@@ -122,12 +157,12 @@ public final class GuardSecretEntryController {
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
 
-            if watchdog.detectOverlap(above: panel) != nil {
-                finish(nil)
+            if let hit = watchdog.detectOverlap(above: panel) {
+                finish(.overlayTamperDetected(hit))
                 return
             }
-            watchdog.startMonitoring(window: panel) { _ in
-                finish(nil)
+            watchdog.startMonitoring(window: panel) { hit in
+                finish(.overlayTamperDetected(hit))
             }
         }
     }

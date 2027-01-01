@@ -34,6 +34,8 @@ struct HostSelfVerifyReport: Codable {
     var cardAnswerBypassBlockedAndSignedSealedOK: Bool
     var cardAnswerVerifiedCardAndTouchIDOK: Bool
     var terminalRequiresVerifiedChainHeadOK: Bool
+    var singleFlightInteractiveSheetOK: Bool
+    var watchdogDetectsSelfPIDOverlayOK: Bool
     var verdict: String
 }
 
@@ -434,6 +436,8 @@ struct SteeryGuardHostMain {
             var cardAnswerBypassOK = false
             var cardAnswerVerifiedCardAndTouchIDOK = false
             var terminalChainOK = false
+            var singleFlightInteractiveSheetOK = false
+            var watchdogDetectsSelfPIDOverlayOK = false
             var spoofedSourceOpenURLOK = false
             defer {
                 host.stop()
@@ -891,6 +895,193 @@ struct SteeryGuardHostMain {
                         rejectOK = false
                     }
 
+                    // (g) Live single-flight interactive sheet serialization across Touch ID, Secret Entry,
+                    // URL Consent, Terminal launch, File Picker, and Manual Update Approval over guard.sock.
+                    var firstEntered = false
+                    var singleFlightTouchCalls = 0
+                    var urlConsentPresenterCalls = 0
+                    var resumeFirstTouchID: CheckedContinuation<TouchIDApprovalOutcome, Never>?
+                    let signerCallsBeforeConcurrency = signerCallCount
+                    host.touchID.debugApprovalHandler = { req in
+                        singleFlightTouchCalls += 1
+                        firstEntered = true
+                        touchIDRequests.append(req)
+                        return await withCheckedContinuation { cont in
+                            resumeFirstTouchID = cont
+                        }
+                    }
+                    host.urlConsent.consentPresenter = { _, _, _ in
+                        urlConsentPresenterCalls += 1
+                        return (approved: false, alwaysAllowHost: false)
+                    }
+                    host.urlConsent.urlOpener = { _ in true }
+
+                    let firstCardTask = Task {
+                        try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "values": .object(["verdict": .string("approve")]),
+                        ])
+                    }
+                    for _ in 0..<200 {
+                        if firstEntered && resumeFirstTouchID != nil && host.sheetGate.activeKind == .touchID {
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    let gateHeldByTouchID = firstEntered
+                        && resumeFirstTouchID != nil
+                        && host.sheetGate.activeKind == .touchID
+
+                    let concurrentCardDenied: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("decline"),
+                            "values": .object(["verdict": .string("decline")]),
+                        ])
+                        concurrentCardDenied = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        concurrentCardDenied = err.code == .policyDenied
+                    }
+
+                    let concurrentTerminalDenied: Bool
+                    do {
+                        _ = try await client.request(op: .osOpenTerminal, body: [
+                            "command": .string("echo decoy"),
+                        ])
+                        concurrentTerminalDenied = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        concurrentTerminalDenied = err.code == .policyDenied
+                    }
+
+                    let concurrentSecretDenied: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestSecretInput, body: [
+                            "kind": .string("card_secret"),
+                            "label": .string("Decoy Secret"),
+                        ])
+                        concurrentSecretDenied = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        concurrentSecretDenied = err.code == .policyDenied
+                    }
+
+                    let concurrentURLDenied: Bool
+                    do {
+                        _ = try await client.request(op: .osOpenUrl, body: [
+                            "url": .string("https://example.com/decoy"),
+                        ])
+                        concurrentURLDenied = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        concurrentURLDenied = err.code == .policyDenied
+                    }
+
+                    let concurrentPickerDenied: Bool
+                    do {
+                        _ = try await client.request(op: .osPickOpenFiles, body: [
+                            "prompt": .string("Decoy Picker"),
+                        ])
+                        concurrentPickerDenied = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        concurrentPickerDenied = err.code == .policyDenied
+                    }
+
+                    let concurrentUpdateBusy = await host.updateApproval.presentApproval(for: upd) == .busy
+                    let noReentrancyWhileBusy = singleFlightTouchCalls == 1
+                        && urlConsentPresenterCalls == 0
+                        && signerCallCount == signerCallsBeforeConcurrency
+
+                    resumeFirstTouchID?.resume(returning: .approved)
+                    resumeFirstTouchID = nil
+                    let firstCardSucceeded: Bool
+                    do {
+                        let firstRes = try await firstCardTask.value
+                        firstCardSucceeded = firstRes.envelope.body["ok"]?.boolValue == true
+                    } catch {
+                        firstCardSucceeded = false
+                    }
+                    let gateReleasedAfterTouchID = !host.sheetGate.isBusy
+
+                    // Reverse direction: active URL Consent sheet rejects concurrent Touch ID & Terminal prompts.
+                    var urlConsentEntered = false
+                    var resumeURLConsent: CheckedContinuation<(approved: Bool, alwaysAllowHost: Bool), Never>?
+                    host.urlConsent.consentPresenter = { _, _, _ in
+                        urlConsentEntered = true
+                        return await withCheckedContinuation { cont in
+                            resumeURLConsent = cont
+                        }
+                    }
+                    let urlTask = Task {
+                        try await client.request(op: .osOpenUrl, body: [
+                            "url": .string("https://example.com/hold-gate"),
+                        ])
+                    }
+                    for _ in 0..<200 {
+                        if urlConsentEntered && resumeURLConsent != nil && host.sheetGate.activeKind == .urlConsent {
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    let gateHeldByURL = urlConsentEntered
+                        && resumeURLConsent != nil
+                        && host.sheetGate.activeKind == .urlConsent
+
+                    let terminalDeniedDuringURL: Bool
+                    do {
+                        _ = try await client.request(op: .osOpenTerminal, body: [
+                            "command": .string("echo blocked-by-url-sheet"),
+                        ])
+                        terminalDeniedDuringURL = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        terminalDeniedDuringURL = err.code == .policyDenied
+                    }
+
+                    let cardDeniedDuringURL: Bool
+                    do {
+                        _ = try await client.request(op: .trustRequestCardAnswer, body: [
+                            "workspace_id": .string(wsID),
+                            "card_id": .string(cardID),
+                            "button_id": .string("approve"),
+                            "values": .object(["verdict": .string("approve")]),
+                        ])
+                        cardDeniedDuringURL = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        cardDeniedDuringURL = err.code == .policyDenied
+                    }
+
+                    resumeURLConsent?.resume(returning: (approved: false, alwaysAllowHost: false))
+                    resumeURLConsent = nil
+                    let urlTaskCancelledCleanly: Bool
+                    do {
+                        _ = try await urlTask.value
+                        urlTaskCancelledCleanly = false
+                    } catch GuardTransportError.remoteError(let err) {
+                        urlTaskCancelledCleanly = err.code == .unknownUrlCancelled
+                    }
+                    let gateReleasedAfterURL = !host.sheetGate.isBusy
+                        && singleFlightTouchCalls == 1
+
+                    singleFlightInteractiveSheetOK = gateHeldByTouchID
+                        && concurrentCardDenied
+                        && concurrentTerminalDenied
+                        && concurrentSecretDenied
+                        && concurrentURLDenied
+                        && concurrentPickerDenied
+                        && concurrentUpdateBusy
+                        && noReentrancyWhileBusy
+                        && firstCardSucceeded
+                        && gateReleasedAfterTouchID
+                        && gateHeldByURL
+                        && terminalDeniedDuringURL
+                        && cardDeniedDuringURL
+                        && urlTaskCancelledCleanly
+                        && gateReleasedAfterURL
+
+                    host.urlConsent.consentPresenter = nil
+                    host.urlConsent.urlOpener = nil
+
                     bypassAndSignedOK = forgedRejected
                         && zeroLeakOnForged
                         && secretPreservedWithoutTouchID
@@ -917,6 +1108,78 @@ struct SteeryGuardHostMain {
                 sink.stop()
                 cardAnswerBypassOK = bypassAndSignedOK
                 cardAnswerVerifiedCardAndTouchIDOK = verifiedCardAndTouchIDOK
+
+                // (h) Verify WindowOverlapWatchdog excludes ONLY the exact target windowNumber and
+                // catches same-PID (selfPID) overlapping decoy panels both deterministically and live.
+                let selfPID = getpid()
+                let probeFrame = CGRect(x: 200, y: 200, width: 460, height: 310)
+                let boundsDict = probeFrame.dictionaryRepresentation as NSDictionary
+                let targetEntry: [String: Any] = [
+                    kCGWindowNumber as String: NSNumber(value: 1001),
+                    kCGWindowOwnerPID as String: NSNumber(value: selfPID),
+                    kCGWindowOwnerName as String: "SteeryGuard",
+                    kCGWindowLayer as String: NSNumber(value: 8),
+                    kCGWindowAlpha as String: NSNumber(value: 1.0),
+                    kCGWindowBounds as String: boundsDict,
+                ]
+                let selfDecoyEntry: [String: Any] = [
+                    kCGWindowNumber as String: NSNumber(value: 1002),
+                    kCGWindowOwnerPID as String: NSNumber(value: selfPID),
+                    kCGWindowOwnerName as String: "SteeryGuard",
+                    kCGWindowLayer as String: NSNumber(value: 8),
+                    kCGWindowAlpha as String: NSNumber(value: 1.0),
+                    kCGWindowBounds as String: boundsDict,
+                ]
+                let exactTargetIgnored = WindowOverlapWatchdog.findOverlappingHit(
+                    in: [targetEntry],
+                    targetWindowNumber: 1001,
+                    targetCGFrame: probeFrame
+                ) == nil
+                let selfPIDDecoyHit = WindowOverlapWatchdog.findOverlappingHit(
+                    in: [targetEntry, selfDecoyEntry],
+                    targetWindowNumber: 1001,
+                    targetCGFrame: probeFrame
+                )
+                let deterministicSelfOverlayOK = exactTargetIgnored
+                    && selfPIDDecoyHit?.ownerPID == selfPID
+                    && selfPIDDecoyHit?.windowNumber == 1002
+
+                var liveSelfOverlayOK = true
+                let watchdog = WindowOverlapWatchdog()
+                let panel1 = NSPanel(
+                    contentRect: NSRect(x: 0, y: 0, width: 460, height: 310),
+                    styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                panel1.level = .modalPanel
+                panel1.isFloatingPanel = true
+                panel1.center()
+                panel1.orderFrontRegardless()
+
+                let panel2 = NSPanel(
+                    contentRect: panel1.frame,
+                    styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                panel2.level = .modalPanel
+                panel2.isFloatingPanel = true
+                panel2.setFrame(panel1.frame, display: true)
+                panel2.order(.above, relativeTo: panel1.windowNumber)
+
+                try? await Task.sleep(for: .milliseconds(50))
+                if panel1.windowNumber > 0 && panel2.windowNumber > 0 {
+                    let wid1 = CGWindowID(panel1.windowNumber)
+                    if let rawAbove = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], wid1) as? [[String: Any]],
+                       rawAbove.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue == panel2.windowNumber }) {
+                        let liveHit = watchdog.detectOverlap(above: panel1)
+                        liveSelfOverlayOK = liveHit != nil
+                    }
+                }
+                panel2.orderOut(nil)
+                panel1.orderOut(nil)
+                watchdogDetectsSelfPIDOverlayOK = deterministicSelfOverlayOK && liveSelfOverlayOK
 
                 // Live default-mode IPC proof that untrusted closed-box peers CANNOT spoof
                 // `source="user_click_rendered"` (or omit `source`) to bypass steery:// consent,
@@ -1008,6 +1271,7 @@ struct SteeryGuardHostMain {
                 && socketHardeningOK && unboundStopPreservesForeignPathOK && peerCredOK
                 && locOK && liveAcceptOK && pastePushOK && kvDeleteOK && rustEgressOK
                 && cardAnswerBypassOK && cardAnswerVerifiedCardAndTouchIDOK && terminalChainOK
+                && singleFlightInteractiveSheetOK && watchdogDetectsSelfPIDOverlayOK
 
             let report = HostSelfVerifyReport(
                 concealedPasteBlocked: concealedBlocked,
@@ -1036,6 +1300,8 @@ struct SteeryGuardHostMain {
                 cardAnswerBypassBlockedAndSignedSealedOK: cardAnswerBypassOK,
                 cardAnswerVerifiedCardAndTouchIDOK: cardAnswerVerifiedCardAndTouchIDOK,
                 terminalRequiresVerifiedChainHeadOK: terminalChainOK,
+                singleFlightInteractiveSheetOK: singleFlightInteractiveSheetOK,
+                watchdogDetectsSelfPIDOverlayOK: watchdogDetectsSelfPIDOverlayOK,
                 verdict: allOK ? "VERIFIED" : "FAILED"
             )
             let enc = JSONEncoder()

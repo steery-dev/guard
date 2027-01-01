@@ -28,6 +28,7 @@ public final class GuardMacFeatureRouter {
     private let touchID: TouchIDConfirmationController
     private let secretEntry: GuardSecretEntryController
     private let urlConsent: GuardURLConsentController
+    private let sheetGate: GuardInteractiveSheetGate
 
     private var registeredAttachments: [UUID: URL] = [:]
     private var registeredFolders: [UUID: URL] = [:]
@@ -43,11 +44,13 @@ public final class GuardMacFeatureRouter {
     public init(
         touchID: TouchIDConfirmationController,
         secretEntry: GuardSecretEntryController,
-        urlConsent: GuardURLConsentController
+        urlConsent: GuardURLConsentController,
+        sheetGate: GuardInteractiveSheetGate? = nil
     ) {
         self.touchID = touchID
         self.secretEntry = secretEntry
         self.urlConsent = urlConsent
+        self.sheetGate = sheetGate ?? touchID.sheetGate
     }
 
     // MARK: 1. BoxShortcut (⇧⇧⇧ & hold-to-talk)
@@ -142,7 +145,19 @@ public final class GuardMacFeatureRouter {
         strictMode: Bool,
         constructedByClosedBox: Bool = true
     ) async -> Bool {
-        await urlConsent.confirmAndOpen(
+        await openURLOutcome(
+            rawURL,
+            strictMode: strictMode,
+            constructedByClosedBox: constructedByClosedBox
+        ) == .opened
+    }
+
+    public func openURLOutcome(
+        _ rawURL: String,
+        strictMode: Bool,
+        constructedByClosedBox: Bool = true
+    ) async -> GuardURLOpenOutcome {
+        await urlConsent.confirmAndOpenOutcome(
             rawURL: rawURL,
             strictMode: strictMode,
             constructedByClosedBox: constructedByClosedBox
@@ -212,6 +227,8 @@ public final class GuardMacFeatureRouter {
         allowMultiple: Bool,
         prompt: String = "Choose"
     ) -> [GuardAttachmentSummary] {
+        guard sheetGate.tryAcquire(.filePicker) else { return [] }
+        defer { sheetGate.release(.filePicker) }
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -232,6 +249,8 @@ public final class GuardMacFeatureRouter {
         if let override = destinationOverride {
             targetURL = override
         } else {
+            guard sheetGate.tryAcquire(.filePicker) else { return nil }
+            defer { sheetGate.release(.filePicker) }
             NSApp.activate(ignoringOtherApps: true)
             let panel = NSSavePanel()
             panel.nameFieldStringValue = suggestedName
@@ -284,6 +303,10 @@ public final class GuardMacFeatureRouter {
     // MARK: Guard Secret Entry (8 Closed SecureFields)
     public func requestSecretInput(_ request: GuardSecretInputRequest) async -> GuardSecretInputResult? {
         await secretEntry.promptSecret(request)
+    }
+
+    public func requestSecretInputOutcome(_ request: GuardSecretInputRequest) async -> GuardSecretEntryOutcome {
+        await secretEntry.promptSecretOutcome(request)
     }
 
     // MARK: Open Window List Restore (`os.kv_op`) & `sys.log` Forwarding

@@ -261,8 +261,8 @@ pub enum CatalogOpId {
     CanvasesPut,
     #[serde(rename = "bundles.put")]
     BundlesPut,
-    #[serde(rename = "workspace_channels.put")]
-    WorkspaceChannelsPut,
+    #[serde(rename = "channels.put")]
+    ChannelsPut,
     #[serde(rename = "trust_accounts.put")]
     TrustAccountsPut,
     #[serde(rename = "workspace_sources.put")]
@@ -335,7 +335,7 @@ impl CatalogOpId {
         Self::CanvasesGet,
         Self::CanvasesPut,
         Self::BundlesPut,
-        Self::WorkspaceChannelsPut,
+        Self::ChannelsPut,
         Self::TrustAccountsPut,
         Self::WorkspaceSourcesPut,
         Self::AccessStageSecret,
@@ -449,7 +449,7 @@ impl CatalogOpId {
                     "payload_sha256",
                 ],
             },
-            Self::WorkspaceChannelsPut => CatalogOpPolicy {
+            Self::ChannelsPut => CatalogOpPolicy {
                 allow_mac_ui: true,
                 allow_rust_engine: true,
                 audience: AudienceClass::WorkspaceSealed,

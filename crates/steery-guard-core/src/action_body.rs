@@ -1448,7 +1448,6 @@ steery_trust_core::spelled! {
         Slack = "slack",
         Github = "github",
         Telegram = "telegram",
-        Webhook = "webhook",
     }
 }
 

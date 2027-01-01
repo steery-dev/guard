@@ -201,7 +201,7 @@
         "canvases.get",
         "canvases.put",
         "bundles.put",
-        "workspace_channels.put",
+        "channels.put",
         "trust_accounts.put",
         "workspace_sources.put",
         "access.stage_secret",

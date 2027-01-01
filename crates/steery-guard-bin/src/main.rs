@@ -3067,7 +3067,7 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
         let forbidden_everywhere = ["host", "hosts", "server", "held_channels"];
         let six_ops = [
             CatalogOpId::BundlesPut,
-            CatalogOpId::WorkspaceChannelsPut,
+            CatalogOpId::ChannelsPut,
             CatalogOpId::TrustAccountsPut,
             CatalogOpId::WorkspaceSourcesPut,
             CatalogOpId::AccessStageSecret,
@@ -3091,7 +3091,7 @@ fn run_egress_audit(egress_log: Option<PathBuf>, canary_override: Option<String>
             .policy()
             .allowed_plain_fields
             .contains(&"name");
-        let channels_no_name = !CatalogOpId::WorkspaceChannelsPut
+        let channels_no_name = !CatalogOpId::ChannelsPut
             .policy()
             .allowed_plain_fields
             .contains(&"name");
